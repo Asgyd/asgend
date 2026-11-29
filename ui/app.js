@@ -21,7 +21,7 @@
 /* 1. Utilities                                                          */
 /* ===================================================================== */
 const $ = (id) => document.getElementById(id);
-const UI_VERSION = '2026.11.29.1';
+const UI_VERSION = '2026.11.29.2';
 const TERMINAL_STATUSES = new Set(['completed', 'completed_without_model', 'failed', 'cancelled']);
 const ACTIVE_STATUSES = new Set(['queued', 'running', 'waiting_input']);
 const STATUS_LABELS = {
@@ -203,7 +203,7 @@ const taskPath = (id, suffix = '') => `/api/tasks/${encodeURIComponent(id)}${suf
 function setConnection(kind, text) {
   const node = $('connection');
   node.textContent = text;
-  node.className = `pill ${kind}`;
+  node.className = `conn ${kind}`;
 }
 
 /* ===================================================================== */
@@ -230,11 +230,25 @@ function activateSettings(name) {
   document.querySelectorAll('.settings-view').forEach((v) => v.classList.toggle('active', v.id === `settings-${name}`));
   store.set('sessionStorage', 'ao_settings_view', name);
 }
+/* Right-hand files/plan panel: open by default on wide screens, remembered per tab. */
+function panelWanted() {
+  const saved = store.get('sessionStorage', 'ao_panel');
+  return saved ? saved === 'open' : window.matchMedia('(min-width: 1181px)').matches;
+}
+function setPanel(open) {
+  store.set('sessionStorage', 'ao_panel', open ? 'open' : 'closed');
+  $('sidePanel').classList.toggle('hidden', !open || !state.taskId);
+}
+function autoGrow(textarea) {
+  textarea.style.height = 'auto';
+  textarea.style.height = `${Math.min(textarea.scrollHeight, 260)}px`;
+}
 function setTheme(theme) {
   const selected = theme === 'light' ? 'light' : 'dark';
   document.body.dataset.theme = selected;
   store.set('localStorage', 'ao_ui_theme', selected);
-  $('themeButton').textContent = selected === 'light' ? 'Тёмная тема' : 'Светлая тема';
+  $('themeButton').title = selected === 'light' ? 'Тёмная тема' : 'Светлая тема';
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', selected === 'light' ? '#faf9f5' : '#262624');
 }
 
 /* ===================================================================== */
@@ -279,11 +293,12 @@ async function loadHealth() {
 async function loadAgents() {
   const data = await api('/api/agents');
   state.agents = Array.isArray(data.agents) ? data.agents : [];
-  const select = $('agentSelect');
-  const current = select.value;
-  select.replaceChildren(new Option('Автовыбор', ''));
-  for (const a of state.agents) select.appendChild(new Option(`${a.name || a.id} (${a.id})`, a.id));
-  select.value = state.agents.some((a) => a.id === current) ? current : '';
+  for (const select of [$('agentSelect'), $('quickAgent')]) {
+    const current = select.value;
+    select.replaceChildren(new Option('Автовыбор агента', ''));
+    for (const a of state.agents) select.appendChild(new Option(a.name || a.id, a.id));
+    select.value = state.agents.some((a) => a.id === current) ? current : '';
+  }
 }
 
 async function loadTasks() {
@@ -298,22 +313,21 @@ function renderTaskSidebar() {
   const host = $('workspaceTaskList');
   const query = $('workspaceTaskSearch').value.trim().toLowerCase();
   const tasks = state.tasks.filter((t) => !query || String(t.title || t.task || '').toLowerCase().includes(query) || String(t.task_id).toLowerCase().includes(query));
-  if (!tasks.length) { host.innerHTML = `<p class="empty">${query ? 'Ничего не найдено' : 'Задач пока нет'}</p>`; return; }
-  host.innerHTML = tasks.map((t) => `
-    <button type="button" class="task-item${t.task_id === state.taskId ? ' active' : ''}" data-workspace-task="${esc(t.task_id)}">
-      <span class="task-item-title">${esc(t.title || t.task || t.task_id)}</span>
-      <span class="task-item-meta"><code>${esc(t.task_id)}</code><span class="status ${esc(t.status)}">${esc(statusLabel(t.status))}</span></span>
-    </button>`).join('');
+  if (!tasks.length) { host.innerHTML = `<p class="muted pad small">${query ? 'Ничего не найдено' : 'Задач пока нет'}</p>`; return; }
+  host.innerHTML = tasks.map((t) => {
+    const dot = ['running', 'queued', 'waiting_input', 'failed'].includes(t.status) ? `<span class="dot ${esc(t.status)}" title="${esc(statusLabel(t.status))}"></span>` : '';
+    return `<button type="button" class="recent${t.task_id === state.taskId ? ' active' : ''}" data-workspace-task="${esc(t.task_id)}" title="${esc(t.title || t.task || t.task_id)}"><span class="recent-title">${esc(t.title || t.task || t.task_id)}</span>${dot}</button>`;
+  }).join('');
 }
 
 function renderTaskTable() {
   const body = $('tasksBody');
-  if (!state.tasks.length) { body.innerHTML = '<tr><td colspan="6" class="empty">Задач пока нет</td></tr>'; return; }
+  if (!state.tasks.length) { body.innerHTML = '<tr><td colspan="6" class="muted">Задач пока нет</td></tr>'; return; }
   body.innerHTML = state.tasks.map((t) => {
     const prio = Number(t.priority ?? 0), eff = Number(t.effective_priority ?? prio);
     const actions = [
-      ACTIVE_STATUSES.has(t.status) ? `<button type="button" class="danger" data-cancel="${esc(t.task_id)}">Отменить</button>` : '',
-      t.status === 'failed' ? `<button type="button" class="ghost" data-retry="${esc(t.task_id)}">Повторить</button>` : ''
+      ACTIVE_STATUSES.has(t.status) ? `<button type="button" class="text-btn danger" data-cancel="${esc(t.task_id)}">Отменить</button>` : '',
+      t.status === 'failed' ? `<button type="button" class="text-btn" data-retry="${esc(t.task_id)}">Повторить</button>` : ''
     ].join('');
     return `<tr>
       <td><button type="button" class="link" data-detail="${esc(t.task_id)}">${esc(t.title || t.task || t.task_id)}</button>
@@ -322,7 +336,7 @@ function renderTaskTable() {
       <td>${prio}${eff !== prio ? ` <small>→ ${eff}</small>` : ''}</td>
       <td>${Number(t.attempts || 0)}/${Number(t.max_attempts || 0)}</td>
       <td>${esc(fmtDate(t.created_at))}</td>
-      <td class="row-actions">${actions}</td></tr>`;
+      <td class="actions">${actions}</td></tr>`;
   }).join('');
 }
 
@@ -333,8 +347,8 @@ async function loadDeadLetters() {
       <td><button type="button" class="link" data-detail="${esc(t.task_id)}">${esc(t.title || t.task_id)}</button><span class="sub">${esc(t.task_id)}</span></td>
       <td><span class="error-text">${esc(t.error || t.last_error || '—')}</span></td>
       <td>${Number(t.attempts || 0)}/${Number(t.max_attempts || 0)}</td>
-      <td><button type="button" class="ghost" data-retry="${esc(t.task_id)}">Вернуть в очередь</button></td></tr>`).join('')
-    : '<tr><td colspan="4" class="empty">Нет задач с исчерпанными попытками</td></tr>';
+      <td class="actions"><button type="button" class="text-btn" data-retry="${esc(t.task_id)}">Вернуть в очередь</button></td></tr>`).join('')
+    : '<tr><td class="muted">Нет</td></tr>';
 }
 
 async function submitTask({ task, priority = 5, session, agent }) {
@@ -377,12 +391,33 @@ function addBubble(kind, title, time, content) {
   const node = el('article', `bubble ${kind}`);
   const head = el('div', 'bubble-head');
   head.append(el('strong', '', title), el('time', '', fmtTime(time)));
-  const body = el('div', 'bubble-body markdown');
+  const body = el('div', 'bubble-body');
   body.innerHTML = markdownHtml(content);
   node.append(head, body);
   chatLog().appendChild(node);
   if (kind === 'assistant') state.hasAssistantMessage = true;
   return node;
+}
+function stepsWord(n) {
+  const m10 = n % 10, m100 = n % 100;
+  const word = m10 === 1 && m100 !== 11 ? 'шаг' : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? 'шага' : 'шагов';
+  return `${n} ${word}`;
+}
+/* Consecutive orchestrator steps collapse into one quiet, expandable group. */
+function stepGroup() {
+  const last = chatLog().lastElementChild;
+  if (last && last.classList.contains('steps')) return last;
+  const group = el('details', 'steps');
+  const summary = el('summary', '', '');
+  group.append(summary, el('div', 'steps-body'));
+  chatLog().appendChild(group);
+  return group;
+}
+function refreshGroup(group) {
+  const items = group.querySelectorAll('.steps-body > .activity');
+  const live = group.querySelector('.steps-body > .activity.live');
+  group.classList.toggle('live', !!live);
+  group.querySelector('summary').textContent = live ? live.querySelector('summary strong').textContent : stepsWord(items.length);
 }
 function addActivity(title, message, time, extraClass = '') {
   const node = el('details', `activity ${extraClass}`.trim());
@@ -392,8 +427,15 @@ function addActivity(title, message, time, extraClass = '') {
   node.appendChild(summary);
   const body = el('div', 'activity-body', message || '');
   if (message) node.appendChild(body);
-  chatLog().appendChild(node);
-  return { el: node, head, body };
+  if (extraClass.includes('error')) {
+    node.open = true;
+    chatLog().appendChild(node);
+    return { el: node, head, body, group: null };
+  }
+  const group = stepGroup();
+  group.querySelector('.steps-body').appendChild(node);
+  refreshGroup(group);
+  return { el: node, head, body, group };
 }
 function liveActivity(key, title, time) {
   let item = state.live.get(key);
@@ -402,8 +444,13 @@ function liveActivity(key, title, time) {
   item.el.open = true;
   item.el.appendChild(item.body);
   item.bytes = 0; item.text = '';
+  if (item.group) { item.group.open = true; refreshGroup(item.group); }
   state.live.set(key, item);
   return item;
+}
+function setLiveTitle(item, title) {
+  item.head.textContent = title;
+  if (item.group) refreshGroup(item.group);
 }
 function finishLive(key, title) {
   const item = state.live.get(key);
@@ -412,6 +459,10 @@ function finishLive(key, title) {
   item.el.open = false;
   if (title) item.head.textContent = title;
   state.live.delete(key);
+  if (item.group) {
+    refreshGroup(item.group);
+    if (!item.group.classList.contains('live')) item.group.open = false;
+  }
 }
 function finishStream(streamId) {
   for (const key of [...state.live.keys()]) if (key === `think:${streamId}` || key === `orch:${streamId}` || key.startsWith(`call:${streamId}:`) || key === `status:${streamId}`) {
@@ -500,7 +551,7 @@ function renderEvent(event) {
       const item = liveActivity(`think:${streamId}`, 'Модель размышляет', time);
       const delta = typeof payload.delta === 'string' ? payload.delta : '';
       item.bytes += Number(payload.delta_bytes) || new TextEncoder().encode(delta).length;
-      item.head.textContent = `Модель размышляет · ${item.bytes} байт`;
+      setLiveTitle(item, `Модель размышляет · ${item.bytes} байт`);
       // Reasoning text is private model state: show progress only.
       item.body.textContent = 'Содержимое рассуждений скрыто.';
       return;
@@ -514,7 +565,7 @@ function renderEvent(event) {
     case 'tool_call_stream_delta': {
       const name = String(payload.tool_name || '');
       const item = liveActivity(`call:${streamId}:${payload.index || 0}`, 'Модель формирует вызов инструмента', time);
-      if (name) item.head.textContent = `Вызов инструмента: ${name}`;
+      if (name) setLiveTitle(item, `Вызов инструмента: ${name}`);
       item.body.textContent = 'Формируются аргументы…';
       return;
     }
@@ -530,7 +581,7 @@ function renderEvent(event) {
       addActivity(EVENT_TITLES[type], String(payload.title || event.message || ''), time); return;
     case 'task_workspace_created':
     case 'task_workspace_active':
-      if (payload.workspace_path) $('workspacePath').textContent = `Рабочая папка: ${payload.workspace_path}`;
+      if (payload.workspace_path) $('workspacePath').textContent = payload.workspace_path;
       addActivity(EVENT_TITLES[type], String(payload.workspace_path || event.message || ''), time); return;
     case 'resources_selected': {
       const count = (k) => (Array.isArray(payload[k]) ? payload[k].length : 0);
@@ -570,20 +621,21 @@ function resetChat() {
 
 function renderTaskHeader(task) {
   const id = task ? (task.task_id || state.taskId || '') : '';
-  $('chatTaskTitle').textContent = task ? (task.title || task.task || task.original_task || 'Задача') : 'Выберите задачу';
+  $('chatTaskTitle').textContent = task ? (task.title || task.task || task.original_task || 'Задача') : '';
   $('detailId').textContent = id;
   const status = $('taskChatStatus');
   status.textContent = task ? statusLabel(task.status) : '';
   status.className = `status ${task ? esc(task.status) : ''}`;
-  $('workspacePath').textContent = task ? (task.workspace_path ? `Рабочая папка: ${task.workspace_path}` : 'Рабочая папка недоступна') : '';
+  $('workspacePath').textContent = task && task.workspace_path ? task.workspace_path : '';
+  $('panelToggle').classList.toggle('hidden', !task);
+  $('sidePanel').classList.toggle('hidden', !task || !panelWanted());
   $('cancelChatTask').classList.toggle('hidden', !task || !ACTIVE_STATUSES.has(task.status));
   $('retryChatTask').classList.toggle('hidden', !task || task.status !== 'failed');
   $('closeDetail').classList.toggle('hidden', !task);
   $('answerOpen').classList.toggle('hidden', !task || task.status !== 'waiting_input');
   const summaries = {
     waiting_input: 'Задача приостановлена и ждёт вашего ответа.',
-    running: 'Выполняется — события появляются автоматически.',
-    queued: 'Задача в очереди и начнёт выполняться автоматически.'
+    queued: 'Задача в очереди.'
   };
   $('taskChatSummary').textContent = task ? (summaries[task.status] || '') : '';
   $('chatEmpty').classList.toggle('hidden', !!task);
@@ -726,7 +778,7 @@ async function submitAnswers(event) {
 function updateEditorState() {
   const badge = $('workspaceEditorState');
   badge.textContent = state.fileDirty ? 'Не сохранено' : state.fileSelected ? 'Сохранено' : 'Не выбран';
-  badge.className = `pill ${state.fileDirty ? 'warn' : state.fileSelected ? 'ok' : 'muted'}`;
+  badge.className = `state ${state.fileDirty ? 'warn' : state.fileSelected ? 'ok' : 'muted'}`;
   $('workspaceSaveFile').disabled = !state.taskId || !state.fileSelected || !state.fileDirty || state.fileSaving;
 }
 function clearEditor() {
@@ -746,6 +798,8 @@ function workspaceRequest(action, fields = {}, taskId = state.taskId) {
   if (!taskId) return Promise.reject(new Error('Сначала выберите задачу'));
   return postJson(taskPath(taskId, '/files'), { action, ...fields });
 }
+const ICON_DIR = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6a1 1 0 0 1 1-1h4l2 2h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>';
+const ICON_FILE = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3h6l3 3v11H6z"/><path d="M12 3v3h3"/></svg>';
 const parentPath = (path) => String(path || '').split('/').filter(Boolean).slice(0, -1).join('/');
 const joinPath = (...parts) => parts.filter(Boolean).join('/');
 
@@ -755,13 +809,13 @@ function renderFiles(data, emptyText = 'Папка пуста.') {
   $('workspaceFolderUp').disabled = !data.path;
   const host = $('workspaceFiles');
   const entries = state.fileEntries.slice().sort((a, b) => (a.kind === 'directory' ? 0 : 1) - (b.kind === 'directory' ? 0 : 1) || String(a.name).localeCompare(String(b.name)));
-  if (!entries.length) { host.innerHTML = `<p class="empty">${esc(emptyText)}</p>`; return; }
+  if (!entries.length) { host.innerHTML = `<p class="muted pad small">${esc(emptyText)}</p>`; return; }
   host.innerHTML = entries.map((item) => {
     const path = joinPath(data.path, item.name);
     const dir = item.kind === 'directory';
     return `<button type="button" class="file-item${state.fileSelected === path ? ' active' : ''}" data-workspace-${dir ? 'dir' : 'file'}="${esc(path)}">
-      <span>${dir ? '▸' : '·'}</span><span title="${esc(item.name)}">${esc(item.name)}</span><span>${dir ? '' : esc(fmtSize(item.size))}</span></button>`;
-  }).join('') + (data.truncated ? '<p class="small">Показаны первые записи каталога.</p>' : '');
+      ${dir ? ICON_DIR : ICON_FILE}<span title="${esc(item.name)}">${esc(item.name)}</span><span class="size">${dir ? '' : esc(fmtSize(item.size))}</span></button>`;
+  }).join('') + (data.truncated ? '<p class="muted small pad">Показаны первые записи каталога.</p>' : '');
 }
 
 async function loadWorkspaceFiles(path = state.filePath, force = false) {
@@ -778,7 +832,7 @@ async function loadWorkspaceFiles(path = state.filePath, force = false) {
   } catch (e) {
     if (taskId !== state.taskId) return;
     state.fileEntries = [];
-    $('workspaceFiles').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
+    $('workspaceFiles').innerHTML = `<p class="muted pad small">${esc(e.message)}</p>`;
   }
 }
 
@@ -906,7 +960,6 @@ async function coworkFetch(path, body) {
 }
 function coworkMessage(who, text) {
   const host = $('coworkDialogue');
-  host.querySelector('.empty')?.remove();
   const node = el('div', `bubble ${who === 'Вы' ? 'user' : 'assistant'}`);
   const head = el('div', 'bubble-head');
   head.append(el('strong', '', who), el('time', '', fmtTime(new Date().toISOString())));
@@ -940,7 +993,7 @@ async function coworkEnsureSession() {
   const data = await coworkFetch('/v1/sessions', { project_state: await coworkProjectState() });
   cowork.sessionId = data.session_id;
   $('coworkSessionState').textContent = 'Сессия активна';
-  $('coworkSessionState').className = 'pill ok';
+  $('coworkSessionState').className = 'state ok';
   return cowork.sessionId;
 }
 async function fileToAttachment(file) {
@@ -1046,7 +1099,7 @@ async function coworkConfirm() {
   } catch (e) { button.disabled = false; fail(e); }
 }
 async function loadCoworkFiles() {
-  if (!state.taskId) { $('coworkProjectFiles').innerHTML = '<p class="empty">Нет выбранной задачи.</p>'; $('coworkProjectLabel').textContent = 'Выберите задачу в рабочем пространстве.'; return; }
+  if (!state.taskId) { $('coworkProjectFiles').innerHTML = '<p class="muted pad small">Нет выбранной задачи.</p>'; $('coworkProjectLabel').textContent = 'Выберите задачу в рабочем пространстве.'; return; }
   const taskId = state.taskId;
   try {
     const data = await workspaceRequest('artifact_list', {}, taskId);
@@ -1054,8 +1107,8 @@ async function loadCoworkFiles() {
     cowork.files = Array.isArray(data.artifacts) ? data.artifacts : [];
     $('coworkProjectLabel').textContent = `Задача ${taskId} · файлов: ${cowork.files.length}${data.truncated ? ' (список усечён)' : ''}`;
     $('coworkProjectFiles').innerHTML = cowork.files.length ? cowork.files.map((f) => `<button type="button" class="file-item${f.path === cowork.selected ? ' active' : ''}" data-cowork-file="${esc(f.path)}">
-      <span>·</span><span title="${esc(f.path)}">${esc(f.path)}</span><span>${esc(fmtSize(f.size))}</span></button>`).join('') : '<p class="empty">Рабочая папка пуста.</p>';
-  } catch (e) { $('coworkProjectFiles').innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+      ${ICON_FILE}<span title="${esc(f.path)}">${esc(f.path)}</span><span class="size">${esc(fmtSize(f.size))}</span></button>`).join('') : '<p class="muted pad small">Рабочая папка пуста.</p>';
+  } catch (e) { $('coworkProjectFiles').innerHTML = `<p class="muted pad small">${esc(e.message)}</p>`; }
 }
 async function readBinary(path, size, mime) {
   const total = Number(size) || 0;
@@ -1122,7 +1175,7 @@ async function openCoworkFile(path) {
     else if (mime.startsWith('audio/')) { node = document.createElement('audio'); node.controls = true; node.src = cowork.objectUrl; }
     else { node = el('a', '', `Скачать ${path.split('/').pop()}`); node.href = cowork.objectUrl; node.download = path.split('/').pop(); }
     host.replaceChildren(node);
-  } catch (e) { host.innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+  } catch (e) { host.innerHTML = `<p class="muted pad small">${esc(e.message)}</p>`; }
 }
 async function saveCoworkFile() {
   if (!state.taskId || !cowork.selected) return;
@@ -1143,9 +1196,9 @@ const settings = { draft: null, dirty: false, restartRequired: false, status: nu
 function setConfigMessage(message, kind = '') { const node = $('configMessage'); node.textContent = message; node.className = `config-message ${kind}`; }
 function updateConfigBadge() {
   const badge = $('configState');
-  if (settings.dirty) { badge.textContent = 'Черновик не сохранён'; badge.className = 'pill warn'; }
-  else if (settings.restartRequired) { badge.textContent = 'Нужен перезапуск'; badge.className = 'pill warn'; }
-  else { badge.textContent = 'Синхронизировано'; badge.className = 'pill ok'; }
+  if (settings.dirty) { badge.textContent = 'Есть несохранённые изменения'; badge.className = 'state warn'; }
+  else if (settings.restartRequired) { badge.textContent = 'Нужен перезапуск'; badge.className = 'state warn'; }
+  else { badge.textContent = ''; badge.className = 'state'; }
   $('modelRestartNote').classList.toggle('hidden', !settings.restartRequired);
 }
 function markDirty(message) {
@@ -1202,31 +1255,30 @@ function renderModels() {
   const defaults = cfg.defaults || {};
   $('modelDefaults').textContent = `По умолчанию: ${status.default_model_id || defaults.model_id || '—'} · decision: ${status.decision_model_id || defaults.decision_model_id || '—'}`;
   const entries = [...cfg.models.map((m) => ['llm', m]), ...cfg.decision_models.map((m) => ['decision', m])];
-  if (!entries.length) { host.innerHTML = '<p class="empty">Профили моделей не заданы.</p>'; return; }
+  if (!entries.length) { host.innerHTML = '<p class="muted pad small">Профили моделей не заданы.</p>'; return; }
   const locked = settings.restartRequired || settings.dirty;
   host.innerHTML = entries.map(([kind, m]) => {
     const rt = runtime.get(`${kind}:${m.id}`);
     const ready = rt && rt.available && (!rt.managed || rt.running);
     const stateText = !rt ? 'Не загружена (нужен перезапуск)' : rt.running ? 'Процесс запущен' : rt.available ? 'Доступна' : 'Не готова';
-    const tags = [kind === 'decision' ? 'decision' : 'LLM', m.model_role || 'general', `in: ${m.input_modalities || 'text'}`, `out: ${m.output_modalities || 'text'}`, m.tier && `tier: ${m.tier}`]
-      .filter(Boolean).map((t) => `<span class="pill">${esc(t)}</span>`).join('');
     const managed = rt ? rt.managed : !!m.executable;
     const actions = [
-      rt ? `<button type="button" data-model-enable="${m.enabled ? 'disable' : 'enable'}" data-model-kind="${kind}" data-model-id="${esc(m.id)}">${m.enabled ? 'Выключить' : 'Включить'}</button>` : '',
+      rt ? `<button type="button" class="text-btn" data-model-enable="${m.enabled ? 'disable' : 'enable'}" data-model-kind="${kind}" data-model-id="${esc(m.id)}">${m.enabled ? 'Выключить' : 'Включить'}</button>` : '',
       rt && managed ? (rt.running
-        ? `<button type="button" class="ghost" data-model-action="stop" data-model-kind="${kind}" data-model-id="${esc(m.id)}" ${locked ? 'disabled' : ''}>Остановить</button>`
-        : `<button type="button" class="ghost" data-model-action="start" data-model-kind="${kind}" data-model-id="${esc(m.id)}" ${locked || !m.enabled ? 'disabled' : ''}>Запустить</button>`) : '',
-      `<button type="button" class="danger" data-model-remove="${esc(m.id)}" data-model-kind="${kind}">Удалить</button>`
+        ? `<button type="button" class="text-btn" data-model-action="stop" data-model-kind="${kind}" data-model-id="${esc(m.id)}" ${locked ? 'disabled' : ''}>Остановить</button>`
+        : `<button type="button" class="text-btn" data-model-action="start" data-model-kind="${kind}" data-model-id="${esc(m.id)}" ${locked || !m.enabled ? 'disabled' : ''}>Запустить</button>`) : '',
+      `<button type="button" class="text-btn danger" data-model-remove="${esc(m.id)}" data-model-kind="${kind}">Удалить</button>`
     ].join('');
+    const stateClass = ready ? 'ok' : m.enabled ? 'warn' : 'muted';
+    const details = [kind === 'decision' ? 'decision' : null, m.model_role && m.model_role !== 'general' ? m.model_role : null,
+      (m.input_modalities && m.input_modalities !== 'text') || (m.output_modalities && m.output_modalities !== 'text') ? `${m.input_modalities || 'text'} → ${m.output_modalities || 'text'}` : null,
+      m.tier ? `tier ${m.tier}` : null].filter(Boolean).join(' · ');
     return `<article class="item-card">
-      <h3>${esc(m.name || m.id)}</h3>
-      <div class="line"><code>${esc(m.id)}</code> · ${esc(m.model_name || '')}</div>
-      <div class="tags">${tags}<span class="pill ${ready ? 'ok' : m.enabled ? 'warn' : 'muted'}">${esc(stateText)}</span><span class="pill">${m.enabled ? 'включена' : 'выключена'}</span></div>
-      <div class="line">${esc(m.api_type || 'openai_compatible')} · ${esc(m.base_url || '—')}</div>
-      <div class="line">Узел: ${esc(m.node_id || '—')}${m.auto_start ? ' · запуск по требованию' : ''}${m.start_at_boot ? ' · запуск при старте' : ''}</div>
+      <h3>${esc(m.name || m.id)}<span class="state ${stateClass}">${m.enabled ? esc(stateText) : 'выключена'}</span></h3>
+      <div class="line"><code>${esc(m.id)}</code> · ${esc(m.model_name || '')}${details ? ` · ${esc(details)}` : ''}</div>
+      <div class="line">${esc(m.base_url || '—')}${m.node_id ? ` · узел ${esc(m.node_id)}` : ''}${m.auto_start ? ' · по требованию' : ''}${m.start_at_boot ? ' · при старте' : ''}</div>
       ${rt && rt.last_error ? `<div class="line error">${esc(rt.last_error)}</div>` : ''}
-      ${rt && rt.log_path ? `<div class="line">Лог: <code>${esc(rt.log_path)}</code></div>` : ''}
-      <div class="row-actions">${actions}</div></article>`;
+      <div class="row">${actions}</div></article>`;
   }).join('');
 }
 async function modelEnable(kind, id, enable) {
@@ -1380,14 +1432,12 @@ function renderNodes() {
   host.innerHTML = nodes.length ? nodes.map((n) => {
     const attached = models.filter((m) => m.node_id === n.id).map((m) => m.name || m.id);
     return `<article class="item-card">
-      <h3>${esc(n.name || n.id)}</h3>
-      <div class="tags"><span class="pill">${esc(labels[n.type] || n.type || '—')}</span><span class="pill ${n.enabled ? 'ok' : 'muted'}">${n.enabled ? 'включён' : 'выключен'}</span></div>
-      <div class="line"><code>${esc(n.id)}</code> · ${esc(n.endpoint || 'модели используют свои endpoint')}</div>
-      ${n.api_key_env ? `<div class="line">Ключ из <code>$${esc(n.api_key_env)}</code></div>` : ''}
-      <div class="line">Модели: ${attached.length ? esc(attached.join(', ')) : 'не привязаны'}</div>
-      <div class="row-actions"><button type="button" data-node-toggle="${esc(n.id)}">${n.enabled ? 'Выключить' : 'Включить'}</button><button type="button" class="danger" data-node-remove="${esc(n.id)}">Удалить</button></div>
+      <h3>${esc(n.name || n.id)}<span class="state ${n.enabled ? 'ok' : 'muted'}">${n.enabled ? 'включён' : 'выключен'}</span></h3>
+      <div class="line"><code>${esc(n.id)}</code> · ${esc(labels[n.type] || n.type || '—')}${n.endpoint ? ` · ${esc(n.endpoint)}` : ''}${n.api_key_env ? ` · ключ из $${esc(n.api_key_env)}` : ''}</div>
+      <div class="line">Модели: ${attached.length ? esc(attached.join(', ')) : 'нет'}</div>
+      <div class="row"><button type="button" class="text-btn" data-node-toggle="${esc(n.id)}">${n.enabled ? 'Выключить' : 'Включить'}</button><button type="button" class="text-btn danger" data-node-remove="${esc(n.id)}">Удалить</button></div>
     </article>`;
-  }).join('') : '<p class="empty">Узлы не заданы.</p>';
+  }).join('') : '<p class="muted pad small">Узлы не заданы.</p>';
 }
 function addNode() {
   if (!settings.draft) { toast('Конфигурация ещё не загружена', true); return; }
@@ -1424,7 +1474,7 @@ function renderAgents() {
   const host = $('agentsList');
   const agents = settings.draft ? settings.draft.agents : [];
   if (!agents.some((a) => a.id === settings.agentId)) settings.agentId = agents[0]?.id || '';
-  host.innerHTML = agents.length ? agents.map((a) => `<button type="button" class="${a.id === settings.agentId ? 'active' : ''}" data-agent="${esc(a.id)}">${esc(a.name || a.id)}<small>${esc(a.id)}</small></button>`).join('') : '<p class="empty">Нет профилей</p>';
+  host.innerHTML = agents.length ? agents.map((a) => `<button type="button" class="${a.id === settings.agentId ? 'active' : ''}" data-agent="${esc(a.id)}">${esc(a.name || a.id)}<small>${esc(a.id)}</small></button>`).join('') : '<p class="muted pad small">Нет профилей</p>';
   const agent = agents.find((a) => a.id === settings.agentId);
   $('agentForm').classList.toggle('hidden', !agent);
   if (!agent) return;
@@ -1529,15 +1579,22 @@ function bind() {
   document.querySelectorAll('[data-view-target]').forEach((b) => b.addEventListener('click', () => activateView(b.dataset.viewTarget)));
   document.querySelectorAll('[data-side-target]').forEach((b) => b.addEventListener('click', () => activateSide(b.dataset.sideTarget)));
   document.querySelectorAll('[data-settings-target]').forEach((b) => b.addEventListener('click', () => activateSettings(b.dataset.settingsTarget)));
-  $('themeButton').addEventListener('click', () => setTheme(document.body.dataset.theme === 'light' ? 'dark' : 'light'));
-  $('refresh').addEventListener('click', () => Promise.all([refresh(), loadModels(), loadPlan()]).catch(fail));
+  $('themeButton').addEventListener('click', () => setTheme(document.body.dataset.theme === 'dark' ? 'light' : 'dark'));
+  const setNav = (open) => { $('app').classList.toggle('nav-open', open); $('scrim').hidden = !open; };
+  $('sidebarOpen').addEventListener('click', () => setNav(true));
+  $('sidebarClose').addEventListener('click', () => setNav(false));
+  $('scrim').addEventListener('click', () => setNav(false));
+  $('sidebar').addEventListener('click', (e) => { if (e.target.closest('[data-view-target], [data-workspace-task], #workspaceNewTask')) setNav(false); });
+  $('panelToggle').addEventListener('click', () => setPanel($('sidePanel').classList.contains('hidden')));
+  $('panelClose').addEventListener('click', () => setPanel(false));
+  for (const id of ['quickTaskText', 'taskFollowupText', 'task', 'coworkText']) $(id).addEventListener('input', () => autoGrow($(id)));
   $('tokenButton').addEventListener('click', async () => { forgetToken(); await askToken(); boot(); });
 
   // tasks
   $('workspaceTaskSearch').addEventListener('input', renderTaskSidebar);
   $('workspaceTaskList').addEventListener('click', (e) => { const b = e.target.closest('[data-workspace-task]'); if (b) showDetails(b.dataset.workspaceTask); });
   $('workspaceRefreshTasks').addEventListener('click', () => loadTasks().catch(fail));
-  $('workspaceNewTask').addEventListener('click', () => closeTask());
+  $('workspaceNewTask').addEventListener('click', () => { closeTask(); activateView('chat', false); $('quickTaskText').focus(); });
   $('statusFilter').addEventListener('change', () => loadTasks().catch(fail));
   const tableClick = (e) => {
     const d = e.target.closest('[data-detail]'), c = e.target.closest('[data-cancel]'), r = e.target.closest('[data-retry]');
@@ -1571,7 +1628,7 @@ function bind() {
     const button = $('quickTaskSubmit');
     button.disabled = true;
     try {
-      const data = await submitTask({ task });
+      const data = await submitTask({ task, agent: $('quickAgent').value });
       $('quickTaskText').value = '';
       await refresh();
       await showDetails(data.task_id);
@@ -1588,6 +1645,7 @@ function bind() {
       const current = state.task || await api(taskPath(state.taskId));
       const data = await submitTask({ task, session: current.session_id || state.taskId });
       $('taskFollowupText').value = '';
+      autoGrow($('taskFollowupText'));
       clearEditor();
       await refresh();
       await showDetails(data.task_id);
@@ -1702,7 +1760,7 @@ async function boot() {
 }
 
 function init() {
-  setTheme(store.get('localStorage', 'ao_ui_theme') || 'dark');
+  setTheme(store.get('localStorage', 'ao_ui_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
   bind();
   activateSide(store.get('sessionStorage', 'ao_side_view') || 'files');
   activateSettings(store.get('sessionStorage', 'ao_settings_view') || 'models');

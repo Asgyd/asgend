@@ -1494,8 +1494,11 @@ static void http_handle_connection(Runtime *rt, int fd) {
             char task_id[AO_MAX_ID]; memcpy(task_id,tail,id_len); task_id[id_len]='\0';
             command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string(events_route?"events":"status"));json_object_object_add(command,"task_id",json_object_new_string(task_id));
             if(events_route && query){
-                const char *after=strstr(query,"after_id="); if(after){after+=8;char value[32];size_t n=0;while(after[n]&&after[n]!='&'&&n<sizeof(value)-1){value[n]=after[n];n++;}value[n]='\0';if(n){char *end=NULL;long parsed=strtol(value,&end,10);if(end&&*end=='\0'&&parsed>=0&&parsed<=INT32_MAX)json_object_object_add(command,"after_id",json_object_new_int((int)parsed));}}
-                const char *limit=strstr(query,"limit="); if(limit){limit+=6;char value[32];size_t n=0;while(limit[n]&&limit[n]!='&'&&n<sizeof(value)-1){value[n]=limit[n];n++;}value[n]='\0';if(n){char *end=NULL;long parsed=strtol(value,&end,10);if(end&&*end=='\0'&&parsed>0&&parsed<=500)json_object_object_add(command,"limit",json_object_new_int((int)parsed));}}
+                char value[32] = "";
+                http_query_param(query, "after_id", value, sizeof(value));
+                if(value[0]){char *end=NULL;long parsed=strtol(value,&end,10);if(end&&*end=='\0'&&parsed>=0&&parsed<=INT32_MAX)json_object_object_add(command,"after_id",json_object_new_int((int)parsed));}
+                http_query_param(query, "limit", value, sizeof(value));
+                if(value[0]){char *end=NULL;long parsed=strtol(value,&end,10);if(end&&*end=='\0'&&parsed>0&&parsed<=500)json_object_object_add(command,"limit",json_object_new_int((int)parsed));}
             }
         }
     } else if(strcmp(req.method,"POST")==0 && strcmp(path,"/api/tasks")==0) {

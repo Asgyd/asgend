@@ -1,8 +1,8 @@
 'use strict';
 /* ASGEND PWA service worker: network-first app shell with offline fallback.
    API traffic (/api/, /v1/) and non-GET requests are never intercepted. */
-const CACHE_NAME = 'asgend-shell-v20261129-1';
-const SHELL = ['/', '/manifest.webmanifest', '/assets/style.css?v=20261129.1', '/assets/app.js?v=20261129.1', '/icon-192.png', '/icon-512.png'];
+const CACHE_NAME = 'asgend-shell-v20261129-2';
+const SHELL = ['/', '/manifest.webmanifest', '/assets/style.css?v=20261129.2', '/assets/app.js?v=20261129.2', '/icon-192.png', '/icon-512.png'];
 const CACHEABLE = new Set(['/', '/index.html', '/manifest.webmanifest', '/assets/style.css', '/assets/app.js', '/icon-192.png', '/icon-512.png']);
 
 self.addEventListener('install', (event) => {

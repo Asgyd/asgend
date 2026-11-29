@@ -3,320 +3,362 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#0f1724">
-  <meta name="asgend-ui-release" content="2026.11.29.1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#faf9f5">
+  <meta name="asgend-ui-release" content="2026.11.29.2">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon-192.png">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>ASGEND — панель агента</title>
-  <link rel="stylesheet" href="/assets/style.css?v=20261129.1">
-  <script src="/assets/app.js?v=20261129.1" defer></script>
+  <title>ASGEND</title>
+  <link rel="stylesheet" href="/assets/style.css?v=20261129.2">
+  <script src="/assets/app.js?v=20261129.2" defer></script>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="brand-mark" aria-hidden="true">A</span>
-    <div><h1>ASGEND</h1><p>Локальная панель оркестратора агентов</p></div>
-  </div>
-  <nav class="tabs" aria-label="Разделы">
-    <button type="button" class="tab active" data-view-target="chat">Рабочее пространство</button>
-    <button type="button" class="tab" data-view-target="dashboard">Очередь задач</button>
-    <button type="button" class="tab" data-view-target="cowork">Cowork</button>
-    <button type="button" class="tab" data-view-target="settings">Настройки</button>
-  </nav>
-  <div class="toolbar">
-    <span id="connection" class="pill muted" role="status">Не подключено</span>
-    <button type="button" id="refresh" class="ghost" title="Обновить данные">Обновить</button>
-    <button type="button" id="themeButton" class="ghost" title="Переключить тему">Светлая тема</button>
-    <button type="button" id="tokenButton" class="ghost" title="Сменить токен доступа">Токен</button>
-  </div>
-</header>
+<div class="app" id="app">
 
-<main>
-  <!-- ======================= Рабочее пространство ======================= -->
-  <section class="view active" id="view-chat" aria-label="Рабочее пространство">
-    <div class="workspace" id="taskWorkspaceGrid">
-      <aside class="card sidebar" aria-label="Список задач">
-        <div class="card-head">
+  <!-- ============================ Sidebar ============================ -->
+  <aside class="sidebar" id="sidebar" aria-label="Навигация">
+    <div class="sidebar-top">
+      <span class="wordmark">ASGEND</span>
+      <button type="button" id="sidebarClose" class="icon-btn only-mobile" aria-label="Закрыть меню">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg>
+      </button>
+    </div>
+
+    <button type="button" id="workspaceNewTask" class="new-task">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>
+      <span>Новая задача</span>
+    </button>
+
+    <nav class="nav" aria-label="Разделы">
+      <button type="button" class="tab active" data-view-target="chat">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12v8H8l-4 3z"/></svg><span>Задачи</span></button>
+      <button type="button" class="tab" data-view-target="dashboard">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M4 10h12M4 15h8"/></svg><span>Очередь</span></button>
+      <button type="button" class="tab" data-view-target="cowork">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-5 0v-4A2.5 2.5 0 0 1 10 3zM5 9.5a5 5 0 0 0 10 0M10 14.5V17"/></svg><span>Cowork</span></button>
+      <button type="button" class="tab" data-view-target="settings">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.5"/><path d="M10 3v2M10 15v2M3 10h2M15 10h2M5 5l1.4 1.4M13.6 13.6L15 15M5 15l1.4-1.4M13.6 6.4L15 5"/></svg><span>Настройки</span></button>
+    </nav>
+
+    <div class="recents">
+      <div class="recents-head">
+        <span>Недавние</span>
+        <button type="button" id="workspaceRefreshTasks" class="icon-btn small" aria-label="Обновить список" title="Обновить">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3h-3"/></svg></button>
+      </div>
+      <input id="workspaceTaskSearch" class="search" type="search" placeholder="Поиск" aria-label="Поиск задач">
+      <div id="workspaceTaskList" class="recent-list"><p class="muted pad">Загрузка…</p></div>
+    </div>
+
+    <div class="sidebar-foot">
+      <span id="connection" class="conn muted" role="status">Не подключено</span>
+      <button type="button" id="themeButton" class="icon-btn small" aria-label="Сменить тему" title="Сменить тему">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 12.5A6 6 0 0 1 7.5 4.5a6 6 0 1 0 8 8z"/></svg></button>
+      <button type="button" id="tokenButton" class="icon-btn small" aria-label="Сменить токен" title="Токен доступа">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="10" r="3"/><path d="M10 10h7M14 10v3M17 10v2"/></svg></button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <!-- ============================ Main ============================ -->
+  <main class="main">
+    <button type="button" id="sidebarOpen" class="icon-btn menu-btn only-mobile" aria-label="Открыть меню">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg></button>
+
+    <!-- Tasks / chat -->
+    <section class="view active" id="view-chat" aria-label="Задачи">
+      <div class="workspace" id="taskWorkspaceGrid">
+        <div class="chat" id="detailPanel">
+          <header class="chat-head" id="chatHead">
+            <div class="chat-title">
+              <h1 id="chatTaskTitle">Новая задача</h1>
+              <div class="chat-meta"><code id="detailId"></code><span id="taskChatStatus" class="status"></span></div>
+            </div>
+            <div class="chat-actions">
+              <button type="button" id="retryChatTask" class="text-btn hidden">Повторить</button>
+              <button type="button" id="cancelChatTask" class="text-btn danger hidden">Отменить</button>
+              <button type="button" id="panelToggle" class="icon-btn hidden" aria-label="Файлы и план" title="Файлы и план">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M12 4v12"/></svg></button>
+              <button type="button" id="closeDetail" class="icon-btn hidden" aria-label="Закрыть задачу" title="Закрыть">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
+            </div>
+          </header>
+
+          <div id="chatEmpty" class="empty-state">
+            <h2 class="greeting">Чем займёмся?</h2>
+            <form id="quickTaskForm" class="composer">
+              <textarea id="quickTaskText" rows="3" maxlength="100000" placeholder="Опишите задачу…" aria-label="Описание новой задачи"></textarea>
+              <div class="composer-bar">
+                <select id="quickAgent" class="ghost-select" aria-label="Агент"><option value="">Автовыбор агента</option></select>
+                <button type="submit" id="quickTaskSubmit" class="send" aria-label="Отправить">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg></button>
+              </div>
+            </form>
+          </div>
+
+          <p id="taskChatSummary" class="summary"></p>
+          <div id="taskChatEvents" class="log hidden" aria-live="polite"></div>
+
+          <form id="taskFollowupForm" class="composer docked hidden">
+            <textarea id="taskFollowupText" rows="1" maxlength="100000" placeholder="Продолжить в той же сессии…" aria-label="Сообщение"></textarea>
+            <div class="composer-bar">
+              <button type="button" id="answerOpen" class="text-btn accent hidden">Ответить на вопрос</button>
+              <span class="hint">Ctrl + Enter</span>
+              <button type="submit" id="taskFollowupSubmit" class="send" aria-label="Отправить">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg></button>
+            </div>
+          </form>
+        </div>
+
+        <aside class="panel hidden" id="sidePanel" aria-label="Файлы и план">
+          <div class="panel-head">
+            <div class="seg-tabs" role="tablist">
+              <button type="button" class="seg active" data-side-target="files" role="tab">Файлы</button>
+              <button type="button" class="seg" data-side-target="plan" role="tab">План</button>
+            </div>
+            <button type="button" id="panelClose" class="icon-btn small" aria-label="Скрыть панель">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg></button>
+          </div>
+
+          <div class="side-view active" id="side-files">
+            <p class="path" id="workspacePath"></p>
+            <div class="file-bar">
+              <button type="button" id="workspaceFolderUp" class="icon-btn small" aria-label="Вверх" title="Вверх" disabled>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15V5M5 10l5-5 5 5"/></svg></button>
+              <code id="workspaceFilePath">/</code>
+              <button type="button" id="workspaceRefreshFiles" class="icon-btn small" aria-label="Обновить файлы" title="Обновить">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3h-3"/></svg></button>
+            </div>
+            <div id="workspaceFiles" class="file-list"><p class="muted pad">Выберите задачу.</p></div>
+            <div class="new-file">
+              <input id="workspaceNewFileName" maxlength="255" placeholder="Новый файл" aria-label="Имя нового файла">
+              <button type="button" id="workspaceCreateFile" class="text-btn">Создать</button>
+            </div>
+            <div id="workspaceEditorPanel" class="editor hidden">
+              <div class="editor-head">
+                <strong id="workspaceEditorName">Файл не выбран</strong>
+                <span id="workspaceEditorState" class="state muted">Не выбран</span>
+              </div>
+              <textarea id="workspaceFileEditor" spellcheck="false" aria-label="Содержимое файла"></textarea>
+              <div class="editor-foot">
+                <span id="workspaceFileMessage" class="muted small" role="status"></span>
+                <button type="button" id="workspaceSaveFile" class="btn primary" disabled>Сохранить</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="side-view" id="side-plan">
+            <p class="muted small" id="planScopeLabel">Общий план</p>
+            <h3>To-do</h3>
+            <form id="todoForm" class="add-line"><input id="todoTitle" maxlength="500" placeholder="Добавить пункт" aria-label="Новый пункт To-do"></form>
+            <div id="todoItems" class="plan-list"></div>
+            <h3>Цели</h3>
+            <form id="goalForm" class="add-line"><input id="goalTitle" maxlength="500" placeholder="Добавить цель" aria-label="Новая цель"></form>
+            <div id="goalItems" class="plan-list"></div>
+            <button type="button" id="refreshPlan" class="text-btn muted-btn">Обновить план</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Queue -->
+    <section class="view" id="view-dashboard" aria-label="Очередь">
+      <div class="page">
+        <h1 class="page-title">Очередь</h1>
+        <p class="stats" id="metrics">
+          <span><b id="m-queued">—</b> в очереди</span>
+          <span><b id="m-running">—</b> выполняются</span>
+          <span><b id="m-waiting">—</b> ждут ответа</span>
+          <span><b id="m-completed">—</b> завершены</span>
+          <span><b id="m-failed">—</b> с ошибкой</span>
+          <span><b id="m-workers">—</b> потоков</span>
+        </p>
+
+        <form id="submitForm" class="composer">
+          <textarea id="task" rows="3" required maxlength="100000" placeholder="Новая задача…" aria-label="Описание задачи"></textarea>
+          <div class="composer-bar">
+            <input id="session" class="ghost-input" maxlength="128" placeholder="Сессия" aria-label="Сессия">
+            <select id="priority" class="ghost-select" aria-label="Приоритет">
+              <option value="0">Приоритет 0</option><option value="1">Приоритет 1</option><option value="2">Приоритет 2</option><option value="3">Приоритет 3</option><option value="4">Приоритет 4</option><option value="5" selected>Приоритет 5</option><option value="6">Приоритет 6</option><option value="7">Приоритет 7</option><option value="8">Приоритет 8</option><option value="9">Приоритет 9</option>
+            </select>
+            <select id="agentSelect" class="ghost-select" aria-label="Агент"><option value="">Автовыбор агента</option></select>
+            <span id="submitMessage" class="muted small" role="status"></span>
+            <button id="submitButton" type="submit" class="send" aria-label="Отправить в очередь">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg></button>
+          </div>
+        </form>
+
+        <div class="section-head">
           <h2>Задачи</h2>
-          <div class="row-actions">
-            <button type="button" id="workspaceRefreshTasks" class="icon" title="Обновить список" aria-label="Обновить список">↻</button>
-            <button type="button" id="workspaceNewTask" class="icon primary" title="Новая задача" aria-label="Новая задача">+</button>
-          </div>
+          <select id="statusFilter" class="ghost-select" aria-label="Фильтр по статусу">
+            <option value="">Все</option><option value="queued">В очереди</option><option value="running">Выполняются</option><option value="waiting_input">Ждут ответа</option><option value="completed">Завершены</option><option value="completed_without_model">Без LLM</option><option value="failed">Ошибка</option><option value="cancelled">Отменены</option>
+          </select>
         </div>
-        <input id="workspaceTaskSearch" type="search" placeholder="Поиск по названию или ID" aria-label="Поиск задач">
-        <div id="workspaceTaskList" class="task-list"><p class="empty">Загрузка…</p></div>
-      </aside>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Задача</th><th>Статус</th><th>Приор.</th><th>Попытки</th><th>Создана</th><th></th></tr></thead>
+          <tbody id="tasksBody"><tr><td colspan="6" class="muted">Загрузка…</td></tr></tbody>
+        </table></div>
 
-      <section class="card chat" id="detailPanel" aria-label="Чат задачи">
-        <div class="chat-head">
-          <div class="chat-title">
-            <h2 id="chatTaskTitle">Выберите задачу</h2>
-            <div class="meta-line"><code id="detailId"></code><span id="taskChatStatus" class="status"></span></div>
-            <div class="meta-line small" id="workspacePath"></div>
-          </div>
-          <div class="row-actions">
-            <button type="button" id="retryChatTask" class="ghost hidden">Повторить</button>
-            <button type="button" id="cancelChatTask" class="danger hidden">Отменить</button>
-            <button type="button" id="closeDetail" class="ghost hidden" title="Закрыть задачу">Закрыть</button>
-          </div>
+        <div class="section-head">
+          <h2>Исчерпали попытки</h2>
+          <button type="button" id="refreshDeadLetters" class="text-btn">Обновить</button>
         </div>
-        <p id="taskChatSummary" class="summary"></p>
-        <div id="chatEmpty" class="chat-empty">
-          <h3>Новая задача</h3>
-          <p>Опишите, что нужно сделать. Задача сохраняется в устойчивой очереди, затем оркестратор выберет агента, разобьёт работу на этапы и покажет ход выполнения здесь.</p>
-          <form id="quickTaskForm" class="stack">
-            <textarea id="quickTaskText" rows="4" maxlength="100000" placeholder="Например: проанализируй модуль и подготовь исправления…" aria-label="Описание новой задачи"></textarea>
-            <div class="row-actions end"><button type="submit" id="quickTaskSubmit" class="primary">Отправить</button></div>
-          </form>
-        </div>
-        <div id="taskChatEvents" class="chat-log hidden" aria-live="polite"></div>
-        <form id="taskFollowupForm" class="composer hidden">
-          <textarea id="taskFollowupText" rows="2" maxlength="100000" placeholder="Продолжение в той же сессии…" aria-label="Сообщение-продолжение"></textarea>
-          <button type="button" id="answerOpen" class="ghost hidden">Ответить на вопрос</button>
-          <button type="submit" id="taskFollowupSubmit" class="primary">Отправить</button>
-        </form>
-      </section>
-
-      <aside class="card side-panel" aria-label="Файлы и план">
-        <div class="segmented" role="tablist">
-          <button type="button" class="seg active" data-side-target="files" role="tab">Файлы</button>
-          <button type="button" class="seg" data-side-target="plan" role="tab">План</button>
-        </div>
-
-        <div class="side-view active" id="side-files">
-          <div class="file-bar">
-            <button type="button" id="workspaceFolderUp" class="icon" title="Вверх" aria-label="Вверх" disabled>↑</button>
-            <code id="workspaceFilePath">/</code>
-            <button type="button" id="workspaceRefreshFiles" class="icon" title="Обновить" aria-label="Обновить файлы">↻</button>
-          </div>
-          <div class="inline-form">
-            <input id="workspaceNewFileName" maxlength="255" placeholder="новый-файл.md" aria-label="Имя нового файла">
-            <button type="button" id="workspaceCreateFile">Создать</button>
-          </div>
-          <div id="workspaceFiles" class="file-list"><p class="empty">Выберите задачу.</p></div>
-          <div id="workspaceEditorPanel" class="editor hidden">
-            <div class="editor-head">
-              <strong id="workspaceEditorName">Файл не выбран</strong>
-              <span id="workspaceEditorState" class="pill muted">Не выбран</span>
-            </div>
-            <textarea id="workspaceFileEditor" spellcheck="false" aria-label="Содержимое файла"></textarea>
-            <div class="editor-foot">
-              <span id="workspaceFileMessage" class="small" role="status"></span>
-              <button type="button" id="workspaceSaveFile" class="primary" disabled>Сохранить</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="side-view" id="side-plan">
-          <div class="card-head"><span id="planScopeLabel" class="small">Общий план</span><button type="button" id="refreshPlan" class="icon" title="Обновить план" aria-label="Обновить план">↻</button></div>
-          <h3>To-do</h3>
-          <form id="todoForm" class="inline-form"><input id="todoTitle" maxlength="500" placeholder="Новый пункт" aria-label="Новый пункт To-do"><button type="submit">Добавить</button></form>
-          <div id="todoItems" class="plan-list"></div>
-          <h3>Цели</h3>
-          <form id="goalForm" class="inline-form"><input id="goalTitle" maxlength="500" placeholder="Новая цель" aria-label="Новая цель"><button type="submit">Добавить</button></form>
-          <div id="goalItems" class="plan-list"></div>
-        </div>
-      </aside>
-    </div>
-  </section>
-
-  <!-- ======================= Очередь задач ======================= -->
-  <section class="view" id="view-dashboard" aria-label="Очередь задач">
-    <div class="metrics" id="metrics">
-      <article><span>В очереди</span><strong id="m-queued">—</strong></article>
-      <article><span>Выполняются</span><strong id="m-running">—</strong></article>
-      <article><span>Ждут ответа</span><strong id="m-waiting">—</strong></article>
-      <article><span>Завершены</span><strong id="m-completed">—</strong></article>
-      <article><span>Ошибки</span><strong id="m-failed">—</strong></article>
-      <article><span>Рабочие потоки</span><strong id="m-workers">—</strong></article>
-    </div>
-
-    <section class="card">
-      <div class="card-head"><div><h2>Новая задача</h2><p class="small">Задача фиксируется в SQLite до подтверждения.</p></div></div>
-      <form id="submitForm" class="stack">
-        <label for="task">Описание</label>
-        <textarea id="task" rows="3" required maxlength="100000" placeholder="Что нужно выполнить?"></textarea>
-        <div class="grid-3">
-          <div><label for="session">Сессия <small>(необязательно)</small></label><input id="session" maxlength="128" placeholder="project-a"></div>
-          <div><label for="priority">Приоритет</label>
-            <select id="priority"><option value="0">0 · фоновый</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5" selected>5 · обычный</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9 · срочный</option></select></div>
-          <div><label for="agentSelect">Агент</label><select id="agentSelect"><option value="">Автовыбор</option></select></div>
-        </div>
-        <div class="row-actions"><button id="submitButton" type="submit" class="primary">Отправить в очередь</button><span id="submitMessage" class="small" role="status"></span></div>
-      </form>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <div><h2>Очередь</h2><p class="small">Последние 100 задач. Приоритеты 0–9 с aging.</p></div>
-        <select id="statusFilter" aria-label="Фильтр по статусу">
-          <option value="">Все статусы</option><option value="queued">В очереди</option><option value="running">Выполняется</option><option value="waiting_input">Ждёт ответа</option><option value="completed">Завершена</option><option value="completed_without_model">Завершена без LLM</option><option value="failed">Ошибка</option><option value="cancelled">Отменена</option>
-        </select>
+        <div class="table-wrap"><table>
+          <tbody id="deadLettersBody"><tr><td class="muted">—</td></tr></tbody>
+        </table></div>
       </div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>Задача</th><th>Статус</th><th>Приоритет</th><th>Попытки</th><th>Создана</th><th></th></tr></thead>
-        <tbody id="tasksBody"><tr><td colspan="6" class="empty">Загрузка…</td></tr></tbody>
-      </table></div>
     </section>
 
-    <section class="card">
-      <div class="card-head"><div><h2>Dead letters</h2><p class="small">Задачи, исчерпавшие попытки. Их можно вернуть в очередь.</p></div><button type="button" id="refreshDeadLetters" class="ghost">Обновить</button></div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>Задача</th><th>Ошибка</th><th>Попытки</th><th></th></tr></thead>
-        <tbody id="deadLettersBody"><tr><td colspan="4" class="empty">—</td></tr></tbody>
-      </table></div>
-    </section>
-  </section>
+    <!-- Cowork -->
+    <section class="view" id="view-cowork" aria-label="Cowork">
+      <div class="page">
+        <div class="title-row">
+          <h1 class="page-title">Cowork</h1>
+          <span id="coworkSessionState" class="state muted">Нет сессии</span>
+        </div>
+        <p class="muted">Голосовой посредник на <code>127.0.0.1:8788</code> собирает отчёт. В очередь он попадёт только после вашего подтверждения.</p>
 
-  <!-- ======================= Cowork ======================= -->
-  <section class="view" id="view-cowork" aria-label="Cowork">
-    <div class="cowork">
-      <section class="card">
-        <div class="card-head"><div><h2>Голосовой посредник</h2><p class="small">Шлюз <code>127.0.0.1:8788</code> собирает отчёт; в очередь он попадает только после подтверждения.</p></div><span id="coworkSessionState" class="pill muted">Нет сессии</span></div>
-        <div id="coworkDialogue" class="cowork-log"><p class="empty">Опишите задачу текстом, голосом или вложением.</p></div>
-        <form id="coworkForm" class="stack">
-          <textarea id="coworkText" rows="3" maxlength="100000" placeholder="Сообщение для посредника…" aria-label="Сообщение Cowork"></textarea>
-          <div class="row-actions wrap">
-            <button type="button" id="coworkRecord" class="ghost">Начать запись</button>
-            <label class="file-button ghost">Вложения<input id="coworkMediaFiles" type="file" multiple accept="audio/*,image/*,video/*"></label>
-            <button type="button" id="coworkAddSelection" class="ghost">Добавить выделение</button>
-            <button type="submit" id="coworkSendTurn" class="primary">Обновить отчёт</button>
+        <div id="coworkDialogue" class="log cowork-log"></div>
+        <form id="coworkForm" class="composer">
+          <textarea id="coworkText" rows="2" maxlength="100000" placeholder="Сообщение посреднику…" aria-label="Сообщение Cowork"></textarea>
+          <div class="composer-bar">
+            <button type="button" id="coworkRecord" class="text-btn">Запись</button>
+            <label class="text-btn file-pick">Вложить<input id="coworkMediaFiles" type="file" multiple accept="audio/*,image/*,video/*"></label>
+            <button type="button" id="coworkAddSelection" class="text-btn">Выделение</button>
+            <span id="coworkSelectionStatus" class="muted small"></span>
+            <button type="submit" id="coworkSendTurn" class="send" aria-label="Обновить отчёт">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg></button>
           </div>
-          <p id="coworkSelectionStatus" class="small">Ничего не выделено.</p>
-          <p id="coworkComposeStatus" class="small" role="status"></p>
         </form>
-      </section>
-      <section class="card hidden" id="coworkReportPanel">
-        <div class="card-head"><h2 id="coworkReportTitle">Отчёт</h2><span id="coworkReportRevision" class="pill muted">v0</span></div>
-        <div id="coworkReport" class="markdown"></div>
-        <audio id="coworkSpeechReply" controls hidden></audio>
-        <div class="row-actions end"><button type="button" id="coworkConfirm" class="primary" disabled>Подтвердить и отправить</button></div>
-      </section>
-      <section class="card">
-        <div class="card-head"><div><h2>Файлы проекта</h2><p class="small" id="coworkProjectLabel">Выберите задачу в рабочем пространстве.</p></div><button type="button" id="coworkRefreshFiles" class="ghost">Обновить</button></div>
+        <p id="coworkComposeStatus" class="muted small" role="status"></p>
+
+        <section class="report hidden" id="coworkReportPanel">
+          <div class="section-head"><h2 id="coworkReportTitle">Отчёт</h2><span id="coworkReportRevision" class="state muted">v0</span></div>
+          <div id="coworkReport" class="prose"></div>
+          <audio id="coworkSpeechReply" controls hidden></audio>
+          <div class="right"><button type="button" id="coworkConfirm" class="btn primary" disabled>Подтвердить и отправить</button></div>
+        </section>
+
+        <div class="section-head">
+          <h2>Файлы проекта</h2>
+          <button type="button" id="coworkRefreshFiles" class="text-btn">Обновить</button>
+        </div>
+        <p class="muted small" id="coworkProjectLabel">Выберите задачу.</p>
         <div class="cowork-files">
-          <div id="coworkProjectFiles" class="file-list"><p class="empty">Нет задачи.</p></div>
+          <div id="coworkProjectFiles" class="file-list"></div>
           <div class="cowork-preview">
-            <div class="card-head"><strong id="coworkPreviewTitle">Предпросмотр</strong><span id="coworkPreviewMeta" class="small">—</span></div>
-            <div id="coworkPreview" class="preview"><p class="empty">Выберите файл.</p></div>
+            <div class="editor-head"><strong id="coworkPreviewTitle">Предпросмотр</strong><span id="coworkPreviewMeta" class="muted small"></span></div>
+            <div id="coworkPreview" class="preview"><p class="muted pad">Выберите файл.</p></div>
             <textarea id="coworkProjectEditor" class="hidden" spellcheck="false" aria-label="Редактор файла проекта"></textarea>
-            <div class="row-actions end">
-              <button type="button" id="coworkAttachProjectSelection" class="ghost" disabled>Выделение в отчёт</button>
-              <button type="button" id="coworkSaveProjectFile" class="primary" disabled>Сохранить</button>
+            <div class="right">
+              <button type="button" id="coworkAttachProjectSelection" class="text-btn" disabled>Выделение в отчёт</button>
+              <button type="button" id="coworkSaveProjectFile" class="btn primary" disabled>Сохранить</button>
             </div>
           </div>
         </div>
-      </section>
-    </div>
-  </section>
-
-  <!-- ======================= Настройки ======================= -->
-  <section class="view" id="view-settings" aria-label="Настройки">
-    <div class="settings-head card">
-      <div class="segmented" role="tablist">
-        <button type="button" class="seg active" data-settings-target="models">Модели</button>
-        <button type="button" class="seg" data-settings-target="nodes">Узлы</button>
-        <button type="button" class="seg" data-settings-target="agents">Агенты</button>
-        <button type="button" class="seg" data-settings-target="json">JSON</button>
-        <button type="button" class="seg" data-settings-target="resources">Ресурсы</button>
       </div>
-      <div class="row-actions">
-        <span id="configState" class="pill muted">—</span>
-        <button type="button" id="reloadConfigs" class="ghost">Перечитать с диска</button>
-        <button type="button" id="saveConfigs" class="primary">Сохранить конфигурацию</button>
+    </section>
+
+    <!-- Settings -->
+    <section class="view" id="view-settings" aria-label="Настройки">
+      <div class="page settings">
+        <div class="title-row">
+          <h1 class="page-title">Настройки</h1>
+          <div class="row">
+            <span id="configState" class="state muted"></span>
+            <button type="button" id="reloadConfigs" class="text-btn">Перечитать</button>
+            <button type="button" id="saveConfigs" class="btn primary">Сохранить</button>
+          </div>
+        </div>
+        <p id="configMessage" class="config-message" role="status"></p>
+
+        <div class="settings-layout">
+          <nav class="settings-nav" aria-label="Разделы настроек">
+            <button type="button" class="active" data-settings-target="models">Модели</button>
+            <button type="button" data-settings-target="nodes">Узлы</button>
+            <button type="button" data-settings-target="agents">Агенты</button>
+            <button type="button" data-settings-target="json">JSON</button>
+            <button type="button" data-settings-target="resources">Ресурсы</button>
+          </nav>
+
+          <div class="settings-body">
+            <div class="settings-view active" id="settings-models">
+              <div class="section-head">
+                <p class="muted small" id="modelDefaults"></p>
+                <div class="row"><button type="button" id="refreshModels" class="text-btn">Обновить</button><button type="button" id="addModel" class="btn">Добавить LLM</button><button type="button" id="addDecisionModel" class="btn">Добавить decision</button></div>
+              </div>
+              <p id="modelRestartNote" class="note hidden">Конфигурация на диске изменена — перезапустите сервер. До перезапуска запуск и остановка моделей недоступны.</p>
+              <div id="modelsList" class="rows"></div>
+            </div>
+
+            <div class="settings-view" id="settings-nodes">
+              <div class="section-head"><p class="muted small">Локальное устройство, LAN или удалённый HTTPS endpoint.</p><button type="button" id="addNode" class="btn">Добавить узел</button></div>
+              <div id="nodesList" class="rows"></div>
+            </div>
+
+            <div class="settings-view" id="settings-agents">
+              <div class="section-head"><p class="muted small">Профили хранятся в <code>config/agents/&lt;id&gt;.json</code>.</p><button type="button" id="addAgent" class="btn">Добавить профиль</button></div>
+              <div class="agents">
+                <div id="agentsList" class="list"></div>
+                <form id="agentForm" class="form hidden">
+                  <label>ID<input id="agentId" readonly></label>
+                  <label>Название<input id="agentName" maxlength="200"></label>
+                  <label>Описание<input id="agentDescription" maxlength="2000"></label>
+                  <label>Модель<select id="agentModel"></select></label>
+                  <label>System prompt<textarea id="agentPrompt" rows="8"></textarea></label>
+                  <div class="two">
+                    <label>Инструменты, по одному на строку<textarea id="agentTools" rows="5" spellcheck="false"></textarea></label>
+                    <label>Skills, по одному на строку<textarea id="agentSkills" rows="5" spellcheck="false"></textarea></label>
+                  </div>
+                  <div><button type="button" id="removeAgent" class="text-btn danger">Удалить профиль</button></div>
+                </form>
+              </div>
+            </div>
+
+            <div class="settings-view" id="settings-json">
+              <label class="code-label">config.json<textarea id="mainConfigEditor" class="code" spellcheck="false"></textarea></label>
+              <label class="code-label">models.json<textarea id="modelsConfigEditor" class="code" spellcheck="false"></textarea></label>
+              <label class="code-label">agents/*.json<textarea id="agentsConfigEditor" class="code" spellcheck="false"></textarea></label>
+            </div>
+
+            <div class="settings-view" id="settings-resources">
+              <div class="section-head"><p class="muted small" id="resourceMode"></p><button type="button" id="refreshResources" class="text-btn">Обновить</button></div>
+              <div id="resourceDirectories" class="paths"></div>
+              <div id="resourceGroups" class="rows"></div>
+            </div>
+          </div>
+        </div>
       </div>
-    </div>
-    <p id="configMessage" class="config-message" role="status"></p>
-
-    <div class="settings-view active" id="settings-models">
-      <section class="card">
-        <div class="card-head"><div><h2>Модели</h2><p class="small" id="modelDefaults"></p></div>
-          <div class="row-actions"><button type="button" id="refreshModels" class="ghost">Обновить</button><button type="button" id="addModel">+ LLM</button><button type="button" id="addDecisionModel">+ Decision</button></div></div>
-        <p id="modelRestartNote" class="note hidden">Файлы конфигурации на диске отличаются от загруженных — перезапустите сервер, чтобы применить изменения. Запуск/остановка моделей заблокированы до перезапуска.</p>
-        <div id="modelsList" class="cards"></div>
-      </section>
-    </div>
-
-    <div class="settings-view" id="settings-nodes">
-      <section class="card">
-        <div class="card-head"><div><h2>Узлы</h2><p class="small">Локальное устройство, LAN или удалённый HTTPS endpoint.</p></div>
-          <div class="row-actions"><button type="button" id="addNode">+ Узел</button></div></div>
-        <div id="nodesList" class="cards"></div>
-      </section>
-    </div>
-
-    <div class="settings-view" id="settings-agents">
-      <section class="card">
-        <div class="card-head"><div><h2>Профили агентов</h2><p class="small">Каждый профиль хранится в <code>config/agents/&lt;id&gt;.json</code>.</p></div>
-          <div class="row-actions"><button type="button" id="addAgent">+ Профиль</button></div></div>
-        <div class="agents">
-          <div id="agentsList" class="list"></div>
-          <form id="agentForm" class="stack hidden">
-            <div class="grid-2">
-              <div><label for="agentId">ID</label><input id="agentId" readonly></div>
-              <div><label for="agentName">Название</label><input id="agentName" maxlength="200"></div>
-            </div>
-            <label for="agentDescription">Описание</label><input id="agentDescription" maxlength="2000">
-            <label for="agentModel">Модель</label><select id="agentModel"></select>
-            <label for="agentPrompt">System prompt</label><textarea id="agentPrompt" rows="8"></textarea>
-            <div class="grid-2">
-              <div><label for="agentTools">Инструменты (по одному на строку)</label><textarea id="agentTools" rows="5" spellcheck="false"></textarea></div>
-              <div><label for="agentSkills">Skills (по одному на строку)</label><textarea id="agentSkills" rows="5" spellcheck="false"></textarea></div>
-            </div>
-            <div class="row-actions"><button type="button" id="removeAgent" class="danger">Удалить профиль</button><span class="small">Изменения попадают в черновик; запишите их кнопкой «Сохранить конфигурацию».</span></div>
-          </form>
-        </div>
-      </section>
-    </div>
-
-    <div class="settings-view" id="settings-json">
-      <section class="card">
-        <div class="card-head"><div><h2>Конфигурация как JSON</h2><p class="small">Прямое редактирование черновика. Сервер проверит файлы при сохранении.</p></div></div>
-        <div class="json-grid">
-          <div><label for="mainConfigEditor">config.json</label><textarea id="mainConfigEditor" class="code" spellcheck="false"></textarea></div>
-          <div><label for="modelsConfigEditor">models.json</label><textarea id="modelsConfigEditor" class="code" spellcheck="false"></textarea></div>
-          <div><label for="agentsConfigEditor">agents/*.json (массив)</label><textarea id="agentsConfigEditor" class="code" spellcheck="false"></textarea></div>
-        </div>
-      </section>
-    </div>
-
-    <div class="settings-view" id="settings-resources">
-      <section class="card">
-        <div class="card-head"><div><h2>Ресурсы</h2><p class="small" id="resourceMode"></p></div><button type="button" id="refreshResources" class="ghost">Обновить</button></div>
-        <div id="resourceDirectories" class="paths"></div>
-        <div id="resourceGroups" class="cards"></div>
-      </section>
-    </div>
-  </section>
-</main>
+    </section>
+  </main>
+</div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <dialog id="tokenDialog">
-  <form method="dialog" id="tokenForm" class="stack">
+  <form method="dialog" id="tokenForm" class="form">
     <h2>Токен доступа</h2>
-    <p class="small">Значение <code>ui.auth_token</code> из <code>config/config.json</code>. Хранится только в sessionStorage этой вкладки.</p>
+    <p class="muted small">Значение <code>ui.auth_token</code> из <code>config/config.json</code>. Хранится только в этой вкладке.</p>
     <input id="tokenInput" type="password" autocomplete="off" required aria-label="Токен доступа">
-    <div class="row-actions end"><button type="submit" value="ok" class="primary">Подключиться</button></div>
+    <div class="right"><button type="submit" value="ok" class="btn primary">Подключиться</button></div>
   </form>
 </dialog>
 
 <dialog id="questionDialog">
-  <form id="questionDialogForm" class="stack">
+  <form id="questionDialogForm" class="form">
     <h2 id="questionTitle">Уточнение</h2>
-    <p id="questionContext" class="small"></p>
-    <div id="questionList" class="stack"></div>
-    <div class="row-actions end"><button type="button" id="answerDismiss" class="ghost">Позже</button><button type="submit" id="answerSubmit" class="primary">Отправить ответ</button></div>
+    <p id="questionContext" class="muted small"></p>
+    <div id="questionList" class="form"></div>
+    <div class="right"><button type="button" id="answerDismiss" class="text-btn">Позже</button><button type="submit" id="answerSubmit" class="btn primary">Ответить</button></div>
   </form>
 </dialog>
 
 <dialog id="formDialog">
-  <form id="formDialogForm" class="stack">
+  <form id="formDialogForm" class="form">
     <h2 id="formDialogTitle">Форма</h2>
     <div id="formDialogFields" class="form-grid"></div>
-    <div class="row-actions end"><button type="button" id="formDialogCancel" class="ghost">Отмена</button><button type="submit" id="formDialogSave" class="primary">Добавить</button></div>
+    <div class="right"><button type="button" id="formDialogCancel" class="text-btn">Отмена</button><button type="submit" id="formDialogSave" class="btn primary">Добавить</button></div>
   </form>
 </dialog>
 </body>
