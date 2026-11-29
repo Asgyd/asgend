@@ -69,8 +69,8 @@
     <!-- Tasks / chat -->
     <section class="view active" id="view-chat" aria-label="Задачи">
       <div class="workspace" id="taskWorkspaceGrid">
-        <div class="chat" id="detailPanel">
-          <header class="chat-head" id="chatHead">
+        <div class="chat">
+          <header class="chat-head">
             <div class="chat-title">
               <h1 id="chatTaskTitle">Новая задача</h1>
               <div class="chat-meta"><code id="detailId"></code><span id="taskChatStatus" class="status"></span></div>
@@ -337,7 +337,7 @@
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <dialog id="tokenDialog">
-  <form method="dialog" id="tokenForm" class="form">
+  <form method="dialog" class="form">
     <h2>Токен доступа</h2>
     <p class="muted small">Значение <code>ui.auth_token</code> из <code>config/config.json</code>. Хранится только в этой вкладке.</p>
     <input id="tokenInput" type="password" autocomplete="off" required aria-label="Токен доступа">

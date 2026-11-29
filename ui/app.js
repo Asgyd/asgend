@@ -1659,8 +1659,7 @@ function bind() {
   $('answerOpen').addEventListener('click', () => {
     const fromResult = state.task?.result ? questionsFrom(state.task.result) : [];
     const questions = state.pendingQuestions.length ? state.pendingQuestions : fromResult.length ? fromResult : [{ question: 'Ответ для агента' }];
-    state.questionEventId = -2;
-    showQuestions(-3, questions);
+    showQuestions(-3, questions); /* negative id: explicit request, never deduplicated */
   });
   $('answerDismiss').addEventListener('click', () => $('questionDialog').close());
   $('questionDialogForm').addEventListener('submit', submitAnswers);

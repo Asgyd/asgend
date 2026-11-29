@@ -1,8 +1,8 @@
 # Архитектура
 
-- `server.c`: TCP + Unix listener, optional loopback-only HTTP UI, strict request framing, token auth, Host guard and worker pool.
+- `server.c`: TCP + Unix listener, optional loopback-only HTTP UI, strict request framing, token auth, Host guard and worker pool. HTTP-слой табличный: статические файлы UI (`UI_ASSETS`), действия `files`/`plan` (`FILE_ACTIONS`, `PLAN_ACTIONS`) и общие сопоставители путей задач и моделей; запрос транслируется в RPC-команду и исполняется тем же `server_handle_request`.
 - `db.c`: SQLite/WAL очередь с полем приоритета, aging против starvation, атомарным claim через `BEGIN IMMEDIATE`, idempotency, retries, cancellation, restart recovery и история сессий.
-- `orchestrator.c`: отдельная decision-модель/резервный выбор агента, три этапа декомпозиции, критическая проверка, формализация и сбор результатов. Для каждого этапа четыре классификатора ресурсов работают параллельно.
+- `orchestrator.c`: отдельная decision-модель/резервный выбор агента, три этапа декомпозиции, критическая проверка, формализация и сбор результатов. Выполнение задачи (`orchestrator_execute`) держит все владеемые JSON-объекты в структуре `TaskRun` с единой очисткой; шаги разбиты на `task_run_prepare`, `task_run_analyze`, `task_run_step`, `task_run_finish`. Для каждого этапа четыре классификатора ресурсов работают параллельно.
 - `agent.c`: prompt из профиля агента и skills/knowledge, ограниченный цикл LLM/tool calling, контекст прошлых сообщений.
 - `llm.c` + `net.c`: ограниченный libcurl клиент для OpenAI-compatible Chat Completions и единичная безопасная инициализация libcurl до запуска потоков.
 - `models.c`: реестр обычных LLM/decision-моделей и Nodes (local/LAN/Internet), валидация HTTPS для Internet nodes, ленивый/boot-запуск локальных процессов, readiness polling, health/status и остановка process group.
@@ -10,6 +10,7 @@
 - `tools.c`: allow-listed `echo`, `current_time`, `knowledge_search` и маршрутизация в MCP.
 - `mcp.c`: запуск MCP процессов без shell, stdio JSON-RPC, handshake/discovery/call, persistent supervisor с restart/backoff для дочерних stdio-сервисов, остановка process group и OS-level sandbox (rlimits, UID drop, no_new_privs, seccomp, optional/fail-closed Landlock).
 - `agents.c` и `config.c`: профили агентов и валидация настроек.
+- `memory/`: индекс памяти проекта (`asgend_memory`): сканирование, извлечение текста, обогащение, эмбеддинги, чанки, граф ссылок, ANN и поиск. Все HTTP-вызовы моделей идут через общий клиент `memory/http.c` (нормализация endpoint, политика HTTPS для ключей, лимит ответа 4 МиБ, строгий разбор JSON).
 - `ui/`: веб-панель (GUI агента) — статические `index.html`, `app.js`, `style.css` и PWA-файлы, которые `server.c` отдаёт с loopback-листенера без сборки и внешних зависимостей.
 
 ## Веб-панель

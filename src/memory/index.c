@@ -1038,52 +1038,99 @@ static int process_seen_files(ScanContext *ctx) {
     return 0;
 }
 
+typedef struct {
+    int64_t id, size, mtime;
+    char *path;
+    char hash[65];
+    bool has_hash;
+} MissingFile;
+
+static void free_missing_files(MissingFile *items, size_t count) {
+    for (size_t i = 0; i < count; ++i) free(items[i].path);
+    free(items);
+}
+
+/* Collect live files not seen by this scan (copied: rows are updated afterwards). */
+static int collect_missing_files(ScanContext *ctx, MissingFile **items_out, size_t *count_out) {
+    static const char sql[] =
+        "SELECT file_id,relative_path,file_size,mtime_ns,sha256 FROM files WHERE deleted_at IS NULL AND last_seen_scan_id<>?1";
+    *items_out = NULL;
+    *count_out = 0;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(ctx->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return sqlite_error(ctx->db, ctx->error, ctx->error_size, "prepare missing files");
+    sqlite3_bind_int64(stmt, 1, ctx->scan_id);
+    MissingFile *items = NULL;
+    size_t count = 0, capacity = 0;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (count == capacity) {
+            size_t next = capacity ? capacity * 2 : 32;
+            MissingFile *grown = next <= SIZE_MAX / sizeof(*items) ? realloc(items, next * sizeof(*items)) : NULL;
+            if (!grown) { set_error(ctx->error, ctx->error_size, "out of memory collecting deleted paths"); goto fail; }
+            items = grown;
+            capacity = next;
+        }
+        MissingFile *item = &items[count];
+        memset(item, 0, sizeof(*item));
+        item->path = strdup((const char *)sqlite3_column_text(stmt, 1));
+        if (!item->path) { set_error(ctx->error, ctx->error_size, "out of memory copying deleted path"); goto fail; }
+        ++count;
+        item->id = sqlite3_column_int64(stmt, 0);
+        item->size = sqlite3_column_int64(stmt, 2);
+        item->mtime = sqlite3_column_int64(stmt, 3);
+        const char *hash = (const char *)sqlite3_column_text(stmt, 4);
+        if (hash && strlen(hash) == 64) { memcpy(item->hash, hash, 65); item->has_hash = true; }
+    }
+    if (rc != SQLITE_DONE) { sqlite_error(ctx->db, ctx->error, ctx->error_size, "read deleted paths"); goto fail; }
+    sqlite3_finalize(stmt);
+    *items_out = items;
+    *count_out = count;
+    return 0;
+fail:
+    sqlite3_finalize(stmt);
+    free_missing_files(items, count);
+    return -1;
+}
+
+/* Mark every unseen file deleted and record the event and snapshot. */
+static int mark_unseen_files_deleted(ScanContext *ctx) {
+    MissingFile *items = NULL;
+    size_t count = 0;
+    if (collect_missing_files(ctx, &items, &count) != 0) return -1;
+    int rc = -1;
+    sqlite3_stmt *update = NULL;
+    if (count && sqlite3_prepare_v2(ctx->db,
+            "UPDATE files SET status='deleted',deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+            "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE file_id=?1", -1, &update, NULL) != SQLITE_OK) {
+        sqlite_error(ctx->db, ctx->error, ctx->error_size, "prepare delete update");
+        goto done;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const MissingFile *item = &items[i];
+        const char *hash = item->has_hash ? item->hash : NULL;
+        sqlite3_reset(update);
+        sqlite3_bind_int64(update, 1, item->id);
+        if (sqlite3_step(update) != SQLITE_DONE) { sqlite_error(ctx->db, ctx->error, ctx->error_size, "mark deleted file"); goto done; }
+        if (insert_event(ctx->db, ctx->scan_id, item->id, "deleted", item->path, NULL, hash,
+                         "path not present in complete scan", ctx->error, ctx->error_size) != 0 ||
+            insert_snapshot(ctx->db, ctx->scan_id, item->id, item->path, item->size, item->mtime, hash, "deleted",
+                            ctx->error, ctx->error_size) != 0) goto done;
+        ctx->result.deleted++;
+    }
+    rc = 0;
+done:
+    sqlite3_finalize(update);
+    free_missing_files(items, count);
+    return rc;
+}
+
 static int reconcile_scan(ScanContext *ctx) {
     if (exec_sql(ctx->db, "BEGIN IMMEDIATE", ctx->error, ctx->error_size) != 0) return -1;
     if (process_seen_files(ctx) != 0) goto fail;
 
     /* A directory traversal error makes deletions ambiguous, so preserve unseen paths. */
-    if (ctx->result.walk_errors == 0) {
-        sqlite3_stmt *missing = NULL;
-        const char *select_sql = "SELECT file_id,relative_path,file_size,mtime_ns,sha256 FROM files WHERE deleted_at IS NULL AND last_seen_scan_id<>?1";
-        if (sqlite3_prepare_v2(ctx->db, select_sql, -1, &missing, NULL) != SQLITE_OK) { sqlite_error(ctx->db, ctx->error, ctx->error_size, "prepare missing files"); goto fail; }
-        sqlite3_bind_int64(missing, 1, ctx->scan_id);
-        typedef struct { int64_t id,size,mtime; char *path; char hash[65]; bool has_hash; } MissingFile;
-        MissingFile *items = NULL; size_t count = 0, capacity = 0;
-        int rc;
-        while ((rc = sqlite3_step(missing)) == SQLITE_ROW) {
-            if (count == capacity) {
-                size_t next = capacity ? capacity * 2 : 32;
-                if (next < capacity || next > SIZE_MAX / sizeof(*items)) { set_error(ctx->error, ctx->error_size, "too many missing files"); free(items); sqlite3_finalize(missing); goto fail; }
-                MissingFile *grown = realloc(items, next * sizeof(*items));
-                if (!grown) { set_error(ctx->error, ctx->error_size, "out of memory collecting deleted paths"); free(items); sqlite3_finalize(missing); goto fail; }
-                items = grown; capacity = next;
-            }
-            MissingFile *item = &items[count++]; memset(item, 0, sizeof(*item));
-            item->id = sqlite3_column_int64(missing, 0); item->path = strdup((const char *)sqlite3_column_text(missing, 1));
-            item->size = sqlite3_column_int64(missing, 2); item->mtime = sqlite3_column_int64(missing, 3);
-            const unsigned char *hash = sqlite3_column_text(missing, 4);
-            if (hash && strlen((const char *)hash) == 64) { snprintf(item->hash, sizeof(item->hash), "%s", (const char *)hash); item->has_hash = true; }
-            if (!item->path) { set_error(ctx->error, ctx->error_size, "out of memory copying deleted path"); for(size_t i=0;i<count;i++) free(items[i].path); free(items); sqlite3_finalize(missing); goto fail; }
-        }
-        sqlite3_finalize(missing);
-        if (rc != SQLITE_DONE) { for(size_t i=0;i<count;i++) free(items[i].path); free(items); sqlite_error(ctx->db, ctx->error, ctx->error_size, "read deleted paths"); goto fail; }
-        for (size_t i = 0; i < count; ++i) {
-            sqlite3_stmt *update = NULL;
-            if (sqlite3_prepare_v2(ctx->db, "UPDATE files SET status='deleted',deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE file_id=?1", -1, &update, NULL) != SQLITE_OK) { for(size_t j=i;j<count;j++) free(items[j].path); for(size_t j=0;j<i;j++) free(items[j].path); free(items); sqlite_error(ctx->db, ctx->error, ctx->error_size, "prepare delete update"); goto fail; }
-            sqlite3_bind_int64(update, 1, items[i].id);
-            int update_rc = sqlite3_step(update); sqlite3_finalize(update);
-            if (update_rc != SQLITE_DONE || insert_event(ctx->db, ctx->scan_id, items[i].id, "deleted", items[i].path, NULL, items[i].has_hash ? items[i].hash : NULL, "path not present in complete scan", ctx->error, ctx->error_size) != 0 || insert_snapshot(ctx->db, ctx->scan_id, items[i].id, items[i].path, items[i].size, items[i].mtime, items[i].has_hash ? items[i].hash : NULL, "deleted", ctx->error, ctx->error_size) != 0) {
-                for (size_t j = 0; j < count; ++j) free(items[j].path);
-                free(items);
-                if (update_rc != SQLITE_DONE) sqlite_error(ctx->db, ctx->error, ctx->error_size, "mark deleted file");
-                goto fail;
-            }
-            ctx->result.deleted++;
-        }
-        for (size_t i = 0; i < count; ++i) free(items[i].path);
-        free(items);
-    }
+    if (ctx->result.walk_errors == 0 && mark_unseen_files_deleted(ctx) != 0) goto fail;
 
     sqlite3_stmt *finish = NULL;
     const char *finish_sql = "UPDATE scan_runs SET completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),status=?1,files_seen=?2,added_count=?3,modified_count=?4,deleted_count=?5,renamed_count=?6,restored_count=?7,file_errors=?8,walk_errors=?9,skipped_symlinks=?10,skipped_mountpoints=?11 WHERE scan_id=?12";
