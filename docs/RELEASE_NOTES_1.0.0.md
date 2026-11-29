@@ -51,4 +51,4 @@ No API, schema or state-machine change: the database stays at schema version 3 a
 
 ## Verification
 
-See `IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md` for commands, environment and results, and `docs/RELEASE_STATUS.md` for the gate ledger.
+See журнал итерации 17 (удалён при очистке репозитория 2026-11-29) for commands, environment and results, and `docs/RELEASE_STATUS.md` for the gate ledger.

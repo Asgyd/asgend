@@ -131,7 +131,25 @@ printf '{"op":"submit","task":"Plan a C module","session_id":"demo"}\n' | nc 127
 
 ## Local web UI API
 
-When `ui.enabled` is true, open `http://127.0.0.1:<ui.port>/` and enter `ui.auth_token`. The HTTP API uses `X-AO-Token` and exposes `GET /api/health`, `GET /api/agents`, `GET /api/tasks`, `GET /api/tasks/<id>`, `POST /api/tasks`, and `POST /api/tasks/<id>/cancel`. The browser listener binds only to loopback and checks the `Host` header; do not reverse-proxy it to a public interface without designing a separate authenticated deployment architecture.
+When `ui.enabled` is true, open `http://127.0.0.1:<ui.port>/` and enter `ui.auth_token`. Every `/api/*` request needs the `X-AO-Token` header. Task endpoints map onto the RPC operations above:
+
+| HTTP | RPC |
+|---|---|
+| `GET /api/health` | `health` |
+| `GET /api/agents` | `list_agents` |
+| `GET /api/tasks?status=<status>` | `list_tasks` (limit 100) |
+| `POST /api/tasks` | `submit` (body is the submit object without `op`) |
+| `GET /api/tasks/<id>` | `status` |
+| `GET /api/tasks/<id>/events?after_id=&limit=` | `events` (`limit` 1..500) |
+| `POST /api/tasks/<id>/answer` | `answer` |
+| `POST /api/tasks/<id>/cancel` | `cancel` |
+| `POST /api/tasks/<id>/retry` | `retry_task` |
+| `POST /api/tasks/<id>/files` with `action` = `list`, `read`, `write`, `read_bytes`, `artifact_list` | `workspace_list`, `workspace_read`, `workspace_write`, `workspace_read_bytes`, `artifact_list` |
+| `GET /api/dead_letters` | `dead_letters` (limit 100) |
+| `GET /api/plan?scope_id=&kind=` | `plan_list` |
+| `POST /api/plan` with `action` = `add`, `update`, `delete` | `plan_add`, `plan_update`, `plan_delete` |
+
+Malformed JSON bodies and unknown `action` values on known endpoints return HTTP 400; unknown routes return 404. The browser listener binds only to loopback and checks the `Host` header; do not reverse-proxy it to a public interface without designing a separate authenticated deployment architecture.
 
 Administrative model/config endpoints (same `X-AO-Token`):
 

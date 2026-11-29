@@ -2,7 +2,7 @@
   "release_version": "1.0.0",
   "candidate_version": "1.0.0",
   "release_ready": true,
-  "evidence_environment": "2026-10-22, WSL2 Arch Linux x86_64 (8 vCPU / 12 GiB after the host limit was raised; Python 3.14, GCC, CMake/Ninja), Docker 29.9 + Compose 5.6, postgres:16-alpine (16.15) with matching PG16 client tools, Qt 6.12 (Arch), Qt 6.4.2 (ubuntu:24.04 container), Qt 6.10.2 (fedora:42 container), Flutter 3.29.3 / Dart 3.7.2, JDK 17, Android SDK 35 / NDK 27. Full log summary: IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md. Hosted CI has not been observed from this environment; the workflows run the same commands.",
+  "evidence_environment": "2026-10-22, WSL2 Arch Linux x86_64 (8 vCPU / 12 GiB after the host limit was raised; Python 3.14, GCC, CMake/Ninja), Docker 29.9 + Compose 5.6, postgres:16-alpine (16.15) with matching PG16 client tools, Qt 6.12 (Arch), Qt 6.4.2 (ubuntu:24.04 container), Qt 6.10.2 (fedora:42 container), Flutter 3.29.3 / Dart 3.7.2, JDK 17, Android SDK 35 / NDK 27. Hosted CI has not been observed from this environment; the workflows run the same commands.",
   "gates": [
     {
       "id": "version_consistency",

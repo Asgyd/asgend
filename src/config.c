@@ -278,7 +278,12 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     }
 
     char absolute[AO_MAX_PATH];
-    if (!realpath(path, absolute)) {
+    char *resolved_config = realpath(path, NULL);
+    if (resolved_config) {
+        int copy_rc = string_copy(absolute, sizeof(absolute), resolved_config);
+        free(resolved_config);
+        if (copy_rc != 0) { json_object_put(root_json); set_error(err, err_size, "config path too long"); return -1; }
+    } else {
         if (path[0] == '/') {
             if (string_copy(absolute, sizeof(absolute), path) != 0) {
                 json_object_put(root_json); set_error(err, err_size, "config path too long"); return -1;

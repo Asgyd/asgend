@@ -1793,14 +1793,14 @@ static int start_server(Runtime *rt, size_t index, bool refresh_tools, char *err
         if (dup2(to_child[0], STDIN_FILENO) < 0 ||
             dup2(from_child[1], STDOUT_FILENO) < 0 ||
             dup2(launch_pipe[0], 3) < 0) {
-            (void)write(STDERR_FILENO, setup_error, sizeof(setup_error) - 1);
+            if (write(STDERR_FILENO, setup_error, sizeof(setup_error) - 1) < 0) { /* best-effort diagnostic */ }
             _exit(126);
         }
         /* dup2(fd, fd) does not clear FD_CLOEXEC when the control pipe
            already occupies descriptor 3. */
         int control_flags = fcntl(3, F_GETFD);
         if (control_flags < 0 || fcntl(3, F_SETFD, control_flags & ~FD_CLOEXEC) != 0) {
-            (void)write(STDERR_FILENO, setup_error, sizeof(setup_error) - 1);
+            if (write(STDERR_FILENO, setup_error, sizeof(setup_error) - 1) < 0) { /* best-effort diagnostic */ }
             _exit(126);
         }
         bool descriptors_closed = false;
@@ -1813,7 +1813,7 @@ static int start_server(Runtime *rt, size_t index, bool refresh_tools, char *err
             for (int fd = 4; fd < max_fd; ++fd) (void)close(fd);
         }
         execve(self_path, helper_argv, helper_env);
-        (void)write(STDERR_FILENO, "cannot exec MCP launcher\n", sizeof("cannot exec MCP launcher\n") - 1);
+        if (write(STDERR_FILENO, "cannot exec MCP launcher\n", sizeof("cannot exec MCP launcher\n") - 1) < 0) { /* best-effort diagnostic */ }
         _exit(127);
     }
 

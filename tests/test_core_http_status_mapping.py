@@ -74,6 +74,17 @@ with tempfile.TemporaryDirectory(prefix="ao-core-http-status-") as td:
         assert code == 400 and body.get("ok") is False, (code, body)
         code, body = request_raw("/api/not-a-route", b"{}")
         assert code == 404 and body.get("ok") is False, (code, body)
+        code, body = request("/api/tasks", {"task": "status mapping probe", "idempotency_key": "http-status-probe"})
+        assert code in (200, 202) and body.get("ok") is True, (code, body)
+        task_id = body["task_id"]
+        code, body = request(f"/api/tasks/{task_id}/files", {"action": "drop-everything"})
+        assert code == 400 and body.get("ok") is False, (code, body, "unknown file action is a client error")
+        code, body = request("/api/tasks?status=queued&limit=5")
+        assert code == 200 and all(t["status"] == "queued" for t in body["tasks"]), (code, body)
+        code, body = request("/api/dead_letters")
+        assert code == 200 and isinstance(body.get("dead_letters"), list), (code, body)
+        code, body = request("/api/tasks/not-a-real-task-id/retry", {})
+        assert code == 404 and body.get("ok") is False, (code, body, "retry of unknown task is HTTP 404")
     finally:
         module.stop_server(proc)
 print("core HTTP status mapping tests passed")

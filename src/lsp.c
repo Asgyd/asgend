@@ -328,7 +328,7 @@ static int start_lsp(LSPServer *server, char *err, size_t err_size) {
         (void)setpgid(0, 0);
         (void)dup2(to_child[0], STDIN_FILENO); (void)dup2(from_child[1], STDOUT_FILENO);
         close(to_child[0]); close(to_child[1]); close(from_child[0]); close(from_child[1]);
-        if (server->config.root_dir[0]) (void)chdir(server->config.root_dir);
+        if (server->config.root_dir[0] && chdir(server->config.root_dir) != 0) _exit(126);
         char *argv[AO_MAX_LSP_ARGS + 2];
         argv[0] = server->config.command;
         for (size_t i = 0; i < server->config.arg_count; ++i) argv[i + 1] = server->config.args[i];

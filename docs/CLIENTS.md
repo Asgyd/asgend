@@ -45,7 +45,7 @@ CI выполняет те же шаги и публикует unsigned APK. Н�
 
 Linux runner не включён в исходный архив. Для desktop-сборки создайте platform runner из временного проекта, скопируйте только `linux/` и не заменяйте `lib/`. Установите `clang`, `cmake`, `ninja`, `pkgconf`, GTK 3 development headers, `make` и `libsecret-1-dev` (для платформенного secret store), затем выполните `flutter build linux --release`.
 
-Проверено 2026-10-22 на закреплённом Flutter 3.29.3: `flutter analyze` — без замечаний, `flutter test` — 20/20, unsigned release APK собирается, приложение запускается в эмуляторе Android 14. Подробности — [`../IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md`](../IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md).
+Проверено 2026-10-22 на закреплённом Flutter 3.29.3: `flutter analyze` — без замечаний, `flutter test` — 20/20, unsigned release APK собирается, приложение запускается в эмуляторе Android 14. Подробности — `../IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md` (журнал итерации удалён при очистке репозитория 2026-11-29).
 
 ## Нативный Qt 6 клиент Linux
 

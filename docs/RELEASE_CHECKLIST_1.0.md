@@ -2,7 +2,7 @@
 
 **Current decision: STABLE — approved by the maintainer on 2026-10-22.** All required gates passed; every component is versioned `1.0.0` (Flutter build `1.0.0+2`); `release/versions.json` has `release_approved: true`, `release_channel: "stable"`. Tagging `v1.0.0` triggers the `release-gate` workflow, which re-runs `scripts/check_release_readiness.py --strict`.
 
-The machine-readable source of truth is [`../release/1.0.0-gates.json`](../release/1.0.0-gates.json). The generated status report is [`RELEASE_STATUS.md`](RELEASE_STATUS.md). Full run log and environment: [`../IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md`](../IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md).
+The machine-readable source of truth is [`../release/1.0.0-gates.json`](../release/1.0.0-gates.json). The generated status report is [`RELEASE_STATUS.md`](RELEASE_STATUS.md). Full run log and environment: `../IMPLEMENTATION-STATUS-2026-10-22-ITERATION-17.md` (журнал итерации удалён при очистке репозитория 2026-11-29).
 
 ```sh
 python3 scripts/check_release_readiness.py --write-report

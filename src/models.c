@@ -1627,7 +1627,11 @@ static int start_child(LocalModel *m, char *err, size_t err_size) {
     }
     if (pid == 0) {
         (void)setpgid(0, 0);
-        (void)chdir(m->working_directory);
+        if (m->working_directory[0] && chdir(m->working_directory) != 0) {
+            static const char msg[] = "model working_directory is not accessible\n";
+            if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0) { /* nothing else to report */ }
+            _exit(126);
+        }
         (void)umask(0077);
         struct rlimit core = {0, 0}; (void)setrlimit(RLIMIT_CORE, &core);
         int logfd = open(m->log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -1642,7 +1646,7 @@ static int start_child(LocalModel *m, char *err, size_t err_size) {
         for (int fd = 3; fd < 65536; ++fd) (void)close(fd);
 #endif
         execv(m->executable, argv);
-        (void)write(STDERR_FILENO, "model execv failed\n", sizeof("model execv failed\n") - 1);
+        if (write(STDERR_FILENO, "model execv failed\n", sizeof("model execv failed\n") - 1) < 0) { /* best-effort diagnostic */ }
         _exit(127);
     }
     (void)setpgid(pid, pid);

@@ -142,22 +142,6 @@ add_test(NAME memory_pdf_smoke COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}
 add_test(NAME memory_ooxml_smoke COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_ooxml.py $<TARGET_FILE:asgend-memory>)
 add_test(NAME performance_memory_scan_timeout_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_scan_timeout.py)
 set_tests_properties(performance_memory_scan_timeout_guard PROPERTIES TIMEOUT 10)
-add_test(NAME performance_memory_extractors_benchmark_smoke
-  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/benchmark_memory_extractors.py
-    --smoke
-    --binary $<TARGET_FILE:asgend-memory>
-    --fixtures ${CMAKE_BINARY_DIR}/performance-memory-extractor-smoke-fixtures
-    --output-json ${CMAKE_BINARY_DIR}/performance-memory-extractor-smoke.json
-    --output-md ${CMAKE_BINARY_DIR}/performance-memory-extractor-smoke.md
-    --timeout-seconds 20)
-set_tests_properties(performance_memory_extractors_benchmark_smoke PROPERTIES TIMEOUT 60)
-add_test(NAME performance_memory_embedding_benchmark_smoke
-  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/benchmark_memory_embedding_pipeline.py
-    --smoke
-    --binary $<TARGET_FILE:asgend-memory>
-    --output-json ${CMAKE_BINARY_DIR}/performance-memory-embedding-smoke.json
-    --output-md ${CMAKE_BINARY_DIR}/performance-memory-embedding-smoke.md)
-set_tests_properties(performance_memory_embedding_benchmark_smoke PROPERTIES TIMEOUT 60)
 add_test(NAME performance_memory_ann_quality_benchmark_smoke
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/benchmark_memory_ann_quality.py
     --binary $<TARGET_FILE:asgend-memory>

@@ -844,8 +844,8 @@ def make_inline_browser_test_document(project, token, task_one_id, task_two_id):
     mock_api = (mock_api.replace('__TOKEN__', json.dumps(token))
                 .replace('__TASK_ONE__', json.dumps(task_one_id))
                 .replace('__TASK_TWO__', json.dumps(task_two_id)))
-    html = html.replace('<link rel="stylesheet" href="/assets/style.css">', '<style>' + css + '</style>')
-    html = html.replace('<script src="/assets/app.js" defer></script>', '')
+    html = re.sub(r'<link rel="stylesheet" href="/assets/style\.css[^"]*">', lambda _m: '<style>' + css + '</style>', html)
+    html = re.sub(r'<script src="/assets/app\.js[^"]*" defer></script>', '', html)
     html = html.replace('</body>', mock_api + '<script>' + app_js + '</script></body>')
     return html
 
@@ -855,9 +855,13 @@ async def run_browser_editor_regression(ui_port, token, task_one_id, task_two_id
     import os as _os
     from playwright.async_api import async_playwright
 
-    chromium_path = "/usr/bin/chromium"
-    if not _os.path.exists(chromium_path):
-        print("[integration] browser editor regression skipped (system Chromium unavailable)", flush=True)
+    candidates = [_os.environ.get("ASGEND_CHROMIUM", ""), "/usr/bin/chromium", "/usr/bin/chromium-browser",
+                  "/opt/pw-browsers/chromium"]
+    if Path("/opt/pw-browsers").is_dir():
+        candidates += sorted(str(p) for p in Path("/opt/pw-browsers").glob("chromium-*/chrome-linux*/chrome"))
+    chromium_path = next((c for c in candidates if c and _os.path.isfile(c) and _os.access(c, _os.X_OK)), "")
+    if not chromium_path:
+        print("[integration] browser editor regression skipped (Chromium unavailable)", flush=True)
         return False
 
     async with async_playwright() as playwright:
@@ -1010,47 +1014,60 @@ async def run_browser_editor_regression(ui_port, token, task_one_id, task_two_id
         assert stored.get("content") == "first snapshot in-flight plus concurrent edit", stored
 
         # Multiple clarification questions must be presented and submitted together.
-        await page.evaluate("""() => renderChatEvent({event_id:987654,type:'orchestrator_waiting_input',payload:{questions:[
+        await page.evaluate("""() => renderEvent({event_id:987654,type:'orchestrator_waiting_input',payload:{questions:[
           {question:'Where should it run?',options:[{id:'local',label:'Local'}]},
           {question:'Which tests?',options:[{id:'full',label:'Full suite'}]}
         ]}})""")
-        await page.wait_for_function("() => document.querySelector('#questionDialog')?.open && document.querySelectorAll('.clarification-question').length === 2", timeout=5000)
-        answers = page.locator('.clarification-answer')
+        await page.wait_for_function("() => document.querySelector('#questionDialog')?.open && document.querySelectorAll('#questionList .q-item').length === 2", timeout=5000)
+        answers = page.locator('#questionList .q-answer')
         await answers.nth(0).fill('Local device')
         await answers.nth(1).fill('Full integration suite')
+        captured_answers = []
+        async def capture_answer(route):
+            captured_answers.append(json.loads(route.request.post_data or "{}").get("answer", ""))
+            await route.fulfill(status=200, content_type="application/json", body='{"ok":true}')
+        if not using_mock_api:
+            await page.route("**/api/tasks/*/answer", capture_answer)
         await page.locator('#answerSubmit').click()
-        await page.wait_for_function("() => !document.querySelector('#questionDialog')?.open && window.__aoTestState.answers.length === 1", timeout=5000)
-        batch_answer = (await page.evaluate('window.__aoTestState.answers[0].answer'))
+        if using_mock_api:
+            await page.wait_for_function("() => !document.querySelector('#questionDialog')?.open && window.__aoTestState.answers.length === 1", timeout=5000)
+            batch_answer = (await page.evaluate('window.__aoTestState.answers[0].answer'))
+        else:
+            await page.wait_for_function("() => !document.querySelector('#questionDialog')?.open", timeout=5000)
+            await page.unroute("**/api/tasks/*/answer", capture_answer)
+            assert len(captured_answers) == 1, captured_answers
+            batch_answer = captured_answers[0]
         assert 'Local device' in batch_answer and 'Full integration suite' in batch_answer, batch_answer
 
         # Internal reasoning is represented as a collapsible progress process,
         # but its private token text must never be rendered into the UI.
-        await page.evaluate("""() => renderChatEvent({event_id:987655,type:'llm_thinking_delta',created_at:new Date().toISOString(),payload:{stream_id:'browser-thinking-stream',delta:'PRIVATE_REASONING_SHOULD_NOT_RENDER'}})""")
-        thinking_process = page.locator('#taskChatEvents .chat-process').filter(has_text='Thinking/reasoning').last
+        await page.evaluate("""() => renderEvent({event_id:987655,type:'llm_thinking_delta',created_at:new Date().toISOString(),payload:{stream_id:'browser-thinking-stream',delta:'PRIVATE_REASONING_SHOULD_NOT_RENDER'}})""")
+        thinking_process = page.locator('#taskChatEvents .activity').filter(has_text='размышляет').last
         await thinking_process.wait_for(timeout=3000)
         assert 'PRIVATE_REASONING_SHOULD_NOT_RENDER' not in await page.locator('#taskChatEvents').inner_text()
         thinking_detail = await thinking_process.inner_text()
-        assert 'байт' in thinking_detail and 'содержимое скрыто' in thinking_detail.lower(), thinking_detail
-        await page.evaluate("""() => renderChatEvent({event_id:987656,type:'tool_call_stream_delta',created_at:new Date().toISOString(),payload:{stream_id:'browser-tool-stream',call_key:'browser-tool-stream-0',index:0,tool_name:'files.read',phase:'arguments',argument_bytes:28}})""")
-        tool_process = page.locator('#taskChatEvents .chat-process').filter(has_text='files.read').last
+        assert 'байт' in thinking_detail and 'скрыто' in thinking_detail.lower(), thinking_detail
+        await page.evaluate("""() => renderEvent({event_id:987656,type:'tool_call_stream_delta',created_at:new Date().toISOString(),payload:{stream_id:'browser-tool-stream',call_key:'browser-tool-stream-0',index:0,tool_name:'files.read',phase:'arguments',argument_bytes:28}})""")
+        tool_process = page.locator('#taskChatEvents .activity').filter(has_text='files.read').last
         await tool_process.wait_for(timeout=3000)
         tool_text = await tool_process.inner_text()
-        assert 'Аргументы вызова формируются' in tool_text and '{' not in tool_text, tool_text
+        assert 'Формируются аргументы' in tool_text and '{' not in tool_text, tool_text
 
         # Node/resource/agent administration is grouped beneath Settings, and the
         # Add LLM dialog exposes the full profile schema rather than a prompt().
         await page.locator('button[data-view-target="settings"]').click()
-        for element_id in ('settings-nodes','settings-agents','settings-resources'):
+        for element_id in ('settings-models','settings-nodes','settings-agents','settings-json','settings-resources'):
             assert await page.locator(f'#{element_id}').evaluate("el => !!el.closest('#view-settings')"), element_id
         await page.locator('#addModel').click()
-        await page.wait_for_function("() => document.querySelector('#modelDialog')?.open", timeout=3000)
+        await page.wait_for_function("() => document.querySelector('#formDialog')?.open", timeout=3000)
         for field in ('id','name','model_name','base_url','api_type','args','first_token_timeout_seconds',
-                      'stream_idle_timeout_seconds','total_timeout_seconds','node_id','api_key'):
-            assert await page.locator(f'#model-field-{field}').count() == 1, field
-        await page.locator('#model-field-id').fill('browser-test-llm')
-        await page.locator('#model-field-name').fill('Browser Test LLM')
-        await page.locator('#model-field-model_name').fill('test-model')
-        await page.locator('#modelFormSave').click()
+                      'stream_idle_timeout_seconds','node_id','api_key_env','model_role','input_modalities'):
+            assert await page.locator(f'#form-{field}').count() == 1, field
+        await page.locator('#form-id').fill('browser-test-llm')
+        await page.locator('#form-name').fill('Browser Test LLM')
+        await page.locator('#form-model_name').fill('test-model')
+        await page.locator('#formDialogSave').click()
+        await page.wait_for_function("() => !document.querySelector('#formDialog')?.open", timeout=3000)
         assert 'browser-test-llm' in await page.locator('#modelsConfigEditor').input_value()
         assert not page_errors, page_errors
         await browser.close()
@@ -2801,29 +2818,29 @@ def main():
                 index_html = response.read()
                 assert response.status == 200 and b"ASGEND" in index_html
                 assert response.headers.get("Cache-Control") == "no-store", response.headers
-                assert b'name="asgend-ui-release" content="2026.10.18.5"' in index_html
-                assert b'href="/assets/style.css?v=20261018.5"' in index_html
-                assert b'src="/assets/app.js?v=20261018.5"' in index_html
-                assert b'WebUI 2026.10.18.5' in index_html
+                release = re.search(rb'name="asgend-ui-release" content="([0-9.]+)"', index_html)
+                assert release, "UI release marker missing"
+                ui_query = release.group(1).replace(b".", b"", 2).decode()
+                assert f'href="/assets/style.css?v={ui_query}"'.encode() in index_html, index_html[:600]
+                assert f'src="/assets/app.js?v={ui_query}"'.encode() in index_html
                 assert b'class="tab active" data-view-target="chat"' in index_html
-                assert b'<div class="view active" id="view-chat">' in index_html
-                assert b'<div class="view" id="view-dashboard">' in index_html
+                assert b'class="view active" id="view-chat"' in index_html
+                assert b'class="view" id="view-dashboard"' in index_html
                 assert b'id="taskChatEvents"' in index_html
                 assert b'id="taskWorkspaceGrid"' in index_html and b'id="workspaceFileEditor"' in index_html
-            with urllib.request.urlopen(f"http://127.0.0.1:{ui_proc.ui_port}/assets/app.js?v=20261018.5", timeout=3) as response:
+            with urllib.request.urlopen(f"http://127.0.0.1:{ui_proc.ui_port}/assets/app.js?v={ui_query}", timeout=3) as response:
                 assert response.headers.get("Cache-Control") == "no-store", response.headers
                 app_js = response.read().decode("utf-8")
-                assert "ao_active_view_v2" in app_js and "||'chat'" in app_js and "loadPlan()" in app_js
-                assert "async function showDetails" in app_js and "activateView('chat',false)" in app_js
+                assert "ao_active_view" in app_js and "|| 'chat'" in app_js and "loadPlan()" in app_js
+                assert "async function showDetails" in app_js and "activateView('chat', false)" in app_js
                 assert "loadWorkspaceFiles" in app_js and "workspaceRequest('write'" in app_js
-                assert "confirmWorkspaceDiscard" in app_js and "Отбросить их" in app_js
-                assert "workspaceSaving" in app_js and "event.returnValue=''" in app_js
+                assert "confirmDiscard" in app_js and "Отбросить их" in app_js
+                assert "fileSaving" in app_js and "event.returnValue = ''" in app_js
                 assert "JSON.stringify(event.payload" not in app_js
-            with urllib.request.urlopen(f"http://127.0.0.1:{ui_proc.ui_port}/assets/style.css?v=20261018.5", timeout=3) as response:
+            with urllib.request.urlopen(f"http://127.0.0.1:{ui_proc.ui_port}/assets/style.css?v={ui_query}", timeout=3) as response:
                 assert response.headers.get("Cache-Control") == "no-store", response.headers
                 style_css = response.read().decode("utf-8")
-                assert ".chat-bubble" in style_css and ".chat-activity" in style_css
-                assert ".ui-build" in style_css
+                assert ".bubble" in style_css and ".activity" in style_css
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{ui_proc.ui_port}/api/health", timeout=3)
                 raise AssertionError("UI API must require a token")

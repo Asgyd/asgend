@@ -1473,12 +1473,17 @@ static void http_handle_connection(Runtime *rt, int fd) {
         } else { if (body) json_object_put(body); route_failure_status = 400; }
     } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/health")==0) {
         command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("health"));
+    } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/dead_letters")==0) {
+        command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("dead_letters"));
+        json_object_object_add(command,"limit",json_object_new_int(100));
     } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/agents")==0) {
         command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("list_agents"));
     } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/tasks")==0) {
         command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("list_tasks"));
         json_object_object_add(command,"limit",json_object_new_int(100));
-        if(query){const char *st=strstr(query,"status=");if(st){st+=7;char value[64];size_t n=0;while(st[n]&&st[n]!='&'&&n<sizeof(value)-1){value[n]=st[n];n++;}value[n]='\0';if(n)json_object_object_add(command,"status",json_object_new_string(value));}}
+        char status_filter[64] = "";
+        http_query_param(query, "status", status_filter, sizeof(status_filter));
+        if (status_filter[0]) json_object_object_add(command, "status", json_object_new_string(status_filter));
     } else if(strcmp(req.method,"GET")==0 && strncmp(path,"/api/tasks/",11)==0 && path[11]) {
         const char *tail=path+11; size_t tail_len=strlen(tail); const char events_suffix[]="/events";
         bool events_route=tail_len>sizeof(events_suffix)-1 && strcmp(tail+tail_len-(sizeof(events_suffix)-1),events_suffix)==0;
@@ -1512,11 +1517,12 @@ static void http_handle_connection(Runtime *rt, int fd) {
             json_object_object_add(command,"op",json_object_new_string("submit"));
         } else { if(body)json_object_put(body); route_failure_status = 400; }
     } else if(strcmp(req.method,"POST")==0 && strncmp(path,"/api/tasks/",11)==0) {
-        const char *tail=path+11;size_t n=strlen(tail);const char cancel_suffix[]="/cancel", answer_suffix[]="/answer", files_suffix[]="/files";
+        const char *tail=path+11;size_t n=strlen(tail);const char cancel_suffix[]="/cancel", answer_suffix[]="/answer", files_suffix[]="/files", retry_suffix[]="/retry";
         bool answer_route=n>sizeof(answer_suffix)-1 && strcmp(tail+n-(sizeof(answer_suffix)-1),answer_suffix)==0;
         bool cancel_route=n>sizeof(cancel_suffix)-1 && strcmp(tail+n-(sizeof(cancel_suffix)-1),cancel_suffix)==0;
         bool files_route=n>sizeof(files_suffix)-1 && strcmp(tail+n-(sizeof(files_suffix)-1),files_suffix)==0;
-        size_t suffix_len=answer_route?sizeof(answer_suffix)-1:(cancel_route?sizeof(cancel_suffix)-1:(files_route?sizeof(files_suffix)-1:0));
+        bool retry_route=n>sizeof(retry_suffix)-1 && strcmp(tail+n-(sizeof(retry_suffix)-1),retry_suffix)==0;
+        size_t suffix_len=answer_route?sizeof(answer_suffix)-1:(cancel_route?sizeof(cancel_suffix)-1:(files_route?sizeof(files_suffix)-1:(retry_route?sizeof(retry_suffix)-1:0)));
         if(suffix_len){
             size_t id_len=n-suffix_len;char task_id[AO_MAX_ID];bool valid=id_len>0&&id_len<sizeof(task_id);
             for(size_t i=0;valid&&i<id_len;i++)if(!(isalnum((unsigned char)tail[i])||tail[i]=='-'||tail[i]=='_'))valid=false;
@@ -1536,11 +1542,11 @@ static void http_handle_connection(Runtime *rt, int fd) {
                                                         strcmp(action,"read_bytes")==0 ? "workspace_read_bytes" :
                                                         strcmp(action,"artifact_list")==0 ? "artifact_list" : NULL;
                                 if(operation) json_object_object_add(command,"op",json_object_new_string(operation));
-                                else { json_object_put(command); command=NULL; }
-                            } else { json_object_put(command); command=NULL; }
+                                else { json_object_put(command); command=NULL; route_failure_status = 400; }
+                            } else { json_object_put(command); command=NULL; route_failure_status = 400; }
                         }
                     } else { if(body)json_object_put(body); route_failure_status = 400; }
-                }else{command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("cancel"));json_object_object_add(command,"task_id",json_object_new_string(task_id));}
+                }else{command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string(retry_route?"retry_task":"cancel"));json_object_object_add(command,"task_id",json_object_new_string(task_id));}
             }
         }
     }

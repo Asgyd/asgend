@@ -258,7 +258,7 @@ int main(void) {
 
     char diagnostics[1024] = {0};
     rewind(log_file);
-    (void)fread(diagnostics, 1, sizeof(diagnostics) - 1, log_file);
+    if (fread(diagnostics, 1, sizeof(diagnostics) - 1, log_file) == 0) diagnostics[0] = '\0';
     fclose(log_file);
     if (rt->db != NULL ||
         !strstr(diagnostics, "SQLite close reported outstanding resources")) {
