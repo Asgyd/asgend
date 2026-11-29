@@ -27,7 +27,7 @@ import time
 
 from pathlib import Path
 
-from .db import SQLiteStorage, Storage, open_storage
+from .db import SQLiteStorage, Storage
 
 SUMS = "SHA256SUMS"
 _MANIFEST_MAX_BYTES = 16 * 1024 * 1024
@@ -435,5 +435,3 @@ def verify_artifacts(storage: Storage, data_dir: str) -> dict:
     return {"checked": len(arts), "problems": problems}
 
 
-def open_for(db_url: str, password: str = "") -> Storage:
-    return open_storage(db_url, password, 2)

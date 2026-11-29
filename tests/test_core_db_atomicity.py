@@ -4,7 +4,6 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 BINARY = Path(sys.argv[1]).resolve()

@@ -27,7 +27,6 @@ char *artifact_base64_encode(const unsigned char *data, size_t length, size_t *o
 
 /* MIME type by file extension, then by magic bytes of `head`; `head_complete`
  * tells whether `head` is the whole file. Never returns NULL. */
-const char *artifact_mime_type(const char *name, const unsigned char *head, size_t head_length, bool head_complete);
 
 /* Recursively lists regular files below `workspace_fd` and returns a reply
  * object (`ok`, `artifacts`, `truncated`, skip counters) or NULL with `err`. */

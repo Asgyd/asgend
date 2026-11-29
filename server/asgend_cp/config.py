@@ -159,24 +159,3 @@ class Config:
             "or set ASGEND_CP_ALLOW_INSECURE_HTTP=1 behind a TLS reverse proxy"
         )
 
-    def redacted(self) -> dict:
-        out = {}
-        for f in fields(self):
-            v = getattr(self, f.name)
-            if f.name in SECRET_KEYS:
-                v = "[REDACTED]" if v else ""
-                if f.name == "db_url" and getattr(self, f.name):
-                    v = redact_db_url(getattr(self, f.name))
-            out[f.name] = v
-        return out
-
-
-def redact_db_url(url: str) -> str:
-    # postgresql://user:password@host/db -> postgresql://user:[REDACTED]@host/db
-    if "://" in url and "@" in url:
-        scheme, rest = url.split("://", 1)
-        creds, host = rest.rsplit("@", 1)
-        if ":" in creds:
-            creds = creds.split(":", 1)[0] + ":[REDACTED]"
-        return f"{scheme}://{creds}@{host}"
-    return url

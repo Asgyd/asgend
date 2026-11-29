@@ -23,8 +23,6 @@
 #define TUI_FRAME_BYTES 8192
 #define TUI_BODY_MAX (ASGEND_TUI_TEXT_MAX * 8U)
 #define TUI_MAX_TILES 512
-#define TUI_FILES_VISIBLE 7
-#define TUI_PREVIEW_PAGE_MARGIN 2
 
 static volatile sig_atomic_t tui_resize_pending = 0;
 static struct sigaction tui_previous_winch;
@@ -1515,10 +1513,6 @@ void asgend_tui_clear_question(AsgendTui *tui) {
     asgend_tui_render(tui);
 }
 
-bool asgend_tui_question_active(const AsgendTui *tui) {
-    return tui && tui->question_active;
-}
-
 const char *asgend_tui_question_answer(const AsgendTui *tui) {
     if (!tui || !tui->question_active) return "";
     if (tui->question_option_count > 0 && tui->question_selected < tui->question_option_count)
@@ -1870,7 +1864,7 @@ void asgend_tui_toggle_selected(AsgendTui *tui) {
     asgend_tui_render(tui);
 }
 
-void asgend_tui_move_selection(AsgendTui *tui, int direction) {
+static void asgend_tui_move_selection(AsgendTui *tui, int direction) {
     if (!tui) return;
     if (tui->session_picker_active) {
         if (direction < 0 && tui->session_selected > 0) --tui->session_selected;

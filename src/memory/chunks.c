@@ -147,6 +147,99 @@ static int create_chunks_for_file(sqlite3 *db, int64_t file_id, const char *hash
     return 0;
 }
 
+typedef struct {
+    sqlite3_stmt *load;
+    sqlite3_stmt *remove;
+    sqlite3_stmt *save_state;
+} ChunkStatements;
+
+/* Columns of the chunk source row, copied because the statement is reset early. */
+typedef struct {
+    char *hash, *text, *path, *title, *description, *metadata_text;
+    uint64_t start_byte, start_line;
+    bool current;
+} ChunkSource;
+
+static void chunk_source_free(ChunkSource *source) {
+    free(source->hash);
+    free(source->text);
+    free(source->path);
+    free(source->title);
+    free(source->description);
+    free(source->metadata_text);
+}
+
+enum { CHUNK_FILE_MISSING = 1, CHUNK_FILE_CURRENT = 2, CHUNK_FILE_REBUILT = 3 };
+
+/* Load the extracted text of one file; *source->current is true when its chunks
+   already match the source hash and chunker version. Returns 0, 1 (no row) or -1. */
+static int load_chunk_source(sqlite3 *db, sqlite3_stmt *load, int64_t file_id, const char *version,
+                             ChunkSource *source, char *error, size_t error_size) {
+    sqlite3_reset(load);
+    sqlite3_bind_int64(load, 1, file_id);
+    int rc = sqlite3_step(load);
+    if (rc == SQLITE_DONE) return 1;
+    if (rc != SQLITE_ROW) return asgend_memory_internal_sqlite_error(db, error, error_size, "read chunk source");
+    *source = (ChunkSource){
+        .hash = column_dup(load, 0), .text = column_dup(load, 1),
+        .start_byte = (uint64_t)sqlite3_column_int64(load, 2), .start_line = (uint64_t)sqlite3_column_int64(load, 3),
+        .path = column_dup(load, 4), .title = column_dup(load, 5), .description = column_dup(load, 6),
+        .metadata_text = column_dup(load, 7),
+    };
+    const char *old_hash = (const char *)sqlite3_column_text(load, 8);
+    const char *old_version = (const char *)sqlite3_column_text(load, 9);
+    const char *old_status = (const char *)sqlite3_column_text(load, 10);
+    source->current = old_hash && old_version && old_status && source->hash && strcmp(old_hash, source->hash) == 0 &&
+                      strcmp(old_version, version) == 0 && (!strcmp(old_status, "complete") || !strcmp(old_status, "empty"));
+    sqlite3_reset(load);
+    if (!source->hash || !source->text || !source->path || !source->title || !source->description || !source->metadata_text) {
+        chunk_source_free(source);
+        asgend_memory_internal_set_error(error, error_size, "out of memory loading chunk input");
+        return -1;
+    }
+    return 0;
+}
+
+/* Replace the chunks of one file inside its own transaction.
+   Returns CHUNK_FILE_MISSING, CHUNK_FILE_CURRENT, CHUNK_FILE_REBUILT or -1. */
+static int rechunk_file(sqlite3 *db, const ChunkStatements *st, int64_t file_id, unsigned int max_chunk_tokens,
+                        const char *version, uint64_t *chunk_count, char *error, size_t error_size) {
+    ChunkSource source = {0};
+    int loaded = load_chunk_source(db, st->load, file_id, version, &source, error, error_size);
+    if (loaded != 0) return loaded > 0 ? CHUNK_FILE_MISSING : -1;
+    if (source.current) { chunk_source_free(&source); return CHUNK_FILE_CURRENT; }
+
+    int rc = -1;
+    if (asgend_memory_internal_exec_sql(db, "BEGIN IMMEDIATE", error, error_size) != 0) goto done;
+    sqlite3_reset(st->remove);
+    sqlite3_bind_int64(st->remove, 1, file_id);
+    if (sqlite3_step(st->remove) != SQLITE_DONE) {
+        asgend_memory_internal_sqlite_error(db, error, error_size, "remove stale chunks");
+        goto rollback;
+    }
+    size_t text_len = strlen(source.text);
+    if (text_len && create_chunks_for_file(db, file_id, source.hash, source.text, text_len, source.start_byte, source.start_line,
+                                           source.path, source.title, source.description, source.metadata_text,
+                                           max_chunk_tokens, version, chunk_count, error, error_size) != 0) goto rollback;
+    sqlite3_reset(st->save_state);
+    sqlite3_bind_int64(st->save_state, 1, file_id);
+    sqlite3_bind_text(st->save_state, 2, source.hash, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st->save_state, 3, version, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st->save_state, 4, *chunk_count ? "complete" : "empty", -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st->save_state, 5, (sqlite3_int64)*chunk_count);
+    if (sqlite3_step(st->save_state) != SQLITE_DONE || asgend_memory_internal_exec_sql(db, "COMMIT", error, error_size) != 0) {
+        asgend_memory_internal_sqlite_error(db, error, error_size, "persist chunk state");
+        goto rollback;
+    }
+    rc = CHUNK_FILE_REBUILT;
+    goto done;
+rollback:
+    (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+done:
+    chunk_source_free(&source);
+    return rc;
+}
+
 int asgend_memory_internal_sync_chunks(sqlite3 *db, unsigned int max_chunk_tokens,
                                        uint64_t *files_seen, uint64_t *files_chunked,
                                        uint64_t *chunks_created, uint64_t *skipped,
@@ -208,51 +301,16 @@ int asgend_memory_internal_sync_chunks(sqlite3 *db, unsigned int max_chunk_token
         return asgend_memory_internal_sqlite_error(db, error, error_size, "prepare chunk storage statements");
     }
     uint64_t seen = 0, created_files = 0, total_chunks = 0, skipped_count = 0;
+    ChunkStatements statements = {.load = load, .remove = remove, .save_state = save_state};
     for (size_t i = 0; i < id_count; ++i) {
-        sqlite3_reset(load); sqlite3_clear_bindings(load); sqlite3_bind_int64(load, 1, ids[i]);
-        rc = sqlite3_step(load);
-        if (rc != SQLITE_ROW) { if (rc != SQLITE_DONE) { asgend_memory_internal_sqlite_error(db, error, error_size, "read chunk source"); goto fail; } continue; }
-        char *hash = column_dup(load, 0), *text = column_dup(load, 1), *path = column_dup(load, 4), *title = column_dup(load, 5), *description = column_dup(load, 6), *metadata_text = column_dup(load, 7);
-        uint64_t source_start_byte = (uint64_t)sqlite3_column_int64(load, 2);
-        uint64_t source_start_line = (uint64_t)sqlite3_column_int64(load, 3);
-        const unsigned char *old_hash = sqlite3_column_text(load, 8), *old_version = sqlite3_column_text(load, 9), *old_status = sqlite3_column_text(load, 10);
-        bool current = old_hash && old_version && old_status && strcmp((const char *)old_hash, hash ? hash : "") == 0 &&
-                       strcmp((const char *)old_version, version) == 0 &&
-                       (!strcmp((const char *)old_status, "complete") || !strcmp((const char *)old_status, "empty"));
-        size_t text_len = text ? strlen(text) : 0;
-        sqlite3_reset(load);
-        if (!hash || !text || !path || !title || !description || !metadata_text) {
-            free(hash); free(text); free(path); free(title); free(description); free(metadata_text);
-            asgend_memory_internal_set_error(error, error_size, "out of memory loading chunk input"); goto fail;
-        }
+        uint64_t file_chunks = 0;
+        int outcome = rechunk_file(db, &statements, ids[i], max_chunk_tokens, version, &file_chunks, error, error_size);
+        if (outcome < 0) goto fail;
+        if (outcome == CHUNK_FILE_MISSING) continue;
         ++seen;
-        if (current) { ++skipped_count; free(hash); free(text); free(path); free(title); free(description); free(metadata_text); continue; }
-        if (asgend_memory_internal_exec_sql(db, "BEGIN IMMEDIATE", error, error_size) != 0) {
-            free(hash); free(text); free(path); free(title); free(description); free(metadata_text); goto fail;
-        }
-        sqlite3_reset(remove); sqlite3_clear_bindings(remove); sqlite3_bind_int64(remove, 1, ids[i]);
-        if (sqlite3_step(remove) != SQLITE_DONE) {
-            free(hash); free(text); free(path); free(title); free(description); free(metadata_text);
-            asgend_memory_internal_sqlite_error(db, error, error_size, "remove stale chunks"); (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL); goto fail;
-        }
-        uint64_t file_chunk_count = 0;
-        if (text_len && create_chunks_for_file(db, ids[i], hash, text, text_len, source_start_byte, source_start_line,
-                                               path, title, description, metadata_text, max_chunk_tokens, version,
-                                               &file_chunk_count, error, error_size) != 0) {
-            free(hash); free(text); free(path); free(title); free(description); free(metadata_text);
-            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL); goto fail;
-        }
-        sqlite3_reset(save_state); sqlite3_clear_bindings(save_state);
-        sqlite3_bind_int64(save_state, 1, ids[i]); sqlite3_bind_text(save_state, 2, hash, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(save_state, 3, version, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(save_state, 4, file_chunk_count ? "complete" : "empty", -1, SQLITE_STATIC);
-        sqlite3_bind_int64(save_state, 5, (sqlite3_int64)file_chunk_count);
-        if (sqlite3_step(save_state) != SQLITE_DONE || asgend_memory_internal_exec_sql(db, "COMMIT", error, error_size) != 0) {
-            free(hash); free(text); free(path); free(title); free(description); free(metadata_text);
-            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL); asgend_memory_internal_sqlite_error(db, error, error_size, "persist chunk state"); goto fail;
-        }
-        ++created_files; total_chunks += file_chunk_count;
-        free(hash); free(text); free(path); free(title); free(description); free(metadata_text);
+        if (outcome == CHUNK_FILE_CURRENT) { ++skipped_count; continue; }
+        ++created_files;
+        total_chunks += file_chunks;
     }
     sqlite3_finalize(load); sqlite3_finalize(remove); sqlite3_finalize(save_state); free(ids);
     if (files_seen) *files_seen = seen;

@@ -6,7 +6,6 @@
 #include <string.h>
 
 #define ANN_BITS 16U
-#define ANN_MAX_HAMMING 4U
 
 static uint64_t splitmix64(uint64_t value) {
     value += UINT64_C(0x9e3779b97f4a7c15);

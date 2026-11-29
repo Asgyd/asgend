@@ -1190,26 +1190,6 @@ static LocalModel *model_find_mutable(Runtime *rt, const char *id, bool decision
     return NULL;
 }
 
-bool model_available(Runtime *rt, const char *id, bool decision) {
-    if (!rt || !id || !*id) return rt ? rt->config.llm_enabled : false;
-    bool available = false, should_start = false;
-    pthread_mutex_lock(&rt->models_mutex);
-    LocalModel *m = model_find_mutable(rt, id, decision);
-    if (m && m->enabled) {
-        if (!m->executable[0]) available = true; /* endpoint managed outside this process */
-        else if (m->running && m->pid > 0) available = true;
-        else should_start = m->auto_start;
-    }
-    pthread_mutex_unlock(&rt->models_mutex);
-    if (!available && should_start) {
-        char start_err[1024] = {0};
-        available = model_start(rt, id, decision, start_err, sizeof(start_err)) == 0;
-        if (!available) fprintf(stderr, "warning: on-demand model start '%s' failed: %s\n", id,
-                                start_err[0] ? start_err : "unknown error");
-    }
-    return available;
-}
-
 static int replace_token(const char *src, const char *token, const char *value, char *dst, size_t cap) {
     if (!src || !token || !value || !dst || cap == 0) return -1;
     size_t used = 0, token_len = strlen(token), value_len = strlen(value);

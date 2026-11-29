@@ -8,9 +8,6 @@ import os
 import re
 from typing import Any
 
-CORE_STATES = ("queued", "running", "waiting_input", "completed", "completed_without_model",
-               "failed", "cancelled")
-
 _SENSITIVE_KEY = re.compile(
     r"(?i)^(?:.*[_-])?(tokens?|secrets?|password|passwd|api[_-]?key|apikey|authorization|auth|cookies?|"
     r"credentials?|private[_-]?key|workspace[_-]?path|checkpoint|env|environment|command[_-]?line|argv)"

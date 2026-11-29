@@ -174,7 +174,7 @@ def main() -> None:
             assert all((root / name).read_bytes() == raw for name, raw in raw_before.items())
 
             # Chunk-level embeddings are optional, independently cached, and used for precise semantic retrieval.
-            chunk_build = run(cli, "chunk", str(root), "--max-chunk-tokens", "16", env=env)
+            run(cli, "chunk", str(root), "--max-chunk-tokens", "16", env=env)
             first_chunk_embed = run(cli, "embed", str(root), "--chunks", "--chunk-tokens", "16", "--workers", "3", env=env)
             assert "status=complete" in first_chunk_embed.stdout, first_chunk_embed.stdout
             assert "chunks_embedded=" in first_chunk_embed.stdout, first_chunk_embed.stdout

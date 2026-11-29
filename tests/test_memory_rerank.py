@@ -100,7 +100,7 @@ def main() -> None:
                         "ASGEND_MEMORY_RERANK_MODEL": "decision-rerank-test-v1",
                         "ASGEND_MEMORY_RERANK_API_KEY": "rerank-test-secret"})
             # Configuring credentials alone must not activate the model request.
-            no_rerank = json.loads(run(cli, "query", str(root), "login recovery session token", "--lexical-only", env=env).stdout)
+            json.loads(run(cli, "query", str(root), "login recovery session token", "--lexical-only", env=env).stdout)
             assert State.calls == 0, State.calls
             reranked = json.loads(run(cli, "query", str(root), "login recovery session token", "--lexical-only", "--rerank", "--rerank-candidates", "3", env=env).stdout)
             assert State.calls == 1, State.calls

@@ -10,9 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 import datetime as dt
-import io
 import json
-import hashlib
 import mimetypes
 import os
 import re
@@ -239,17 +237,6 @@ class LlamaServerRunner:
         if not text:
             raise GatewayError("LFM3-Omni returned an empty report. Please clarify the request.", 502)
         return text, self._synthesize(text)
-
-    def health(self) -> bool:
-        try:
-            self._request("/health", timeout=2.5)
-            return True
-        except GatewayError:
-            return False
-
-
-# Backward-compatible name for deployments importing this class directly.
-LFM3OmniRunner = LlamaServerRunner
 
 class CoworkManager:
     def __init__(self, runner: Any, enqueue: Callable[[str, str], str]):

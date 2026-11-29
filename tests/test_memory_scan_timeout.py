@@ -2,7 +2,6 @@
 """Regression guard: timed-out scanner subprocesses must not leak processes or pipes."""
 from __future__ import annotations
 
-import os
 import sys
 import time
 from pathlib import Path

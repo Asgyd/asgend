@@ -44,13 +44,6 @@ typedef struct {
 } PipelineFile;
 
 typedef struct {
-    char *data;
-    size_t length;
-    size_t capacity;
-    bool too_large;
-} HttpBuffer;
-
-typedef struct {
     const char *root;
     PipelineFile *files;
     size_t file_count;
@@ -135,56 +128,6 @@ static char *truncate_utf8_chars(const char *text, uint64_t max_chars) {
     return copy;
 }
 
-static size_t http_write(void *contents, size_t size, size_t nmemb, void *userdata) {
-    HttpBuffer *buffer = userdata;
-    if (size && nmemb > SIZE_MAX / size) return 0;
-    size_t length = size * nmemb;
-    if (length > PIPELINE_RESPONSE_MAX - buffer->length) {
-        buffer->too_large = true;
-        return 0;
-    }
-    size_t required = buffer->length + length + 1;
-    if (required > buffer->capacity) {
-        size_t capacity = buffer->capacity ? buffer->capacity : 4096;
-        while (capacity < required) {
-            if (capacity > PIPELINE_RESPONSE_MAX / 2) { capacity = PIPELINE_RESPONSE_MAX + 1; break; }
-            capacity *= 2;
-        }
-        if (capacity > PIPELINE_RESPONSE_MAX + 1) capacity = PIPELINE_RESPONSE_MAX + 1;
-        char *grown = realloc(buffer->data, capacity);
-        if (!grown) return 0;
-        buffer->data = grown;
-        buffer->capacity = capacity;
-    }
-    memcpy(buffer->data + buffer->length, contents, length);
-    buffer->length += length;
-    buffer->data[buffer->length] = '\0';
-    return length;
-}
-
-static int make_chat_endpoint(const char *base, char *endpoint, size_t endpoint_size) {
-    if (!base || !*base) return -1;
-    size_t length = strlen(base);
-    while (length && base[length - 1] == '/') --length;
-    if (!length || length > 1500) return -1;
-    char normalized[1600];
-    memcpy(normalized, base, length);
-    normalized[length] = '\0';
-    if (strchr(normalized, '?') || strchr(normalized, '#')) return -1;
-    const char *suffix = "/v1/chat/completions";
-    if (length >= strlen("/chat/completions") &&
-        strcmp(normalized + length - strlen("/chat/completions"), "/chat/completions") == 0) suffix = "";
-    else if (length >= strlen("/v1") && strcmp(normalized + length - strlen("/v1"), "/v1") == 0) suffix = "/chat/completions";
-    int n = snprintf(endpoint, endpoint_size, "%s%s", normalized, suffix);
-    if (n < 0 || (size_t)n >= endpoint_size) return -1;
-    if (strncmp(endpoint, "https://", 8) != 0 && strncmp(endpoint, "http://", 7) != 0) return -1;
-    const char *authority = endpoint + (strncmp(endpoint, "https://", 8) == 0 ? 8 : 7);
-    const char *authority_end = strpbrk(authority, "/?#");
-    size_t authority_length = authority_end ? (size_t)(authority_end - authority) : strlen(authority);
-    if (memchr(authority, '@', authority_length) || memchr(authority, '?', authority_length) || memchr(authority, '#', authority_length)) return -1;
-    return 0;
-}
-
 static json_object *parse_model_content(const char *content, char *error, size_t error_size) {
     if (!content) {
         pipeline_error(error, error_size, "model response content is missing");
@@ -205,20 +148,8 @@ static json_object *parse_model_content(const char *content, char *error, size_t
             if (end_fence) *end_fence = '\0';
         }
     }
-    json_tokener *tokener = json_tokener_new_ex(32);
-    if (!tokener) {
-        free(copy);
-        pipeline_error(error, error_size, "cannot allocate JSON parser");
-        return NULL;
-    }
-    size_t input_length = strlen(start);
-    json_object *parsed = json_tokener_parse_ex(tokener, start, (int)input_length);
-    enum json_tokener_error json_error = json_tokener_get_error(tokener);
-    size_t parse_end = json_tokener_get_parse_end(tokener);
-    while (parse_end < input_length && isspace((unsigned char)start[parse_end])) ++parse_end;
-    json_tokener_free(tokener);
-    if (!parsed || json_error != json_tokener_success || parse_end != input_length || !json_object_is_type(parsed, json_type_object)) {
-        if (parsed) json_object_put(parsed);
+    json_object *parsed = asgend_memory_json_parse_object(start, strlen(start));
+    if (!parsed) {
         free(copy);
         pipeline_error(error, error_size, "model output is not a valid JSON object");
         return NULL;
@@ -227,163 +158,31 @@ static json_object *parse_model_content(const char *content, char *error, size_t
     return parsed;
 }
 
-static bool api_key_transport_is_safe(const char *endpoint, const char *api_key) {
-    if (!api_key || !*api_key || strncmp(endpoint, "https://", 8) == 0) return true;
-    if (strncmp(endpoint, "http://", 7) != 0) return false;
-    const char *authority = endpoint + 7;
-    const char *end = strpbrk(authority, "/?#");
-    size_t host_length = end ? (size_t)(end - authority) : strlen(authority);
-    if (memchr(authority, '@', host_length)) return false; /* credentials never belong in a URL */
-    const char *port = memchr(authority, ':', host_length);
-    size_t name_length = port ? (size_t)(port - authority) : host_length;
-    if (name_length == strlen("localhost") && strncasecmp(authority, "localhost", name_length) == 0) return true;
-    if (name_length == strlen("127.0.0.1") && memcmp(authority, "127.0.0.1", name_length) == 0) return true;
-    if (host_length >= 5 && memcmp(authority, "[::1]", 5) == 0 && (host_length == 5 || authority[5] == ':')) return true;
-    return false;
-}
-
 static int call_chat_model(const char *base_url, const char *api_key, const char *model_id,
                            const char *system_prompt, const char *user_text, unsigned int timeout,
                            json_object **content_out, char *error, size_t error_size) {
     *content_out = NULL;
     char endpoint[1800];
-    if (make_chat_endpoint(base_url, endpoint, sizeof(endpoint)) != 0) {
+    if (asgend_memory_http_endpoint(base_url, ASGEND_MEMORY_API_CHAT, endpoint, sizeof(endpoint)) != 0) {
         pipeline_error(error, error_size, "model base URL must be http(s) and OpenAI-compatible");
         return -1;
     }
-    if (api_key && strpbrk(api_key, "\r\n")) {
-        pipeline_error(error, error_size, "API key contains an invalid line break");
-        return -1;
-    }
-    if (!api_key_transport_is_safe(endpoint, api_key)) {
-        pipeline_error(error, error_size, "API keys require HTTPS; plain HTTP is allowed only for loopback endpoints");
-        return -1;
-    }
-    json_object *payload = json_object_new_object();
-    json_object *messages = json_object_new_array();
-    json_object *system_message = json_object_new_object();
-    json_object *user_message = json_object_new_object();
-    if (!payload || !messages || !system_message || !user_message) {
-        if (payload) json_object_put(payload);
-        if (messages) json_object_put(messages);
-        if (system_message) json_object_put(system_message);
-        if (user_message) json_object_put(user_message);
+    json_object *payload = asgend_memory_chat_payload(model_id, system_prompt, user_text);
+    if (!payload) {
         pipeline_error(error, error_size, "out of memory creating model request");
         return -1;
     }
-    json_object_object_add(payload, "model", json_object_new_string(model_id));
-    json_object_object_add(payload, "temperature", json_object_new_double(0.0));
     json_object_object_add(payload, "stream", json_object_new_boolean(false));
-    json_object_object_add(system_message, "role", json_object_new_string("system"));
-    json_object_object_add(system_message, "content", json_object_new_string(system_prompt));
-    json_object_object_add(user_message, "role", json_object_new_string("user"));
-    json_object_object_add(user_message, "content", json_object_new_string(user_text));
-    json_object_array_add(messages, system_message);
-    json_object_array_add(messages, user_message);
-    json_object_object_add(payload, "messages", messages);
-    const char *payload_text = json_object_to_json_string_ext(payload, JSON_C_TO_STRING_PLAIN);
-    if (!payload_text) {
-        json_object_put(payload);
-        pipeline_error(error, error_size, "could not serialize model request");
-        return -1;
-    }
-
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        json_object_put(payload);
-        pipeline_error(error, error_size, "libcurl request initialization failed");
-        return -1;
-    }
-    struct curl_slist *headers = NULL;
-    struct curl_slist *next_headers = curl_slist_append(headers, "Content-Type: application/json");
-    if (!next_headers) {
-        curl_easy_cleanup(curl); json_object_put(payload);
-        pipeline_error(error, error_size, "out of memory creating model HTTP headers");
-        return -1;
-    }
-    headers = next_headers;
-    next_headers = curl_slist_append(headers, "Accept: application/json");
-    if (!next_headers) {
-        curl_slist_free_all(headers); curl_easy_cleanup(curl); json_object_put(payload);
-        pipeline_error(error, error_size, "out of memory creating model HTTP headers");
-        return -1;
-    }
-    headers = next_headers;
-    char auth_header[2048];
-    if (api_key && *api_key) {
-        int n = snprintf(auth_header, sizeof(auth_header), "Authorization: Bearer %s", api_key);
-        if (n < 0 || (size_t)n >= sizeof(auth_header)) {
-            curl_slist_free_all(headers);
-            curl_easy_cleanup(curl);
-            json_object_put(payload);
-            pipeline_error(error, error_size, "API key exceeds supported header size");
-            return -1;
-        }
-        next_headers = curl_slist_append(headers, auth_header);
-        if (!next_headers) {
-            curl_slist_free_all(headers); curl_easy_cleanup(curl); json_object_put(payload);
-            pipeline_error(error, error_size, "out of memory creating model authentication header");
-            return -1;
-        }
-        headers = next_headers;
-    }
-    HttpBuffer response = {0};
-    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload_text);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(payload_text));
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, http_write);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)(timeout ? timeout : PIPELINE_DEFAULT_TIMEOUT));
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-#if LIBCURL_VERSION_NUM >= 0x075500
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
-    CURLcode code = curl_easy_perform(curl);
-    long http_status = 0;
-    (void)curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
+    json_object *response = NULL;
+    int rc = asgend_memory_http_post_json(endpoint, api_key, payload, timeout ? timeout : PIPELINE_DEFAULT_TIMEOUT,
+                                          "model", &response, error, error_size);
     json_object_put(payload);
-    if (code != CURLE_OK) {
-        pipeline_error(error, error_size, "%s", response.too_large ? "model response exceeded 4 MiB" : curl_easy_strerror(code));
-        free(response.data);
-        return -1;
-    }
-    if (http_status < 200 || http_status >= 300) {
-        pipeline_error(error, error_size, "model API returned HTTP %ld", http_status);
-        free(response.data);
-        return -1;
-    }
-    json_tokener *tokener = json_tokener_new_ex(32);
-    json_object *response_json = tokener && response.data ? json_tokener_parse_ex(tokener, response.data, (int)response.length) : NULL;
-    enum json_tokener_error parse_error = tokener ? json_tokener_get_error(tokener) : json_tokener_error_memory;
-    size_t response_parse_end = tokener ? json_tokener_get_parse_end(tokener) : 0;
-    while (response.data && response_parse_end < response.length && isspace((unsigned char)response.data[response_parse_end])) ++response_parse_end;
-    if (tokener) json_tokener_free(tokener);
-    free(response.data);
-    if (!response_json || parse_error != json_tokener_success || response_parse_end != response.length) {
-        if (response_json) json_object_put(response_json);
-        pipeline_error(error, error_size, "model API returned invalid JSON");
-        return -1;
-    }
-    json_object *choices = NULL, *choice0 = NULL, *message = NULL, *content = NULL;
-    if (json_get(response_json, "choices", &choices) && json_object_is_type(choices, json_type_array) &&
-        json_object_array_length(choices) > 0) choice0 = json_object_array_get_idx(choices, 0);
-    if (choice0 && json_get(choice0, "message", &message)) (void)json_get(message, "content", &content);
-    if (!content || !json_object_is_type(content, json_type_string)) {
-        json_object_put(response_json);
-        pipeline_error(error, error_size, "model API response has no choices[0].message.content string");
-        return -1;
-    }
-    *content_out = parse_model_content(json_object_get_string(content), error, error_size);
-    json_object_put(response_json);
+    if (rc != 0) return -1;
+    const char *content = asgend_memory_chat_content(response);
+    if (!content) pipeline_error(error, error_size, "model API response has no choices[0].message.content string");
+    else *content_out = parse_model_content(content, error, error_size);
+    json_object_put(response);
     return *content_out ? 0 : -1;
-
 }
 
 static json_object *sanitize_string_array(json_object *source) {

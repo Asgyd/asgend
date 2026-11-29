@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Probe file-system decisions from inside a real MCP Landlock child."""
 from __future__ import annotations
-import errno
 import json
 import os
 import subprocess

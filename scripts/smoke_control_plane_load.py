@@ -18,9 +18,12 @@ import time
 from collections import Counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
+from pathlib import Path
 from urllib.request import Request, urlopen
 
-from performance_metrics import summarize_latency
+# Importable both as a script and as scripts.smoke_control_plane_load.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from performance_metrics import summarize_latency  # noqa: E402
 
 
 def _validate_base_url(base_url: str) -> str:

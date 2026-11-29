@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from voice_gateway.voice_gateway import CoworkManager, GatewayError, Session, MAX_FILE_BYTES
+from voice_gateway.voice_gateway import CoworkManager, GatewayError, MAX_FILE_BYTES
 
 
 class FakeRunner:
@@ -208,7 +208,6 @@ class LlamaServerRunnerTests(unittest.TestCase):
         return Response()
 
     def _session_with_media(self):
-        import shutil
         from voice_gateway.voice_gateway import Session, Attachment
         directory = Path(tempfile.mkdtemp(prefix='asgend-llama-test-'))
         files = []

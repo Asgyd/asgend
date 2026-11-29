@@ -1366,7 +1366,3 @@ json_object *llm_chat_model(Runtime *rt, const char *model_id, bool decision,
     return result;
 }
 
-json_object *llm_chat(Runtime *rt, json_object *messages, json_object *tools,
-                      char *err, size_t err_size) {
-    return llm_chat_model(rt, NULL, false, messages, tools, err, err_size);
-}

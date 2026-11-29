@@ -69,7 +69,7 @@ class BackupRestoreTests(unittest.TestCase):
         self.storage = open_storage("sqlite:///" + self.source_db, pool_size=2)
         self.storage.migrate()
         ws = admin.create_workspace(self.storage, "backup-workspace")
-        user = admin.create_user(self.storage, "backup-owner", ws, "owner")
+        admin.create_user(self.storage, "backup-owner", ws, "owner")
         now = 1_800_000_000_000
         node_id = "node_backup_fixture"
         task_id = "rt_backup_fixture"

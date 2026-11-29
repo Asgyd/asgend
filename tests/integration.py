@@ -447,8 +447,6 @@ def run_cli_two_client_plan_sync(cli_path, env, port):
     import select
 
     sessions = []
-    todo_item = None
-    goal_item = None
     todo_title = "TUI_TWO_CLIENT_SYNC_TODO"
     goal_title = "TUI_TWO_CLIENT_SYNC_GOAL"
 

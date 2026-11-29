@@ -21,7 +21,7 @@ target_compile_options(agent-orchestrator PRIVATE -Wall -Wextra -Wpedantic -Wsha
 add_library(asgend_tui STATIC src/asgend_tui.c)
 target_include_directories(asgend_tui PUBLIC include)
 target_compile_options(asgend_tui PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
-add_library(asgend_memory STATIC src/memory/index.c src/memory/extract.c src/memory/doc_common.c src/memory/extract_pdf.c src/memory/extract_ooxml.c src/memory/pipeline.c src/memory/plan.c src/memory/embedding.c src/memory/graph.c src/memory/chunks.c src/memory/ann.c)
+add_library(asgend_memory STATIC src/memory/index.c src/memory/extract.c src/memory/doc_common.c src/memory/extract_pdf.c src/memory/extract_ooxml.c src/memory/pipeline.c src/memory/plan.c src/memory/embedding.c src/memory/graph.c src/memory/chunks.c src/memory/ann.c src/memory/http.c)
 target_include_directories(asgend_memory PUBLIC include)
 target_link_libraries(asgend_memory PUBLIC PkgConfig::SQLITE PkgConfig::JSONC PkgConfig::CURL OpenSSL::Crypto ZLIB::ZLIB Threads::Threads m)
 target_compile_definitions(asgend_memory PRIVATE _GNU_SOURCE)

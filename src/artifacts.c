@@ -152,7 +152,7 @@ static bool head_looks_like_text(const unsigned char *head, size_t n, bool compl
     return false;
 }
 
-const char *artifact_mime_type(const char *name, const unsigned char *head, size_t head_length, bool head_complete) {
+static const char *artifact_mime_type(const char *name, const unsigned char *head, size_t head_length, bool head_complete) {
     const char *by_extension = artifact_mime_by_extension(name);
     if (by_extension) return by_extension;
     if (!head) head_length = 0;

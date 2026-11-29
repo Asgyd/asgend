@@ -327,7 +327,6 @@ int curl_runtime_init(void);
 int model_start(Runtime *rt, const char *id, bool decision, char *err, size_t err_size);
 int model_stop(Runtime *rt, const char *id, bool decision, char *err, size_t err_size);
 const LocalModel *model_find(const Runtime *rt, const char *id, bool decision);
-bool model_available(Runtime *rt, const char *id, bool decision);
 bool model_configured_enabled(Runtime *rt, const char *id, bool decision);
 int model_request_acquire(Runtime *rt, const char *id, bool decision,
                           json_object *messages, json_object *tools,
@@ -378,9 +377,6 @@ int db_answer_task(Runtime *rt, const char *task_id, const char *answer, const c
                    char *err, size_t err_size);
 
 int server_run(Runtime *rt, char *err, size_t err_size);
-json_object *server_handle_request(Runtime *rt, json_object *request);
-void server_request_stop(Runtime *rt);
-void *worker_main(void *arg);
 
 int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_json,
                          char **result_json, bool *success, char *status,
@@ -389,8 +385,6 @@ void orchestrator_diagnose_failure(Runtime *rt, const char *task_id, const char 
 int agent_execute(Runtime *rt, const Agent *agent, const char *task_id,
                   const char *session_id, const char *original_task, const char *instruction,
                   char **output, bool *model_used, char *err, size_t err_size);
-json_object *llm_chat(Runtime *rt, json_object *messages, json_object *tools,
-                      char *err, size_t err_size);
 json_object *llm_chat_model(Runtime *rt, const char *model_id, bool decision,
                             json_object *messages, json_object *tools, char *err, size_t err_size);
 void llm_set_active_task(const char *task_id);
@@ -402,10 +396,6 @@ void mcp_stop_all(Runtime *rt);
 /* Internal single-threaded exec mode used to prepare an MCP stdio child. */
 int mcp_launcher_main(int control_fd);
 char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char *err, size_t err_size);
-json_object *mcp_list_resources(Runtime *rt, const char *server_name, char *err, size_t err_size);
-json_object *mcp_read_resource(Runtime *rt, const char *server_name, const char *uri, char *err, size_t err_size);
-json_object *mcp_list_prompts(Runtime *rt, const char *server_name, char *err, size_t err_size);
-json_object *mcp_get_prompt(Runtime *rt, const char *server_name, const char *name, json_object *arguments, char *err, size_t err_size);
 char *tool_execute(Runtime *rt, const Agent *agent, const char *name,
                    json_object *arguments, char *err, size_t err_size);
 char *lsp_run_diagnostics(Runtime *rt, const char *file_path, char *err, size_t err_size);
@@ -417,6 +407,5 @@ char *string_duplicate(const char *s);
 int string_copy(char *dst, size_t dst_size, const char *src);
 int json_get_string(json_object *obj, const char *key, const char **out);
 int json_to_string(json_object *obj, char **out);
-void runtime_signal_stop(Runtime *rt);
 
 #endif

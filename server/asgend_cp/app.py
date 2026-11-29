@@ -25,17 +25,15 @@ from .logs import get_logger, log
 from .metrics import Metrics
 from .migrations import LATEST_VERSION
 from .ratelimit import RateLimiter
-from .util import (OBJECT_ID_RE, REQUEST_ID_RE, Clock, dumps, new_id, rfc3339,
+from .util import (OBJECT_ID_RE, REQUEST_ID_RE, Clock, consteq, dumps, new_id, rfc3339,
                    sha256_hex)
 
 ROLE_RANK = {"viewer": 1, "operator": 2, "owner": 3}
 TASK_STATES = ("pending_delivery", "delivered", "queued", "running", "waiting_input", "completed",
                "completed_without_model", "failed", "cancelled", "delivery_failed")
 TERMINAL_STATES = ("completed", "completed_without_model", "failed", "cancelled", "delivery_failed")
-ACTIVE_STATES = ("pending_delivery", "delivered", "queued", "running", "waiting_input")
 NODE_REPORTED_STATES = ("delivered", "queued", "running", "waiting_input", "completed",
                         "completed_without_model", "failed", "cancelled")
-COMMAND_TYPES = ("submit", "answer", "cancel", "retry")
 COMMAND_STATES = ("pending", "leased", "acked", "rejected", "expired")
 
 
@@ -385,7 +383,7 @@ class App(UserApi, NodeApi, ArtifactApi):
         if route.auth == "metrics":
             tok = self._bearer(req)
             want = self.config.metrics_token
-            if not want or not tok or not _consteq(tok, want):
+            if not want or not tok or not consteq(tok, want):
                 raise self._auth_fail(req, "metrics")
             req.principal = Principal("metrics")
             return
@@ -736,6 +734,3 @@ class App(UserApi, NodeApi, ArtifactApi):
         return Response(200, body, {"Content-Type": "text/plain; version=0.0.4; charset=utf-8"})
 
 
-def _consteq(a: str, b: str) -> bool:
-    import hmac
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))

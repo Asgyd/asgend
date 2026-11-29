@@ -408,8 +408,6 @@ def main() -> int:
             env["ASGEND_MEMORY_EMBEDDING_MODEL"] = MODEL_ID
             env.pop("ASGEND_MEMORY_EMBEDDING_API_KEY", None)
             per_query: list[dict[str, Any]] = []
-            exact_latencies: list[float] = []
-            ann_latencies: list[float] = []
             ann_candidate_ratios: list[float] = []
             try:
                 # Warm-up is paired and order-balanced; measured pairs also alternate order.

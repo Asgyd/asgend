@@ -2,7 +2,6 @@
 """Runtime acceptance for the non-destructive, allow-listed config update RPC."""
 from __future__ import annotations
 
-import copy
 import json
 import os
 import shutil

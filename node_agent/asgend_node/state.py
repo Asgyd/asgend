@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -14,7 +15,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 CREDENTIALS_FILE = "credentials.json"
 DB_FILE = "node.sqlite3"
@@ -179,23 +180,17 @@ class Store:
         with self._lock:
             self._db.close()
 
-    def _tx(self):
-        store = self
-
-        class _Tx:
-            def __enter__(self_inner):
-                store._lock.acquire()
-                store._db.execute("BEGIN IMMEDIATE")
-                return store._db
-
-            def __exit__(self_inner, exc_type, exc, tb):
-                try:
-                    store._db.execute("ROLLBACK" if exc_type else "COMMIT")
-                finally:
-                    store._lock.release()
-                return False
-
-        return _Tx()
+    @contextlib.contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        """Serialized write transaction: COMMIT on success, ROLLBACK on error."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
 
     def _query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -218,9 +213,6 @@ class Store:
     def mark_command_acked(self, command_id: str) -> None:
         self._exec("UPDATE commands SET acked=1, acked_at=? WHERE command_id=?", (utc_now(), command_id))
 
-    def count_commands(self) -> int:
-        return int(self._query("SELECT COUNT(*) FROM commands")[0][0])
-
     # -- tasks -----------------------------------------------------------------
     def upsert_task(self, task_id: str, core_task_id: str) -> None:
         now = utc_now()
@@ -239,9 +231,6 @@ class Store:
 
     def active_tasks(self) -> list[sqlite3.Row]:
         return self._query("SELECT * FROM tasks WHERE done=0 ORDER BY created_at")
-
-    def all_tasks(self) -> list[sqlite3.Row]:
-        return self._query("SELECT * FROM tasks ORDER BY created_at")
 
     def reopen_task(self, task_id: str) -> None:
         self._exec("UPDATE tasks SET terminal=0, done=0, artifacts_listed=0, updated_at=? WHERE task_id=?",

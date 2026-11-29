@@ -107,4 +107,23 @@ void asgend_memory_internal_plan_query(const char *query, const char *base_url,
                                        const char *const *allowed_intents, size_t intent_count,
                                        AsgendMemoryQueryPlan *plan);
 
+/* Shared OpenAI-compatible HTTP client (http.c). */
+#include <json-c/json.h>
+
+typedef enum { ASGEND_MEMORY_API_EMBEDDINGS, ASGEND_MEMORY_API_CHAT } AsgendMemoryApiKind;
+
+/* Accepts a base URL, base/v1 or the full endpoint; rejects query/fragment/userinfo. */
+int asgend_memory_http_endpoint(const char *base, AsgendMemoryApiKind kind, char *endpoint, size_t size);
+bool asgend_memory_http_is_loopback(const char *endpoint);
+/* POST a JSON payload and parse a strict JSON object response (4 MiB cap). API keys
+   require HTTPS unless the endpoint is loopback. label prefixes error messages. */
+int asgend_memory_http_post_json(const char *endpoint, const char *api_key, json_object *payload,
+                                 unsigned int timeout_seconds, const char *label,
+                                 json_object **response_out, char *error, size_t error_size);
+json_object *asgend_memory_json_parse_object(const char *text, size_t length);
+/* {"model", "temperature": 0, "messages": [system, user]} */
+json_object *asgend_memory_chat_payload(const char *model, const char *system_prompt, const char *user_text);
+/* choices[0].message.content or NULL. */
+const char *asgend_memory_chat_content(json_object *response);
+
 #endif

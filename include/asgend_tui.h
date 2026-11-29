@@ -116,7 +116,6 @@ typedef struct AsgendTui {
     int session_cursor_row;
     int session_cursor_col;
     size_t selected_left_index;
-    size_t left_scroll_offset;
     size_t scroll_offset;
     int focused_pane;
     uint64_t next_sequence;
@@ -207,7 +206,6 @@ void asgend_tui_set_question(AsgendTui *tui, const char *question,
                              const char *const *options, size_t option_count);
 void asgend_tui_set_question_title(AsgendTui *tui, const char *title);
 void asgend_tui_clear_question(AsgendTui *tui);
-bool asgend_tui_question_active(const AsgendTui *tui);
 const char *asgend_tui_question_answer(const AsgendTui *tui);
 const char *asgend_tui_workspace_path(const AsgendTui *tui);
 bool asgend_tui_selected_file(AsgendTui *tui, AsgendTuiFileItem *out);
@@ -226,7 +224,6 @@ int asgend_tui_upsert_tile(AsgendTui *tui, const char *key, AsgendTuiTileKind ki
                            bool streaming, bool expanded);
 void asgend_tui_set_display_mode(AsgendTui *tui, AsgendTuiDisplayMode mode);
 void asgend_tui_toggle_selected(AsgendTui *tui);
-void asgend_tui_move_selection(AsgendTui *tui, int direction);
 /* Returns a key code/ASCII byte if input is ready, zero if not. Call during event polling. */
 int asgend_tui_poll_key(AsgendTui *tui);
 /* Advance visible activity indicators; only dirty rows are emitted. */

@@ -2,6 +2,7 @@
 #include "artifacts.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -614,7 +615,7 @@ static json_object *plan_wait_reply(Runtime *rt, json_object *request) {
     return out;
 }
 
-json_object *server_handle_request(Runtime *rt, json_object *request) {
+static json_object *server_handle_request(Runtime *rt, json_object *request) {
     if (!request || json_object_get_type(request) != json_type_object) return make_reply(false, "request must be a JSON object");
     const char *token = NULL;
     (void)json_get_string(request, "auth_token", &token);
@@ -1130,113 +1131,147 @@ static int send_http_response(int fd, int code, const char *reason, const char *
     return body_length ? send_all(fd, body, body_length) : 0;
 }
 
+/* Parse one header line "Name: value" (already NUL-terminated) into the request. */
+static int http_parse_header(HttpRequest *request, char *line, bool *got_host, bool *got_token, bool *got_length) {
+    char *value = strchr(line, ':');
+    if (!value) return -1;
+    *value++ = '\0';
+    while (*value == ' ' || *value == '\t') ++value;
+    char *end = value + strlen(value);
+    while (end > value && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+
+    if (strcasecmp(line, "Host") == 0) {
+        if (*got_host || string_copy(request->host, sizeof(request->host), value) != 0) return -1;
+        *got_host = true;
+    } else if (strcasecmp(line, "X-AO-Token") == 0) {
+        if (*got_token || string_copy(request->token, sizeof(request->token), value) != 0) return -1;
+        *got_token = true;
+    } else if (strcasecmp(line, "Content-Length") == 0) {
+        if (*got_length || !*value) return -1;
+        char *parsed_end = NULL;
+        errno = 0;
+        unsigned long long length = strtoull(value, &parsed_end, 10);
+        if (errno || !parsed_end || *parsed_end || length > AO_HTTP_BODY_MAX) return -2;
+        request->body_length = (size_t)length;
+        request->has_content_length = true;
+        *got_length = true;
+    } else if (strcasecmp(line, "Transfer-Encoding") == 0) {
+        request->transfer_encoding = true;
+    }
+    return 0;
+}
+
+/* Parse the request line and headers stored in raw[0..header_end). */
+static int http_parse_head(HttpRequest *request, size_t header_end) {
+    request->header_length = header_end;
+    request->raw[header_end] = '\0';
+    char *line_end = strstr(request->raw, "\r\n");
+    if (!line_end) return -1;
+    *line_end = '\0';
+    char version[16];
+    if (sscanf(request->raw, "%7s %2047s %15s", request->method, request->target, version) != 3) return -1;
+    if (strcmp(version, "HTTP/1.1") != 0 && strcmp(version, "HTTP/1.0") != 0) return -1;
+
+    bool got_host = false, got_token = false, got_length = false;
+    char *line = line_end + 2;
+    char *head_end = request->raw + header_end;
+    while (line < head_end) {
+        char *next = strstr(line, "\r\n");
+        if (!next) next = head_end;
+        *next = '\0';
+        int rc = http_parse_header(request, line, &got_host, &got_token, &got_length);
+        if (rc != 0) return rc;
+        line = next + 2;
+    }
+    if (!got_host || request->transfer_encoding) return -1;
+    if (strcmp(request->method, "POST") == 0 && !request->has_content_length) return -1;
+    return 0;
+}
+
+/* Read exactly one request: headers up to AO_HTTP_HEADER_MAX and a
+   Content-Length body. Returns 0, -1 for malformed/timeout or -2 for too large.
+   Pipelined or chunked requests are rejected to keep framing unambiguous. */
 static int read_http_request(Runtime *rt, int fd, HttpRequest *request) {
     memset(request, 0, sizeof(*request));
-    size_t cap = AO_HTTP_HEADER_MAX + AO_HTTP_BODY_MAX + 1;
+    const size_t cap = AO_HTTP_HEADER_MAX + AO_HTTP_BODY_MAX + 1;
     request->raw = malloc(cap);
     if (!request->raw) return -1;
     struct timespec deadline;
     (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += rt->config.request_timeout_seconds;
-    size_t used = 0, expected_total = 0, header_end = 0;
-    bool have_header = false;
-    for (;;) {
-        if (have_header && used == expected_total) break;
+
+    size_t used = 0, expected_total = 0;
+    bool have_head = false;
+    int rc = -1;
+    while (!have_head || used < expected_total) {
         int left = milliseconds_left(&deadline);
-        if (left <= 0) goto bad;
-        struct pollfd pfd = {.fd=fd,.events=POLLIN};
-        int pr = poll(&pfd,1,left);
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0 || (pfd.revents & (POLLERR|POLLNVAL))) goto bad;
-        char chunk[4096];
-        ssize_t got = recv(fd, chunk, sizeof(chunk), 0);
+        if (left <= 0) goto fail;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int ready = poll(&pfd, 1, left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || (pfd.revents & (POLLERR | POLLNVAL))) goto fail;
+        ssize_t got = recv(fd, request->raw + used, cap - used - 1, 0);
         if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) goto bad;
-        if ((size_t)got > cap - used - 1) goto too_large;
-        memcpy(request->raw + used, chunk, (size_t)got);
+        if (got <= 0) goto fail;
         used += (size_t)got;
         request->raw[used] = '\0';
-        if (!have_header) {
-            char *marker = NULL;
-            for (size_t i=0; i+3<used; ++i)
-                if (request->raw[i]=='\r' && request->raw[i+1]=='\n' && request->raw[i+2]=='\r' && request->raw[i+3]=='\n') { marker=request->raw+i; break; }
-            if (!marker) { if (used > AO_HTTP_HEADER_MAX) goto too_large; continue; }
-            header_end = (size_t)(marker-request->raw);
-            if (header_end > AO_HTTP_HEADER_MAX) goto too_large;
-            request->header_length = header_end;
-            request->raw[header_end] = '\0';
-            char *line_end = strstr(request->raw, "\r\n");
-            if (!line_end) goto bad;
-            *line_end = '\0';
-            char version[16];
-            if (sscanf(request->raw, "%7s %2047s %15s", request->method, request->target, version) != 3 ||
-                (strcmp(version,"HTTP/1.1") != 0 && strcmp(version,"HTTP/1.0") != 0)) goto bad;
-            char *line = line_end + 2;
-            bool got_host = false, got_token = false, got_length = false;
-            while (line < request->raw + header_end) {
-                char *next = strstr(line, "\r\n");
-                if (!next) next = request->raw + header_end;
-                *next = '\0';
-                char *colon = strchr(line, ':');
-                if (!colon) goto bad;
-                *colon++='\0';
-                while (*colon==' ' || *colon=='\t') ++colon;
-                char *end = colon + strlen(colon);
-                while (end > colon && (end[-1]==' ' || end[-1]=='\t')) *--end='\0';
-                if (strcasecmp(line,"Host")==0) {
-                    if (got_host || strlen(colon)>=sizeof(request->host)) goto bad;
-                    strcpy(request->host,colon); got_host=true;
-                } else if (strcasecmp(line,"X-AO-Token")==0) {
-                    if (got_token || strlen(colon)>=sizeof(request->token)) goto bad;
-                    strcpy(request->token,colon); got_token=true;
-                } else if (strcasecmp(line,"Content-Length")==0) {
-                    if (got_length || !*colon) goto bad;
-                    char *ep=NULL; errno=0; unsigned long long value=strtoull(colon,&ep,10);
-                    if (errno || !ep || *ep || value > AO_HTTP_BODY_MAX) goto too_large;
-                    request->body_length=(size_t)value; request->has_content_length=true; got_length=true;
-                } else if (strcasecmp(line,"Transfer-Encoding")==0) request->transfer_encoding=true;
-                line = next + 2;
+        if (!have_head) {
+            const char *marker = memmem(request->raw, used, "\r\n\r\n", 4);
+            if (!marker) {
+                if (used > AO_HTTP_HEADER_MAX) { rc = -2; goto fail; }
+                continue;
             }
-            if (!got_host || request->transfer_encoding) goto bad;
-            size_t body_start = header_end + 4;
-            if (request->body_length > cap - body_start - 1) goto too_large;
-            expected_total = body_start + request->body_length;
-            have_header=true;
-            if (used > expected_total) goto bad; /* Reject pipelining/ambiguous request framing. */
-            if (!strcmp(request->method,"POST") && !request->has_content_length) goto bad;
+            size_t header_end = (size_t)(marker - request->raw);
+            if (header_end > AO_HTTP_HEADER_MAX) { rc = -2; goto fail; }
+            int parsed = http_parse_head(request, header_end);
+            if (parsed != 0) { rc = parsed; goto fail; }
+            expected_total = header_end + 4 + request->body_length;
+            if (expected_total > cap - 1) { rc = -2; goto fail; }
+            have_head = true;
         }
-        if (have_header && used > expected_total) goto bad;
+        if (used > expected_total) goto fail;
     }
     request->length = used;
     return 0;
-too_large:
-    free(request->raw); request->raw=NULL; return -2;
-bad:
-    free(request->raw); request->raw=NULL; return -1;
+fail:
+    free(request->raw);
+    request->raw = NULL;
+    return rc;
 }
 
+/* Read a regular, non-symlink UI asset of at most 1 MiB. */
 static char *read_static_file(const char *directory, const char *name, size_t *length) {
     char path[AO_MAX_PATH];
-    int n=snprintf(path,sizeof(path),"%s/%s",directory,name);
-    if (n<0 || (size_t)n>=sizeof(path)) return NULL;
-    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if(fd<0) return NULL;
+    int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return NULL;
     struct stat st;
-    if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<0 || st.st_size>1024*1024) { close(fd); return NULL; }
-    size_t cap=(size_t)st.st_size;
-    char *data=malloc(cap+1);
-    if(!data){close(fd);return NULL;}
-    size_t off=0;
-    while(off<cap){ssize_t r=read(fd,data+off,cap-off);if(r<0&&errno==EINTR)continue;if(r<=0){free(data);close(fd);return NULL;}off+=(size_t)r;}
-    close(fd); data[cap]='\0'; if(length)*length=cap; return data;
+    char *data = NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 1024 * 1024) goto done;
+    size_t size = (size_t)st.st_size;
+    data = malloc(size + 1);
+    if (!data) goto done;
+    for (size_t offset = 0; offset < size;) {
+        ssize_t got = read(fd, data + offset, size - offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { free(data); data = NULL; goto done; }
+        offset += (size_t)got;
+    }
+    data[size] = '\0';
+    if (length) *length = size;
+done:
+    close(fd);
+    return data;
 }
 
 static bool host_is_loopback_ui(const char *host, int port) {
-    char with_port[64];
-    (void)snprintf(with_port,sizeof(with_port),"127.0.0.1:%d",port);
-    if (strcasecmp(host,"localhost")==0 || strcmp(host,"127.0.0.1")==0 || strcmp(host,with_port)==0) return true;
-    (void)snprintf(with_port,sizeof(with_port),"localhost:%d",port);
-    return strcasecmp(host,with_port)==0;
+    if (strcasecmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0) return true;
+    char expected[64];
+    (void)snprintf(expected, sizeof(expected), "127.0.0.1:%d", port);
+    if (strcmp(host, expected) == 0) return true;
+    (void)snprintf(expected, sizeof(expected), "localhost:%d", port);
+    return strcasecmp(host, expected) == 0;
 }
 
 static const char *http_reason_phrase(int status) {
@@ -1250,602 +1285,788 @@ static const char *http_reason_phrase(int status) {
         case 413: return "Payload Too Large";
         case 422: return "Unprocessable Content";
         case 429: return "Too Many Requests";
-        case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
         default: return "Internal Server Error";
     }
 }
 
 static void http_reply_json(int fd, int status, json_object *obj) {
-    const char *json=obj?json_object_to_json_string_ext(obj,JSON_C_TO_STRING_PLAIN):"{\"ok\":false,\"error\":\"internal error\"}";
-    (void)send_http_response(fd,status,http_reason_phrase(status),
-                             "application/json; charset=utf-8",json,strlen(json),false);
+    const char *json = obj ? json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN)
+                           : "{\"ok\":false,\"error\":\"internal error\"}";
+    (void)send_http_response(fd, status, http_reason_phrase(status),
+                             "application/json; charset=utf-8", json, strlen(json), false);
 }
 
-/* Preserve the existing JSON error envelope while exposing transport-level
- * status classes to HTTP clients. Unknown/internal errors remain 500 rather
- * than being reported as successful HTTP 200 responses. */
+static void http_reply_error(int fd, int status, const char *message) {
+    json_object *reply = make_reply(false, message);
+    http_reply_json(fd, status, reply);
+    json_object_put(reply);
+}
+
+/* Reply with a JSON document produced by a handler, or a 500 envelope. */
+static void http_reply_result(int fd, json_object *result, const char *failure) {
+    if (!result) { http_reply_error(fd, 500, failure); return; }
+    http_reply_json(fd, 200, result);
+    json_object_put(result);
+}
+
+/* Map the RPC JSON error envelope to an HTTP status class. An absent or
+   malformed success marker is treated as an internal error, never as 200. */
 static int http_status_for_rpc_result(json_object *result) {
-    json_object *ok = NULL;
-    if (!result || json_object_get_type(result) != json_type_object) return 500;
-    /* An absent or malformed success marker is not a successful RPC result. */
-    if (!json_object_object_get_ex(result, "ok", &ok) || !ok ||
-        json_object_get_type(ok) != json_type_boolean) return 500;
+    static const struct { const char *needle; int status; } rules[] = {
+        {"unauthorized", 401}, {"authentication required", 401},
+        {"already terminal", 409}, {"not a failed dead letter", 409},
+        {"queue is full", 429}, {"queue capacity reached", 429},
+        {"not found", 404}, {"does not exist", 404}, {"no task matches", 404},
+        {"required", 400}, {"invalid", 400}, {"must be", 400}, {"must not", 400},
+        {"exceeds ", 400}, {"too long", 400}, {"unsupported op", 400}, {"unknown agent", 400},
+        {"unknown plan scope", 400}, {"path is unsafe", 400}, {"limit must", 400},
+        {"offset must", 400}, {"priority must", 400},
+    };
+    json_object *ok = NULL, *error_value = NULL;
+    if (!result || !json_object_is_type(result, json_type_object)) return 500;
+    if (!json_object_object_get_ex(result, "ok", &ok) || !json_object_is_type(ok, json_type_boolean)) return 500;
     if (json_object_get_boolean(ok)) return 200;
-    json_object *error_value = NULL;
     if (!json_object_object_get_ex(result, "error", &error_value) ||
-        !error_value || json_object_get_type(error_value) != json_type_string) return 500;
+        !json_object_is_type(error_value, json_type_string)) return 500;
     const char *error = json_object_get_string(error_value);
-    if (!error) return 500;
-    if (strstr(error, "unauthorized") || strstr(error, "authentication required")) return 401;
-    if (strstr(error, "already terminal") || strstr(error, "not a failed dead letter")) return 409;
-    if (strstr(error, "queue is full") || strstr(error, "queue capacity reached")) return 429;
-    if (strstr(error, "not found") || strstr(error, "does not exist") || strstr(error, "no task matches")) return 404;
-    if (strstr(error, "required") || strstr(error, "invalid") || strstr(error, "must be") ||
-        strstr(error, "must not") || strstr(error, "exceeds ") || strstr(error, "too long") ||
-        strstr(error, "unsupported op") || strstr(error, "unknown agent") ||
-        strstr(error, "unknown plan scope") || strstr(error, "path is unsafe") ||
-        strstr(error, "limit must") || strstr(error, "offset must") || strstr(error, "priority must")) return 400;
+    for (size_t i = 0; error && i < sizeof(rules) / sizeof(rules[0]); ++i)
+        if (strstr(error, rules[i].needle)) return rules[i].status;
     return 500;
 }
 
+/* Strict JSON object body: exactly one object, no NUL bytes, only trailing whitespace. */
 static json_object *parse_http_json_body(const HttpRequest *req) {
     if (!req || !req->raw || req->body_length == 0 || req->body_length > INT_MAX) return NULL;
-    size_t body_offset = req->header_length + 4;
-    if (memchr(req->raw + body_offset, '\0', req->body_length) != NULL) return NULL;
+    const char *body_text = req->raw + req->header_length + 4;
+    if (memchr(body_text, '\0', req->body_length) != NULL) return NULL;
     json_tokener *tok = json_tokener_new();
     if (!tok) return NULL;
     json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
-    json_object *body = json_tokener_parse_ex(tok, req->raw + body_offset, (int)req->body_length);
+    json_object *body = json_tokener_parse_ex(tok, body_text, (int)req->body_length);
     bool valid = body && json_tokener_get_error(tok) == json_tokener_success &&
-                 json_object_get_type(body) == json_type_object;
-    if (valid) {
-        size_t end = (size_t)json_tokener_get_parse_end(tok);
-        for (size_t i = end; i < req->body_length; ++i)
-            if (!isspace((unsigned char)req->raw[body_offset + i])) valid = false;
-    }
+                 json_object_is_type(body, json_type_object);
+    for (size_t i = valid ? json_tokener_get_parse_end(tok) : req->body_length; i < req->body_length; ++i)
+        if (!isspace((unsigned char)body_text[i])) { valid = false; break; }
     json_tokener_free(tok);
-    if (!valid) { if (body) json_object_put(body); return NULL; }
+    if (!valid && body) { json_object_put(body); body = NULL; }
     return body;
 }
 
-static bool parse_model_action_path(const char *path, bool *decision, char *id, size_t id_cap, bool *start) {
-    const char *prefix = "/api/models/";
-    if (!path || strncmp(path, prefix, strlen(prefix)) != 0) return false;
-    const char *p = path + strlen(prefix);
-    if (strncmp(p, "llm/", 4) == 0) { *decision = false; p += 4; }
-    else if (strncmp(p, "decision/", 9) == 0) { *decision = true; p += 9; }
-    else return false;
-    const char *slash = strchr(p, '/');
-    if (!slash || slash == p) return false;
-    size_t n = (size_t)(slash - p);
-    if (n >= id_cap) return false;
-    for (size_t i = 0; i < n; ++i)
-        if (!(isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '-')) return false;
-    memcpy(id, p, n); id[n] = '\0';
-    if (strcmp(slash, "/start") == 0) *start = true;
-    else if (strcmp(slash, "/stop") == 0) *start = false;
-    else return false;
-    return true;
-}
-
-static bool parse_model_enabled_path(const char *path, bool *decision, char *id, size_t id_cap, bool *enabled) {
-    const char *prefix = "/api/models/";
-    if (!path || strncmp(path, prefix, strlen(prefix)) != 0) return false;
-    const char *p = path + strlen(prefix);
-    if (strncmp(p, "llm/", 4) == 0) { *decision = false; p += 4; }
-    else if (strncmp(p, "decision/", 9) == 0) { *decision = true; p += 9; }
-    else return false;
-    const char *slash = strchr(p, '/');
-    if (!slash || slash == p) return false;
-    size_t n = (size_t)(slash - p);
-    if (n >= id_cap) return false;
-    for (size_t i = 0; i < n; ++i) if (!(isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '-')) return false;
-    memcpy(id, p, n); id[n] = '\0';
-    if (strcmp(slash, "/enable") == 0) *enabled = true;
-    else if (strcmp(slash, "/disable") == 0) *enabled = false;
-    else return false;
-    return true;
-}
-
+/* Copy the value of ?key=value (raw, not percent-decoded) into out; "" if absent. */
 static void http_query_param(const char *query, const char *key, char *out, size_t out_size) {
     if (!out || out_size == 0) return;
-    out[0] = '\0'; if (!query || !key || !*key) return;
-    size_t key_len = strlen(key); const char *p = query;
-    while (*p) {
+    out[0] = '\0';
+    if (!query || !key || !*key) return;
+    size_t key_len = strlen(key);
+    for (const char *p = query; *p;) {
         while (*p == '&' || *p == '?') ++p;
-        const char *eq = strchr(p, '='); if (!eq) break;
-        const char *end = strchr(p, '&'); if (!end) end = p + strlen(p);
-        if ((size_t)(eq - p) == key_len && strncmp(p, key, key_len) == 0) {
-            size_t n = (size_t)(end - eq - 1); if (n >= out_size) n = out_size - 1;
-            memcpy(out, eq + 1, n); out[n] = '\0'; return;
+        const char *end = p + strcspn(p, "&");
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == key_len && strncmp(p, key, key_len) == 0) {
+            size_t n = (size_t)(end - eq - 1);
+            if (n >= out_size) n = out_size - 1;
+            memcpy(out, eq + 1, n);
+            out[n] = '\0';
+            return;
         }
-        p = *end ? end + 1 : end;
+        p = end;
     }
+}
+
+/* Add an integer query parameter to the command when it parses within [min, max]. */
+static void http_add_int_param(json_object *command, const char *query, const char *key, long min, long max) {
+    char value[32];
+    http_query_param(query, key, value, sizeof(value));
+    if (!value[0]) return;
+    char *end = NULL;
+    errno = 0;
+    long parsed = strtol(value, &end, 10);
+    if (!errno && end && *end == '\0' && parsed >= min && parsed <= max)
+        json_object_object_add(command, key, json_object_new_int((int)parsed));
+}
+
+static bool http_id_valid(const char *id, size_t length, size_t cap) {
+    if (length == 0 || length >= cap) return false;
+    for (size_t i = 0; i < length; ++i)
+        if (!(isalnum((unsigned char)id[i]) || id[i] == '-' || id[i] == '_')) return false;
+    return true;
+}
+
+/* Match "/api/tasks/<id><suffix>" (suffix may be "") and extract a safe task ID. */
+static bool http_match_task_path(const char *path, const char *suffix, char *task_id, size_t cap) {
+    static const char prefix[] = "/api/tasks/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char *id = path + sizeof(prefix) - 1;
+    size_t length = strlen(id), suffix_length = strlen(suffix);
+    if (length <= suffix_length || strcmp(id + length - suffix_length, suffix) != 0) return false;
+    length -= suffix_length;
+    if (!http_id_valid(id, length, cap)) return false;
+    memcpy(task_id, id, length);
+    task_id[length] = '\0';
+    return true;
+}
+
+/* Match "/api/models/{llm|decision}/<id>/<action>". */
+static bool http_match_model_path(const char *path, bool *decision, char *id, size_t cap, const char **action) {
+    static const char prefix[] = "/api/models/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char *p = path + sizeof(prefix) - 1;
+    if (strncmp(p, "llm/", 4) == 0) { *decision = false; p += 4; }
+    else if (strncmp(p, "decision/", 9) == 0) { *decision = true; p += 9; }
+    else return false;
+    const char *slash = strchr(p, '/');
+    if (!slash || !http_id_valid(p, (size_t)(slash - p), cap)) return false;
+    memcpy(id, p, (size_t)(slash - p));
+    id[slash - p] = '\0';
+    *action = slash + 1;
+    return true;
+}
+
+static json_object *rpc_command(const char *op) {
+    json_object *command = json_object_new_object();
+    json_add_string(command, "op", op);
+    return command;
+}
+
+/* Turn a request body into an RPC command with the given op (body is consumed). */
+static json_object *rpc_command_from_body(json_object *body, const char *op, const char *task_id) {
+    json_object_object_del(body, "op");
+    json_add_string(body, "op", op);
+    if (task_id) json_add_string(body, "task_id", task_id);
+    return body;
+}
+
+static const char *lookup_action(const char *action, const char *const table[][2]) {
+    for (size_t i = 0; action && table[i][0]; ++i)
+        if (strcmp(action, table[i][0]) == 0) return table[i][1];
+    return NULL;
+}
+
+static const char *const PLAN_ACTIONS[][2] = {
+    {"add", "plan_add"}, {"update", "plan_update"}, {"delete", "plan_delete"}, {NULL, NULL}};
+static const char *const FILE_ACTIONS[][2] = {
+    {"list", "workspace_list"}, {"read", "workspace_read"}, {"write", "workspace_write"},
+    {"read_bytes", "workspace_read_bytes"}, {"artifact_list", "artifact_list"}, {NULL, NULL}};
+
+/* Body of the form {"action": ...} mapped through table; *status=400 on failure. */
+static json_object *rpc_command_from_action(const HttpRequest *req, const char *const table[][2],
+                                            const char *task_id, int *status) {
+    json_object *body = parse_http_json_body(req);
+    const char *action = NULL;
+    if (body) (void)json_get_string(body, "action", &action);
+    const char *op = lookup_action(action, table);
+    if (!op) {
+        if (body) json_object_put(body);
+        *status = 400;
+        return NULL;
+    }
+    /* The plan RPC rejects unknown fields, so the routing key is dropped there. */
+    if (table == PLAN_ACTIONS) json_object_object_del(body, "action");
+    return rpc_command_from_body(body, op, task_id);
+}
+
+/* Build the RPC command for a task/plan/queue route. Returns NULL with
+   *status = 404 (unknown route) or 400 (known route, bad body/action). */
+static json_object *http_build_rpc_command(const HttpRequest *req, const char *path, const char *query, int *status) {
+    bool get = strcmp(req->method, "GET") == 0, post = strcmp(req->method, "POST") == 0;
+    char task_id[AO_MAX_ID];
+    json_object *command = NULL;
+    *status = 404;
+
+    if (get && strcmp(path, "/api/health") == 0) return rpc_command("health");
+    if (get && strcmp(path, "/api/agents") == 0) return rpc_command("list_agents");
+    if (get && strcmp(path, "/api/dead_letters") == 0) {
+        command = rpc_command("dead_letters");
+        json_object_object_add(command, "limit", json_object_new_int(100));
+        return command;
+    }
+    if (get && strcmp(path, "/api/tasks") == 0) {
+        char filter[64];
+        command = rpc_command("list_tasks");
+        json_object_object_add(command, "limit", json_object_new_int(100));
+        http_query_param(query, "status", filter, sizeof(filter));
+        if (filter[0]) json_add_string(command, "status", filter);
+        return command;
+    }
+    if (get && http_match_task_path(path, "/events", task_id, sizeof(task_id))) {
+        command = rpc_command("events");
+        json_add_string(command, "task_id", task_id);
+        http_add_int_param(command, query, "after_id", 0, INT32_MAX);
+        http_add_int_param(command, query, "limit", 1, 500);
+        return command;
+    }
+    if (get && http_match_task_path(path, "", task_id, sizeof(task_id))) {
+        command = rpc_command("status");
+        json_add_string(command, "task_id", task_id);
+        return command;
+    }
+    if (get && strcmp(path, "/api/plan") == 0) {
+        char scope[AO_MAX_ID], kind[16];
+        command = rpc_command("plan_list");
+        http_query_param(query, "scope_id", scope, sizeof(scope));
+        http_query_param(query, "kind", kind, sizeof(kind));
+        if (scope[0]) json_add_string(command, "scope_id", scope);
+        if (kind[0]) json_add_string(command, "kind", kind);
+        return command;
+    }
+    if (!post) return NULL;
+
+    if (strcmp(path, "/api/plan") == 0) return rpc_command_from_action(req, PLAN_ACTIONS, NULL, status);
+    if (strcmp(path, "/api/tasks") == 0) {
+        json_object *body = parse_http_json_body(req);
+        if (!body) { *status = 400; return NULL; }
+        return rpc_command_from_body(body, "submit", NULL);
+    }
+    if (http_match_task_path(path, "/files", task_id, sizeof(task_id)))
+        return rpc_command_from_action(req, FILE_ACTIONS, task_id, status);
+    if (http_match_task_path(path, "/answer", task_id, sizeof(task_id))) {
+        json_object *body = parse_http_json_body(req);
+        if (!body) { *status = 400; return NULL; }
+        return rpc_command_from_body(body, "answer", task_id);
+    }
+    const char *bare_op = http_match_task_path(path, "/cancel", task_id, sizeof(task_id)) ? "cancel" :
+                          http_match_task_path(path, "/retry", task_id, sizeof(task_id)) ? "retry_task" : NULL;
+    if (bare_op) {
+        command = rpc_command(bare_op);
+        json_add_string(command, "task_id", task_id);
+    }
+    return command;
+}
+
+/* Administrative routes that are not plain RPC calls. Returns true when handled. */
+static bool http_handle_admin_route(Runtime *rt, int fd, const HttpRequest *req, const char *path) {
+    bool get = strcmp(req->method, "GET") == 0;
+    char err[1024] = {0};
+
+    if (get && strcmp(path, "/api/configs") == 0) {
+        json_object *result = config_editor_get(rt, err, sizeof(err));
+        http_reply_result(fd, result, err[0] ? err : "cannot read configurations");
+        return true;
+    }
+    if (strcmp(req->method, "PUT") == 0 && strcmp(path, "/api/configs") == 0) {
+        json_object *body = parse_http_json_body(req);
+        if (!body) {
+            http_reply_error(fd, 400, "request body must be a single JSON object");
+        } else if (config_editor_save(rt, body, err, sizeof(err)) != 0) {
+            http_reply_error(fd, 400, err[0] ? err : "configuration validation failed");
+        } else {
+            uint64_t current = config_editor_fingerprint(rt);
+            bool restart_required = rt->active_config_fingerprint == 0 || current == 0 ||
+                                    current != rt->active_config_fingerprint;
+            json_object *saved = make_reply(true, NULL);
+            json_object_object_add(saved, "restart_required", json_object_new_boolean(restart_required));
+            http_reply_json(fd, 200, saved);
+            json_object_put(saved);
+        }
+        if (body) json_object_put(body);
+        return true;
+    }
+    if (get && strcmp(path, "/api/resources") == 0) {
+        http_reply_result(fd, resources_status_json(rt), "cannot read resource catalog");
+        return true;
+    }
+    if (get && strcmp(path, "/api/models") == 0) {
+        json_object *result = models_status_json(rt);
+        if (result) json_object_object_add(result, "ok", json_object_new_boolean(true));
+        http_reply_result(fd, result, "cannot read model status");
+        return true;
+    }
+
+    bool decision = false;
+    const char *action = NULL;
+    char model_id[AO_MAX_ID];
+    if (strcmp(req->method, "POST") != 0 ||
+        !http_match_model_path(path, &decision, model_id, sizeof(model_id), &action)) return false;
+    int rc;
+    if (strcmp(action, "start") == 0) rc = model_start(rt, model_id, decision, err, sizeof(err));
+    else if (strcmp(action, "stop") == 0) rc = model_stop(rt, model_id, decision, err, sizeof(err));
+    else if (strcmp(action, "enable") == 0) rc = model_set_enabled(rt, model_id, decision, true, err, sizeof(err));
+    else if (strcmp(action, "disable") == 0) rc = model_set_enabled(rt, model_id, decision, false, err, sizeof(err));
+    else return false;
+    if (rc != 0) { http_reply_error(fd, 400, err[0] ? err : "model action failed"); return true; }
+    json_object *ok = make_reply(true, NULL);
+    json_object_object_add(ok, "models", models_status_json(rt));
+    http_reply_json(fd, 200, ok);
+    json_object_put(ok);
+    return true;
+}
+
+typedef struct {
+    const char *route;
+    const char *file;
+    const char *content_type;
+} UiAsset;
+
+static const UiAsset UI_ASSETS[] = {
+    {"/", "index.html", "text/html; charset=utf-8"},
+    {"/index.html", "index.html", "text/html; charset=utf-8"},
+    {"/assets/app.js", "app.js", "text/javascript; charset=utf-8"},
+    {"/assets/style.css", "style.css", "text/css; charset=utf-8"},
+    {"/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json; charset=utf-8"},
+    {"/sw.js", "sw.js", "application/javascript; charset=utf-8"},
+    {"/icon-192.png", "icon-192.png", "image/png"},
+    {"/icon-512.png", "icon-512.png", "image/png"},
+};
+
+static bool http_serve_ui_asset(Runtime *rt, int fd, const char *path) {
+    for (size_t i = 0; i < sizeof(UI_ASSETS) / sizeof(UI_ASSETS[0]); ++i) {
+        if (strcmp(path, UI_ASSETS[i].route) != 0) continue;
+        size_t length = 0;
+        char *contents = read_static_file(rt->config.ui_dir, UI_ASSETS[i].file, &length);
+        if (!contents) {
+            static const char msg[] = "UI assets unavailable; check ui.directory";
+            (void)send_http_response(fd, 404, "Not Found", "text/plain; charset=utf-8", msg, sizeof(msg) - 1, false);
+        } else {
+            (void)send_http_response(fd, 200, "OK", UI_ASSETS[i].content_type, contents, length, false);
+            free(contents);
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Route an authenticated or public request on the loopback UI listener. */
+static void http_dispatch(Runtime *rt, int fd, const HttpRequest *req) {
+    char path[sizeof(req->target)];
+    const char *query = strchr(req->target, '?');
+    size_t path_length = query ? (size_t)(query - req->target) : strlen(req->target);
+    memcpy(path, req->target, path_length);
+    path[path_length] = '\0';
+
+    if (!host_is_loopback_ui(req->host, rt->config.ui_port)) { http_reply_error(fd, 400, "invalid Host header"); return; }
+    if (strcmp(req->method, "GET") == 0 && http_serve_ui_asset(rt, fd, path)) return;
+    if (strcmp(path, "/favicon.ico") == 0) {
+        (void)send_http_response(fd, 404, "Not Found", "text/plain", "", 0, false);
+        return;
+    }
+    if (!constant_time_equal(req->token, rt->config.ui_auth_token)) { http_reply_error(fd, 401, "unauthorized"); return; }
+    if (http_handle_admin_route(rt, fd, req, path)) return;
+
+    int failure_status = 404;
+    json_object *command = http_build_rpc_command(req, path, query, &failure_status);
+    if (!command) {
+        http_reply_error(fd, failure_status, failure_status == 400 ? "invalid request body or action" : "unknown route");
+        return;
+    }
+    if (rt->config.auth_token[0]) json_add_string(command, "auth_token", rt->config.auth_token);
+    json_object *result = server_handle_request(rt, command);
+    json_object_put(command);
+    http_reply_json(fd, http_status_for_rpc_result(result), result);
+    if (result) json_object_put(result);
 }
 
 static void http_handle_connection(Runtime *rt, int fd) {
     HttpRequest req;
-    int read_rc=read_http_request(rt,fd,&req);
-    if(read_rc!=0){const char *message=read_rc==-2?"{\"ok\":false,\"error\":\"request too large\"}":"{\"ok\":false,\"error\":\"malformed HTTP request\"}";
-        (void)send_http_response(fd,read_rc==-2?413:400,read_rc==-2?"Payload Too Large":"Bad Request","application/json; charset=utf-8",message,strlen(message),false);return;}
-    const char *query=strchr(req.target,'?');
-    size_t path_len=query?(size_t)(query-req.target):strlen(req.target);
-    char path[2048]; if(path_len>=sizeof(path)){free(req.raw);return;} memcpy(path,req.target,path_len);path[path_len]='\0';
-    if(!host_is_loopback_ui(req.host,rt->config.ui_port)){
-        const char *msg="{\"ok\":false,\"error\":\"invalid Host header\"}";
-        (void)send_http_response(fd,400,"Bad Request","application/json; charset=utf-8",msg,strlen(msg),false);
-        free(req.raw);return;
+    int rc = read_http_request(rt, fd, &req);
+    if (rc != 0) {
+        http_reply_error(fd, rc == -2 ? 413 : 400, rc == -2 ? "request too large" : "malformed HTTP request");
+        return;
     }
-    if(strcmp(req.method,"GET")==0 && (
-        strcmp(path,"/")==0 || strcmp(path,"/index.html")==0 ||
-        strcmp(path,"/assets/app.js")==0 || strcmp(path,"/assets/style.css")==0 ||
-        strcmp(path,"/manifest.webmanifest")==0 || strcmp(path,"/sw.js")==0 ||
-        strcmp(path,"/icon-192.png")==0 || strcmp(path,"/icon-512.png")==0)) {
-        const char *file = strcmp(path,"/assets/app.js")==0 ? "app.js" :
-                           strcmp(path,"/assets/style.css")==0 ? "style.css" :
-                           strcmp(path,"/manifest.webmanifest")==0 ? "manifest.webmanifest" :
-                           strcmp(path,"/sw.js")==0 ? "sw.js" :
-                           strcmp(path,"/icon-192.png")==0 ? "icon-192.png" :
-                           strcmp(path,"/icon-512.png")==0 ? "icon-512.png" : "index.html";
-        const char *type = strcmp(file,"app.js")==0 ? "text/javascript; charset=utf-8" :
-                           strcmp(file,"style.css")==0 ? "text/css; charset=utf-8" :
-                           strcmp(file,"manifest.webmanifest")==0 ? "application/manifest+json; charset=utf-8" :
-                           strcmp(file,"sw.js")==0 ? "application/javascript; charset=utf-8" :
-                           strcmp(file,"icon-192.png")==0 || strcmp(file,"icon-512.png")==0 ? "image/png" : "text/html; charset=utf-8";
-        size_t length=0; char *contents=read_static_file(rt->config.ui_dir,file,&length);
-        if(!contents){const char *msg="UI assets unavailable; check ui.directory";(void)send_http_response(fd,404,"Not Found","text/plain; charset=utf-8",msg,strlen(msg),false);}
-        else {(void)send_http_response(fd,200,"OK",type,contents,length,false);free(contents);}
-        free(req.raw);return;
-    }
-    if(strcmp(req.target,"/favicon.ico")==0){(void)send_http_response(fd,404,"Not Found","text/plain","",0,false);free(req.raw);return;}
-    if(!constant_time_equal(req.token,rt->config.ui_auth_token)) {
-        const char *msg="{\"ok\":false,\"error\":\"unauthorized\"}";
-        (void)send_http_response(fd,401,"Unauthorized","application/json; charset=utf-8",msg,strlen(msg),false);free(req.raw);return;
-    }
-    if (strcmp(req.method, "GET") == 0 && strcmp(path, "/api/configs") == 0) {
-        char config_err[1024] = {0};
-        json_object *result = config_editor_get(rt, config_err, sizeof(config_err));
-        if (!result) { json_object *failure = make_reply(false, config_err[0] ? config_err : "cannot read configurations"); http_reply_json(fd, 500, failure); json_object_put(failure); }
-        else { http_reply_json(fd, 200, result); json_object_put(result); }
-        free(req.raw); return;
-    }
-    if (strcmp(req.method, "PUT") == 0 && strcmp(path, "/api/configs") == 0) {
-        json_object *body = parse_http_json_body(&req);
-        char config_err[1024] = {0};
-        if (!body) { json_object *failure = make_reply(false, "request body must be a single JSON object"); http_reply_json(fd, 400, failure); json_object_put(failure); }
-        else if (config_editor_save(rt, body, config_err, sizeof(config_err)) != 0) {
-            json_object *failure = make_reply(false, config_err[0] ? config_err : "configuration validation failed"); http_reply_json(fd, 400, failure); json_object_put(failure); json_object_put(body);
-        } else {
-            json_object *saved = make_reply(true, NULL);
-            uint64_t current_fingerprint = config_editor_fingerprint(rt);
-            bool restart_required = rt->active_config_fingerprint == 0 || current_fingerprint == 0 || current_fingerprint != rt->active_config_fingerprint;
-            json_object_object_add(saved, "restart_required", json_object_new_boolean(restart_required));
-            http_reply_json(fd, 200, saved); json_object_put(saved); json_object_put(body);
-        }
-        free(req.raw); return;
-    }
-    if (strcmp(req.method, "GET") == 0 && strcmp(path, "/api/resources") == 0) {
-        json_object *result = resources_status_json(rt);
-        if (!result) { json_object *failure = make_reply(false, "cannot read resource catalog"); http_reply_json(fd, 500, failure); json_object_put(failure); }
-        else { http_reply_json(fd, 200, result); json_object_put(result); }
-        free(req.raw); return;
-    }
-    if (strcmp(req.method, "GET") == 0 && strcmp(path, "/api/models") == 0) {
-        json_object *result = models_status_json(rt);
-        if (!result) { json_object *failure = make_reply(false, "cannot read model status"); http_reply_json(fd, 500, failure); json_object_put(failure); }
-        else { json_object_object_add(result, "ok", json_object_new_boolean(true)); http_reply_json(fd, 200, result); json_object_put(result); }
-        free(req.raw); return;
-    }
-    if (strcmp(req.method, "POST") == 0) {
-        bool decision = false, start = false, enabled = false; char model_id[AO_MAX_ID]; char model_err[1024] = {0};
-        int action_rc = 1;
-        if (parse_model_action_path(path, &decision, model_id, sizeof(model_id), &start))
-            action_rc = start ? model_start(rt, model_id, decision, model_err, sizeof(model_err)) : model_stop(rt, model_id, decision, model_err, sizeof(model_err));
-        else if (parse_model_enabled_path(path, &decision, model_id, sizeof(model_id), &enabled))
-            action_rc = model_set_enabled(rt, model_id, decision, enabled, model_err, sizeof(model_err));
-        if (action_rc != 1) {
-            if (action_rc != 0) { json_object *failure = make_reply(false, model_err[0] ? model_err : "model action failed"); http_reply_json(fd, 400, failure); json_object_put(failure); }
-            else { json_object *ok = make_reply(true, NULL); json_object_object_add(ok, "models", models_status_json(rt)); http_reply_json(fd, 200, ok); json_object_put(ok); }
-            free(req.raw); return;
-        }
-    }
-    json_object *command=NULL;
-    /* A recognized endpoint with an invalid body/action is a client error,
-       not an unknown route. Unknown paths continue to return 404. */
-    int route_failure_status = 404;
-    if (strcmp(req.method, "GET") == 0 && strcmp(path, "/api/plan") == 0) {
-        command = json_object_new_object(); json_object_object_add(command, "op", json_object_new_string("plan_list"));
-        char scope[AO_MAX_ID] = "", kind[16] = "";
-        http_query_param(query, "scope_id", scope, sizeof(scope));
-        http_query_param(query, "kind", kind, sizeof(kind));
-        if (scope[0]) json_object_object_add(command, "scope_id", json_object_new_string(scope));
-        if (kind[0]) json_object_object_add(command, "kind", json_object_new_string(kind));
-    } else if (strcmp(req.method, "POST") == 0 && strcmp(path, "/api/plan") == 0) {
-        json_object *body = parse_http_json_body(&req);
-        if (body && json_object_get_type(body) == json_type_object) {
-            const char *action = NULL; (void)json_get_string(body, "action", &action);
-            const char *operation = action && strcmp(action, "add") == 0 ? "plan_add" :
-                                   action && strcmp(action, "update") == 0 ? "plan_update" :
-                                   action && strcmp(action, "delete") == 0 ? "plan_delete" : NULL;
-            if (operation) { command = body; json_object_object_del(command, "action"); json_object_object_add(command, "op", json_object_new_string(operation)); }
-            else { json_object_put(body); route_failure_status = 400; }
-        } else { if (body) json_object_put(body); route_failure_status = 400; }
-    } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/health")==0) {
-        command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("health"));
-    } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/dead_letters")==0) {
-        command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("dead_letters"));
-        json_object_object_add(command,"limit",json_object_new_int(100));
-    } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/agents")==0) {
-        command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("list_agents"));
-    } else if(strcmp(req.method,"GET")==0 && strcmp(path,"/api/tasks")==0) {
-        command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string("list_tasks"));
-        json_object_object_add(command,"limit",json_object_new_int(100));
-        char status_filter[64] = "";
-        http_query_param(query, "status", status_filter, sizeof(status_filter));
-        if (status_filter[0]) json_object_object_add(command, "status", json_object_new_string(status_filter));
-    } else if(strcmp(req.method,"GET")==0 && strncmp(path,"/api/tasks/",11)==0 && path[11]) {
-        const char *tail=path+11; size_t tail_len=strlen(tail); const char events_suffix[]="/events";
-        bool events_route=tail_len>sizeof(events_suffix)-1 && strcmp(tail+tail_len-(sizeof(events_suffix)-1),events_suffix)==0;
-        size_t id_len=events_route?tail_len-(sizeof(events_suffix)-1):tail_len;
-        bool valid=id_len>0 && id_len<AO_MAX_ID;
-        for(size_t i=0;valid&&i<id_len;i++)if(!(isalnum((unsigned char)tail[i])||tail[i]=='-'||tail[i]=='_'))valid=false;
-        if(valid){
-            char task_id[AO_MAX_ID]; memcpy(task_id,tail,id_len); task_id[id_len]='\0';
-            command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string(events_route?"events":"status"));json_object_object_add(command,"task_id",json_object_new_string(task_id));
-            if(events_route && query){
-                char value[32] = "";
-                http_query_param(query, "after_id", value, sizeof(value));
-                if(value[0]){char *end=NULL;long parsed=strtol(value,&end,10);if(end&&*end=='\0'&&parsed>=0&&parsed<=INT32_MAX)json_object_object_add(command,"after_id",json_object_new_int((int)parsed));}
-                http_query_param(query, "limit", value, sizeof(value));
-                if(value[0]){char *end=NULL;long parsed=strtol(value,&end,10);if(end&&*end=='\0'&&parsed>0&&parsed<=500)json_object_object_add(command,"limit",json_object_new_int((int)parsed));}
-            }
-        }
-    } else if(strcmp(req.method,"POST")==0 && strcmp(path,"/api/tasks")==0) {
-        json_tokener *tok=json_tokener_new();
-        size_t body_offset=req.header_length+4;
-        if(tok)json_tokener_set_flags(tok,JSON_TOKENER_STRICT);
-        json_object *body=tok?json_tokener_parse_ex(tok,req.raw+body_offset,(int)req.body_length):NULL;
-        bool valid=body && tok && json_tokener_get_error(tok)==json_tokener_success && json_object_get_type(body)==json_type_object;
-        if(valid) {
-            size_t parse_end=json_tokener_get_parse_end(tok);
-            for(size_t i=parse_end;i<req.body_length;i++) if(!isspace((unsigned char)req.raw[body_offset+i])) valid=false;
-            if(memchr(req.raw+body_offset,'\0',req.body_length)!=NULL) valid=false;
-            if(!valid){json_object_put(body);body=NULL;}
-        }
-        if(tok)json_tokener_free(tok);
-        if(valid) {
-            command=body;
-            json_object_object_del(command,"op");
-            json_object_object_add(command,"op",json_object_new_string("submit"));
-        } else { if(body)json_object_put(body); route_failure_status = 400; }
-    } else if(strcmp(req.method,"POST")==0 && strncmp(path,"/api/tasks/",11)==0) {
-        const char *tail=path+11;size_t n=strlen(tail);const char cancel_suffix[]="/cancel", answer_suffix[]="/answer", files_suffix[]="/files", retry_suffix[]="/retry";
-        bool answer_route=n>sizeof(answer_suffix)-1 && strcmp(tail+n-(sizeof(answer_suffix)-1),answer_suffix)==0;
-        bool cancel_route=n>sizeof(cancel_suffix)-1 && strcmp(tail+n-(sizeof(cancel_suffix)-1),cancel_suffix)==0;
-        bool files_route=n>sizeof(files_suffix)-1 && strcmp(tail+n-(sizeof(files_suffix)-1),files_suffix)==0;
-        bool retry_route=n>sizeof(retry_suffix)-1 && strcmp(tail+n-(sizeof(retry_suffix)-1),retry_suffix)==0;
-        size_t suffix_len=answer_route?sizeof(answer_suffix)-1:(cancel_route?sizeof(cancel_suffix)-1:(files_route?sizeof(files_suffix)-1:(retry_route?sizeof(retry_suffix)-1:0)));
-        if(suffix_len){
-            size_t id_len=n-suffix_len;char task_id[AO_MAX_ID];bool valid=id_len>0&&id_len<sizeof(task_id);
-            for(size_t i=0;valid&&i<id_len;i++)if(!(isalnum((unsigned char)tail[i])||tail[i]=='-'||tail[i]=='_'))valid=false;
-            if(valid){
-                memcpy(task_id,tail,id_len);task_id[id_len]='\0';
-                if(answer_route || files_route){
-                    json_object *body=parse_http_json_body(&req);
-                    if(body&&json_object_get_type(body)==json_type_object){
-                        command=body;json_object_object_del(command,"op");json_object_object_add(command,"task_id",json_object_new_string(task_id));
-                        if(answer_route) json_object_object_add(command,"op",json_object_new_string("answer"));
-                        else {
-                            const char *action=NULL;
-                            if(json_get_string(command,"action",&action)==0 && action){
-                                const char *operation = strcmp(action,"list")==0 ? "workspace_list" :
-                                                        strcmp(action,"read")==0 ? "workspace_read" :
-                                                        strcmp(action,"write")==0 ? "workspace_write" :
-                                                        strcmp(action,"read_bytes")==0 ? "workspace_read_bytes" :
-                                                        strcmp(action,"artifact_list")==0 ? "artifact_list" : NULL;
-                                if(operation) json_object_object_add(command,"op",json_object_new_string(operation));
-                                else { json_object_put(command); command=NULL; route_failure_status = 400; }
-                            } else { json_object_put(command); command=NULL; route_failure_status = 400; }
-                        }
-                    } else { if(body)json_object_put(body); route_failure_status = 400; }
-                }else{command=json_object_new_object();json_object_object_add(command,"op",json_object_new_string(retry_route?"retry_task":"cancel"));json_object_object_add(command,"task_id",json_object_new_string(task_id));}
-            }
-        }
-    }
-    if(!command){
-        int status = route_failure_status;
-        const char *reason = status == 400 ? "Bad Request" : "Not Found";
-        const char *msg = status == 400
-            ? "{\"ok\":false,\"error\":\"invalid request body or action\"}"
-            : "{\"ok\":false,\"error\":\"unknown route\"}";
-        (void)send_http_response(fd,status,reason,"application/json; charset=utf-8",msg,strlen(msg),false);
-        free(req.raw);return;
-    }
-    if(rt->config.auth_token[0]) json_object_object_add(command,"auth_token",json_object_new_string(rt->config.auth_token));
-    json_object *result=server_handle_request(rt,command);
-    json_object_put(command);
-    http_reply_json(fd, http_status_for_rpc_result(result), result);
-    if(result)json_object_put(result);
+    http_dispatch(rt, fd, &req);
     free(req.raw);
 }
 
-static int create_unix_listener(Runtime *rt, char *err, size_t err_size) {
-    if(!rt->config.unix_socket_enabled)return -1;
-    struct sockaddr_un addr;memset(&addr,0,sizeof(addr));addr.sun_family=AF_UNIX;
-    if(strlen(rt->config.unix_socket_path)>=sizeof(addr.sun_path)){if(err&&err_size)snprintf(err,err_size,"Unix socket path exceeds sun_path limit");return -1;}
-    strcpy(addr.sun_path,rt->config.unix_socket_path);
-    char parent[AO_MAX_PATH];
-    if(string_copy(parent,sizeof(parent),addr.sun_path)!=0){if(err&&err_size)snprintf(err,err_size,"Unix socket path too long");return -1;}
-    char *last_slash=strrchr(parent,'/');
-    if(last_slash){if(last_slash==parent)last_slash[1]='\0';else *last_slash='\0';
-        if(path_mkdirs(parent,0700)!=0){if(err&&err_size)snprintf(err,err_size,"cannot prepare Unix socket directory: %s",strerror(errno));return -1;}
-        struct stat parent_st;
-        if(stat(parent,&parent_st)!=0 || !S_ISDIR(parent_st.st_mode) || parent_st.st_uid!=geteuid() || (parent_st.st_mode&0022)!=0){
-            if(err&&err_size) snprintf(err,err_size,"Unix socket directory must be owned by this UID and not group/world writable");
-            return -1;
-        }
+/* ------------------------------------------------------------------------- */
+/* Listeners and connection accept loop                                      */
+/* ------------------------------------------------------------------------- */
+
+__attribute__((format(printf, 3, 4)))
+static int listener_error(char *err, size_t err_size, const char *format, ...) {
+    if (err && err_size) {
+        va_list args;
+        va_start(args, format);
+        (void)vsnprintf(err, err_size, format, args);
+        va_end(args);
     }
-    struct stat st;
-    if(lstat(addr.sun_path,&st)==0){
-        if(!S_ISSOCK(st.st_mode)||st.st_uid!=geteuid()){if(err&&err_size)snprintf(err,err_size,"refusing to replace existing non-owned Unix socket path");return -1;}
-        if(unlink(addr.sun_path)!=0){if(err&&err_size)snprintf(err,err_size,"cannot unlink stale Unix socket: %s",strerror(errno));return -1;}
-    } else if(errno!=ENOENT){if(err&&err_size)snprintf(err,err_size,"cannot inspect Unix socket path: %s",strerror(errno));return -1;}
-    int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
-    if(fd<0){if(err&&err_size)snprintf(err,err_size,"cannot create Unix socket: %s",strerror(errno));return -1;}
-    if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0 || chmod(addr.sun_path,0600)!=0 || listen(fd,128)!=0){int saved=errno;close(fd);unlink(addr.sun_path);errno=saved;if(err&&err_size)snprintf(err,err_size,"cannot bind secure Unix socket: %s",strerror(errno));return -1;}
-    int flags=fcntl(fd,F_GETFL,0);if(flags>=0)(void)fcntl(fd,F_SETFL,flags|O_NONBLOCK);
-    return fd;
+    return -1;
 }
 
-static int create_ui_listener(Runtime *rt, char *err, size_t err_size) {
-    if(!rt->config.ui_enabled)return -1;
-    int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
-    if(fd<0){if(err&&err_size)snprintf(err,err_size,"cannot create UI socket: %s",strerror(errno));return -1;}
-    struct sockaddr_in addr;memset(&addr,0,sizeof(addr));addr.sin_family=AF_INET;addr.sin_port=htons((uint16_t)rt->config.ui_port);addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    int one=1;(void)setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
-    if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0 || listen(fd,64)!=0){int saved=errno;close(fd);errno=saved;if(err&&err_size)snprintf(err,err_size,"cannot bind loopback UI on port %d: %s",rt->config.ui_port,strerror(errno));return -1;}
-    int flags=fcntl(fd,F_GETFL,0);if(flags>=0)(void)fcntl(fd,F_SETFL,flags|O_NONBLOCK);
-    return fd;
-}
-
-static bool unix_peer_is_same_uid(int fd) {
-#ifdef SO_PEERCRED
-    struct ucred cred;socklen_t n=sizeof(cred);
-    return getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&cred,&n)==0 && cred.uid==geteuid();
-#else
-    (void)fd;return false;
-#endif
-}
-
-static void accept_ready_connections(Runtime *rt, int listen_fd, bool http_mode, bool unix_mode) {
-    for(;;) {
-        struct sockaddr_storage peer;socklen_t peer_len=sizeof(peer);
-        int client=accept4(listen_fd,(struct sockaddr*)&peer,&peer_len,SOCK_CLOEXEC);
-        if(client<0&&errno==EINTR)continue;
-        if(client<0&&(errno==EAGAIN||errno==EWOULDBLOCK))break;
-        if(client<0){if(errno!=EBADF&&errno!=EINVAL)fprintf(stderr,"accept: %s\n",strerror(errno));break;}
-        if(unix_mode&&!unix_peer_is_same_uid(client)){const char *denied="{\"ok\":false,\"error\":\"Unix socket peer UID is not permitted\"}\n";(void)send_all(client,denied,strlen(denied));close(client);continue;}
-        pthread_mutex_lock(&rt->connections_mutex);
-        bool full=rt->active_connections>=rt->config.max_connections;
-        if(!full&&rt->active_connections<(int)(sizeof(rt->connection_fds)/sizeof(rt->connection_fds[0]))){rt->connection_fds[rt->active_connections]=client;++rt->active_connections;}else full=true;
-        pthread_mutex_unlock(&rt->connections_mutex);
-        if(full){const char *busy="{\"ok\":false,\"error\":\"connection limit reached\"}\n";(void)send_all(client,busy,strlen(busy));close(client);continue;}
-        ConnectionArgs *args=malloc(sizeof(*args));
-        if(!args){connection_release(rt,client);close(client);continue;}
-        args->runtime=rt;args->fd=client;args->http_mode=http_mode;
-        pthread_t thread;int rc=pthread_create(&thread,NULL,connection_main,args);
-        if(rc!=0){free(args);connection_release(rt,client);close(client);continue;}
-        (void)pthread_detach(thread);
-    }
-}
-
-static void *connection_main(void *arg) {
-    ConnectionArgs *args = arg;
-    Runtime *rt = args->runtime;
-    int fd = args->fd;
-    bool http_mode = args->http_mode;
-    free(args);
-    struct timeval send_timeout = {.tv_sec = 5, .tv_usec = 0};
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
-    if(http_mode) {
-        http_handle_connection(rt,fd);
-        connection_release(rt,fd);shutdown(fd,SHUT_RDWR);close(fd);return NULL;
-    }
-    char *line = read_request_line(rt, fd);
-    json_object *reply = NULL;
-    if (!line) {
-        reply = make_reply(false, "request timeout, empty request, or request too large");
-    } else {
-        json_tokener *tok = json_tokener_new();
-        size_t line_length = strlen(line);
-        json_object *request = tok ? json_tokener_parse_ex(tok, line, (int)line_length) : NULL;
-        enum json_tokener_error jerr = tok ? json_tokener_get_error(tok) : json_tokener_error_parse_unexpected;
-        size_t parse_end = tok ? json_tokener_get_parse_end(tok) : 0;
-        bool trailing_ok = true;
-        for (size_t i = parse_end; i < line_length; ++i) if (!isspace((unsigned char)line[i])) { trailing_ok = false; break; }
-        bool utf8_ok = valid_utf8((const unsigned char *)line, line_length);
-        if (!request || jerr != json_tokener_success || !trailing_ok || !utf8_ok) {
-            reply = make_reply(false, "invalid JSON request");
-            if (request) json_object_put(request);
-        } else {
-            reply = server_handle_request(rt, request);
-            json_object_put(request);
-        }
-        if (tok) json_tokener_free(tok);
-    }
-    if (reply) { (void)send_json(fd, reply); json_object_put(reply); }
-    free(line);
-    connection_release(rt, fd);
-    shutdown(fd, SHUT_RDWR);
-    close(fd);
-    return NULL;
-}
-
-void *worker_main(void *arg) {
-    Runtime *rt = arg;
-    for (;;) {
-        if (rt->stopping) break;
-        ClaimedTask claim = {0};
-        char db_err[512] = {0};
-        int got = db_claim_next(rt, &claim, db_err, sizeof(db_err));
-        if (got < 0) {
-            fprintf(stderr, "worker: %s\n", db_err);
-            struct timespec pause = {.tv_sec = 0, .tv_nsec = 250000000L};
-            (void)nanosleep(&pause, NULL);
-            continue;
-        }
-        if (got == 0) {
-            pthread_mutex_lock(&rt->queue_mutex);
-            if (!rt->stopping) {
-                struct timespec until;
-                (void)clock_gettime(CLOCK_REALTIME, &until);
-                until.tv_sec += 1;
-                (void)pthread_cond_timedwait(&rt->queue_cond, &rt->queue_mutex, &until);
-            }
-            pthread_mutex_unlock(&rt->queue_mutex);
-            continue;
-        }
-        if (rt->stopping) {
-            char release_err[512] = {0};
-            if (db_release_claim(rt, claim.id, claim.attempt, release_err, sizeof(release_err)) < 0)
-                fprintf(stderr, "worker could not release claim for %s during shutdown: %s\n", claim.id, release_err);
-            db_claim_free(&claim);
-            break;
-        }
-        if (db_task_cancelled(rt, claim.id)) {
-            bool ignored_retry = false;
-            char cancelled_err[256] = {0};
-            (void)db_finish(rt, claim.id, claim.attempt, false, NULL, "task cancelled before execution",
-                            &ignored_retry, cancelled_err, sizeof(cancelled_err));
-            db_claim_free(&claim);
-            continue;
-        }
-        char *result_json = NULL;
-        char status[64] = {0};
-        char task_err[2048] = {0};
-        bool success = false;
-        int rc = orchestrator_execute(rt, claim.id, claim.task_json, &result_json, &success,
-                                      status, sizeof(status), task_err, sizeof(task_err));
-        if (rc != 0) success = false;
-        /* Cancellation may interrupt an in-flight streamed LLM request before the
-           orchestrator has allocated its normal result object. Persist a stable
-           cancellation result even in that early-exit path. */
-        if (db_task_cancelled(rt, claim.id)) {
-            char cancelled_json[256];
-            (void)snprintf(cancelled_json, sizeof(cancelled_json),
-                           "{\"status\":\"cancelled\",\"task_id\":\"%s\"}", claim.id);
-            free(result_json);
-            result_json = strdup(cancelled_json);
-            success = true;
-            status[0] = '\0';
-            task_err[0] = '\0';
-        }
-        if (!success && task_err[0] && !db_task_cancelled(rt, claim.id))
-            orchestrator_diagnose_failure(rt, claim.id, claim.task_json, task_err);
-        bool retry = false;
-        char finish_err[512] = {0};
-        if (db_finish(rt, claim.id, claim.attempt, success, result_json,
-                      success ? NULL : (task_err[0] ? task_err : "task execution failed"),
-                      &retry, finish_err, sizeof(finish_err)) != 0)
-            fprintf(stderr, "worker could not persist result for %s: %s\n", claim.id, finish_err);
-        if (retry) {
-            pthread_mutex_lock(&rt->queue_mutex); pthread_cond_signal(&rt->queue_cond); pthread_mutex_unlock(&rt->queue_mutex);
-        }
-        if (task_err[0] && !success) fprintf(stderr, "task %s attempt %d failed: %s\n", claim.id, claim.attempt, task_err);
-        free(result_json);
-        db_claim_free(&claim);
-    }
-    return NULL;
-}
-
-static int create_listener(Runtime *rt, char *err, size_t err_size) {
-    char port[16]; (void)snprintf(port, sizeof(port), "%d", rt->config.port);
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-    struct addrinfo *results = NULL;
-    int gai = getaddrinfo(rt->config.host, port, &hints, &results);
-    if (gai != 0) { if (err && err_size) (void)snprintf(err, err_size, "getaddrinfo: %s", gai_strerror(gai)); return -1; }
-    int fd = -1;
-    for (struct addrinfo *ai = results; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
-        if (fd < 0) continue;
-        int one = 1;
-        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 128) == 0) break;
-        close(fd); fd = -1;
-    }
-    freeaddrinfo(results);
-    if (fd < 0) { if (err && err_size) (void)snprintf(err, err_size, "cannot bind/listen on %s:%d: %s", rt->config.host, rt->config.port, strerror(errno)); return -1; }
+static int finish_listener(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     return fd;
 }
 
-void server_request_stop(Runtime *rt) { if (rt) rt->stopping = 1; }
+static void close_listener(int fd) {
+    if (fd < 0) return;
+    (void)shutdown(fd, SHUT_RDWR);
+    close(fd);
+}
+
+static void remove_owned_unix_socket(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == geteuid()) (void)unlink(path);
+}
+
+/* The socket directory must belong to this UID and not be group/world writable. */
+static int prepare_unix_socket_directory(const char *socket_path, char *err, size_t err_size) {
+    char parent[AO_MAX_PATH];
+    if (string_copy(parent, sizeof(parent), socket_path) != 0) return listener_error(err, err_size, "Unix socket path too long");
+    char *slash = strrchr(parent, '/');
+    if (!slash) return 0;
+    if (slash == parent) slash[1] = '\0'; else *slash = '\0';
+    if (path_mkdirs(parent, 0700) != 0)
+        return listener_error(err, err_size, "cannot prepare Unix socket directory: %s", strerror(errno));
+    struct stat st;
+    if (stat(parent, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022) != 0)
+        return listener_error(err, err_size, "Unix socket directory must be owned by this UID and not group/world writable");
+    return 0;
+}
+
+static int create_unix_listener(Runtime *rt, char *err, size_t err_size) {
+    const char *path = rt->config.unix_socket_path;
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(path) >= sizeof(addr.sun_path)) return listener_error(err, err_size, "Unix socket path exceeds sun_path limit");
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    if (prepare_unix_socket_directory(path, err, err_size) != 0) return -1;
+
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid())
+            return listener_error(err, err_size, "refusing to replace existing non-owned Unix socket path");
+        if (unlink(path) != 0) return listener_error(err, err_size, "cannot unlink stale Unix socket: %s", strerror(errno));
+    } else if (errno != ENOENT) {
+        return listener_error(err, err_size, "cannot inspect Unix socket path: %s", strerror(errno));
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return listener_error(err, err_size, "cannot create Unix socket: %s", strerror(errno));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || chmod(path, 0600) != 0 || listen(fd, 128) != 0) {
+        int saved = errno;
+        close(fd);
+        (void)unlink(path);
+        return listener_error(err, err_size, "cannot bind secure Unix socket: %s", strerror(saved));
+    }
+    return finish_listener(fd);
+}
+
+static int create_ui_listener(Runtime *rt, char *err, size_t err_size) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return listener_error(err, err_size, "cannot create UI socket: %s", strerror(errno));
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons((uint16_t)rt->config.ui_port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
+        int saved = errno;
+        close(fd);
+        return listener_error(err, err_size, "cannot bind loopback UI on port %d: %s", rt->config.ui_port, strerror(saved));
+    }
+    return finish_listener(fd);
+}
+
+static int create_tcp_listener(Runtime *rt, char *err, size_t err_size) {
+    char port[16];
+    (void)snprintf(port, sizeof(port), "%d", rt->config.port);
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE};
+    struct addrinfo *results = NULL;
+    int gai = getaddrinfo(rt->config.host, port, &hints, &results);
+    if (gai != 0) return listener_error(err, err_size, "getaddrinfo: %s", gai_strerror(gai));
+    int fd = -1;
+    for (struct addrinfo *ai = results; ai && fd < 0; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 || listen(fd, 128) != 0) { close(fd); fd = -1; }
+    }
+    freeaddrinfo(results);
+    if (fd < 0)
+        return listener_error(err, err_size, "cannot bind/listen on %s:%d: %s", rt->config.host, rt->config.port, strerror(errno));
+    return finish_listener(fd);
+}
+
+static bool unix_peer_is_same_uid(int fd) {
+#ifdef SO_PEERCRED
+    struct ucred cred;
+    socklen_t length = sizeof(cred);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) == 0 && cred.uid == geteuid();
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+static void reject_connection(int fd, const char *json_line) {
+    (void)send_all(fd, json_line, strlen(json_line));
+    close(fd);
+}
+
+/* Register fd in the bounded active-connection table; false when full. */
+static bool connection_register(Runtime *rt, int fd) {
+    const int table_size = (int)(sizeof(rt->connection_fds) / sizeof(rt->connection_fds[0]));
+    pthread_mutex_lock(&rt->connections_mutex);
+    bool accepted = rt->active_connections < rt->config.max_connections && rt->active_connections < table_size;
+    if (accepted) rt->connection_fds[rt->active_connections++] = fd;
+    pthread_mutex_unlock(&rt->connections_mutex);
+    return accepted;
+}
+
+static void accept_ready_connections(Runtime *rt, int listen_fd, bool http_mode, bool unix_mode) {
+    for (;;) {
+        int client = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EBADF && errno != EINVAL)
+                fprintf(stderr, "accept: %s\n", strerror(errno));
+            return;
+        }
+        if (unix_mode && !unix_peer_is_same_uid(client)) {
+            reject_connection(client, "{\"ok\":false,\"error\":\"Unix socket peer UID is not permitted\"}\n");
+            continue;
+        }
+        if (!connection_register(rt, client)) {
+            reject_connection(client, "{\"ok\":false,\"error\":\"connection limit reached\"}\n");
+            continue;
+        }
+        ConnectionArgs *args = malloc(sizeof(*args));
+        pthread_t thread;
+        if (args) *args = (ConnectionArgs){.runtime = rt, .fd = client, .http_mode = http_mode};
+        if (!args || pthread_create(&thread, NULL, connection_main, args) != 0) {
+            free(args);
+            connection_release(rt, client);
+            close(client);
+            continue;
+        }
+        (void)pthread_detach(thread);
+    }
+}
+
+/* Parse one newline-terminated JSON-RPC request and produce its reply. */
+static json_object *handle_rpc_line(Runtime *rt, const char *line) {
+    if (!line) return make_reply(false, "request timeout, empty request, or request too large");
+    size_t length = strlen(line);
+    json_tokener *tok = json_tokener_new();
+    json_object *request = tok ? json_tokener_parse_ex(tok, line, (int)length) : NULL;
+    bool valid = request && json_tokener_get_error(tok) == json_tokener_success &&
+                 valid_utf8((const unsigned char *)line, length);
+    for (size_t i = valid ? json_tokener_get_parse_end(tok) : length; i < length; ++i)
+        if (!isspace((unsigned char)line[i])) { valid = false; break; }
+    if (tok) json_tokener_free(tok);
+    json_object *reply = valid ? server_handle_request(rt, request) : make_reply(false, "invalid JSON request");
+    if (request) json_object_put(request);
+    return reply;
+}
+
+static void *connection_main(void *arg) {
+    ConnectionArgs args = *(ConnectionArgs *)arg;
+    free(arg);
+    Runtime *rt = args.runtime;
+    struct timeval send_timeout = {.tv_sec = 5, .tv_usec = 0};
+    (void)setsockopt(args.fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+    if (args.http_mode) {
+        http_handle_connection(rt, args.fd);
+    } else {
+        char *line = read_request_line(rt, args.fd);
+        json_object *reply = handle_rpc_line(rt, line);
+        if (reply) { (void)send_json(args.fd, reply); json_object_put(reply); }
+        free(line);
+    }
+    connection_release(rt, args.fd);
+    (void)shutdown(args.fd, SHUT_RDWR);
+    close(args.fd);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Task workers                                                              */
+/* ------------------------------------------------------------------------- */
+
+static void wake_workers(Runtime *rt, bool all) {
+    pthread_mutex_lock(&rt->queue_mutex);
+    if (all) pthread_cond_broadcast(&rt->queue_cond); else pthread_cond_signal(&rt->queue_cond);
+    pthread_mutex_unlock(&rt->queue_mutex);
+}
+
+static void wait_for_queue_signal(Runtime *rt) {
+    pthread_mutex_lock(&rt->queue_mutex);
+    if (!rt->stopping) {
+        struct timespec until;
+        (void)clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 1;
+        (void)pthread_cond_timedwait(&rt->queue_cond, &rt->queue_mutex, &until);
+    }
+    pthread_mutex_unlock(&rt->queue_mutex);
+}
+
+static void sleep_ms(long ms) {
+    struct timespec pause = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+    (void)nanosleep(&pause, NULL);
+}
+
+/* Execute one claimed task and persist its outcome. */
+static void worker_run_claim(Runtime *rt, const ClaimedTask *claim) {
+    if (db_task_cancelled(rt, claim->id)) {
+        bool ignored_retry = false;
+        char ignored_err[256] = {0};
+        (void)db_finish(rt, claim->id, claim->attempt, false, NULL, "task cancelled before execution",
+                        &ignored_retry, ignored_err, sizeof(ignored_err));
+        return;
+    }
+    char *result_json = NULL;
+    char status[64] = {0}, task_err[2048] = {0};
+    bool success = false;
+    if (orchestrator_execute(rt, claim->id, claim->task_json, &result_json, &success,
+                             status, sizeof(status), task_err, sizeof(task_err)) != 0) success = false;
+
+    /* Cancellation can interrupt a streamed LLM call before the orchestrator
+       builds its result; persist a stable cancellation result in that case. */
+    if (db_task_cancelled(rt, claim->id)) {
+        char cancelled_json[256];
+        (void)snprintf(cancelled_json, sizeof(cancelled_json), "{\"status\":\"cancelled\",\"task_id\":\"%s\"}", claim->id);
+        free(result_json);
+        result_json = strdup(cancelled_json);
+        success = true;
+        task_err[0] = '\0';
+    } else if (!success && task_err[0]) {
+        orchestrator_diagnose_failure(rt, claim->id, claim->task_json, task_err);
+    }
+
+    bool retry = false;
+    char finish_err[512] = {0};
+    const char *failure = success ? NULL : (task_err[0] ? task_err : "task execution failed");
+    if (db_finish(rt, claim->id, claim->attempt, success, result_json, failure, &retry, finish_err, sizeof(finish_err)) != 0)
+        fprintf(stderr, "worker could not persist result for %s: %s\n", claim->id, finish_err);
+    if (retry) wake_workers(rt, false);
+    if (!success && task_err[0]) fprintf(stderr, "task %s attempt %d failed: %s\n", claim->id, claim->attempt, task_err);
+    free(result_json);
+}
+
+static void *worker_main(void *arg) {
+    Runtime *rt = arg;
+    while (!rt->stopping) {
+        ClaimedTask claim = {0};
+        char db_err[512] = {0};
+        int got = db_claim_next(rt, &claim, db_err, sizeof(db_err));
+        if (got < 0) { fprintf(stderr, "worker: %s\n", db_err); sleep_ms(250); continue; }
+        if (got == 0) { wait_for_queue_signal(rt); continue; }
+        if (rt->stopping) {
+            /* Return the claim without consuming an attempt. */
+            if (db_release_claim(rt, claim.id, claim.attempt, db_err, sizeof(db_err)) < 0)
+                fprintf(stderr, "worker could not release claim for %s during shutdown: %s\n", claim.id, db_err);
+            db_claim_free(&claim);
+            break;
+        }
+        worker_run_claim(rt, &claim);
+        db_claim_free(&claim);
+    }
+    return NULL;
+}
+
+static int start_workers(Runtime *rt, char *err, size_t err_size) {
+    rt->worker_count = rt->config.workers;
+    rt->workers = calloc((size_t)rt->worker_count, sizeof(*rt->workers));
+    if (!rt->workers) return listener_error(err, err_size, "out of memory creating workers");
+    for (int i = 0; i < rt->worker_count; ++i) {
+        int rc = pthread_create(&rt->workers[i], NULL, worker_main, rt);
+        if (rc == 0) continue;
+        listener_error(err, err_size, "cannot start worker %d: %s", i, strerror(rc));
+        rt->stopping = 1;
+        wake_workers(rt, true);
+        for (int j = 0; j < i; ++j) pthread_join(rt->workers[j], NULL);
+        free(rt->workers);
+        rt->workers = NULL;
+        rt->worker_count = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void join_workers(Runtime *rt) {
+    for (int i = 0; i < rt->worker_count; ++i) pthread_join(rt->workers[i], NULL);
+    free(rt->workers);
+    rt->workers = NULL;
+    rt->worker_count = 0;
+}
+
+static void wait_for_connections_to_drain(Runtime *rt) {
+    for (;;) {
+        pthread_mutex_lock(&rt->connections_mutex);
+        int active = rt->active_connections;
+        pthread_mutex_unlock(&rt->connections_mutex);
+        if (active == 0) return;
+        sleep_ms(20);
+    }
+}
+
+static void close_all_listeners(Runtime *rt) {
+    close_listener(rt->listen_fd);
+    close_listener(rt->unix_listen_fd);
+    close_listener(rt->ui_listen_fd);
+    if (rt->unix_listen_fd >= 0) remove_owned_unix_socket(rt->config.unix_socket_path);
+    rt->listen_fd = rt->unix_listen_fd = rt->ui_listen_fd = -1;
+}
+
+static int open_listeners(Runtime *rt, char *err, size_t err_size) {
+    rt->listen_fd = rt->unix_listen_fd = rt->ui_listen_fd = -1;
+    if ((rt->listen_fd = create_tcp_listener(rt, err, err_size)) < 0) return -1;
+    if (rt->config.unix_socket_enabled && (rt->unix_listen_fd = create_unix_listener(rt, err, err_size)) < 0) return -1;
+    if (rt->config.ui_enabled && (rt->ui_listen_fd = create_ui_listener(rt, err, err_size)) < 0) return -1;
+    return 0;
+}
+
+static void log_startup(const Runtime *rt) {
+    const Config *c = &rt->config;
+    fprintf(stderr, "agent-orchestrator-c TCP %s:%d; workers=%d; priority-aging=%ds\n",
+            c->host, c->port, rt->worker_count, c->priority_aging_seconds);
+    if (rt->unix_listen_fd >= 0) fprintf(stderr, "secure Unix socket: %s (mode 0600; same-UID peers only)\n", c->unix_socket_path);
+    if (rt->ui_listen_fd >= 0) fprintf(stderr, "local web UI: http://127.0.0.1:%d/ (token required)\n", c->ui_port);
+    if (c->sandbox_enabled)
+        fprintf(stderr, "MCP sandbox: rlimits + no_new_privs + seccomp; Landlock %s; network %s\n",
+                c->sandbox_require_landlock ? "required" : "best-effort", c->sandbox_allow_network ? "allowed" : "denied");
+}
+
+/* Poll all listeners until shutdown is requested. Returns -1 on listener failure. */
+static int serve_until_stopped(Runtime *rt, char *err, size_t err_size) {
+    struct { int fd; bool http; bool unix_socket; } listeners[] = {
+        {rt->listen_fd, false, false}, {rt->unix_listen_fd, false, true}, {rt->ui_listen_fd, true, false},
+    };
+    struct pollfd fds[3];
+    int owner[3];
+    nfds_t count = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (listeners[i].fd < 0) continue;
+        fds[count] = (struct pollfd){.fd = listeners[i].fd, .events = POLLIN};
+        owner[count++] = i;
+    }
+    while (!rt->stopping) {
+        int ready = poll(fds, count, 250);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) return listener_error(err, err_size, "poll listeners: %s", strerror(errno));
+        for (nfds_t i = 0; ready > 0 && i < count && !rt->stopping; ++i) {
+            if (fds[i].revents & (POLLERR | POLLNVAL)) return listener_error(err, err_size, "listener poll error");
+            if (fds[i].revents & POLLIN)
+                accept_ready_connections(rt, fds[i].fd, listeners[owner[i]].http, listeners[owner[i]].unix_socket);
+        }
+    }
+    return 0;
+}
 
 int server_run(Runtime *rt, char *err, size_t err_size) {
     if (db_recover_running(rt, err, err_size) != 0) return -1;
-    int tcp_fd=create_listener(rt,err,err_size);if(tcp_fd<0)return -1;
-    rt->listen_fd=tcp_fd;
-    int unix_fd=create_unix_listener(rt,err,err_size);
-    if(rt->config.unix_socket_enabled && unix_fd<0){close(tcp_fd);rt->listen_fd=-1;return -1;}
-    rt->unix_listen_fd=unix_fd;
-    int ui_fd=create_ui_listener(rt,err,err_size);
-    if(rt->config.ui_enabled && ui_fd<0){close(tcp_fd);if(unix_fd>=0)close(unix_fd);rt->listen_fd=-1;rt->unix_listen_fd=-1;return -1;}
-    rt->ui_listen_fd=ui_fd;
-    rt->worker_count=rt->config.workers;
-    rt->workers=calloc((size_t)rt->worker_count,sizeof(*rt->workers));
-    if(!rt->workers){if(err&&err_size)snprintf(err,err_size,"out of memory creating workers");goto startup_fail;}
-    int started=0;
-    for(int i=0;i<rt->worker_count;++i){int rc=pthread_create(&rt->workers[i],NULL,worker_main,rt);if(rc!=0){if(err&&err_size)snprintf(err,err_size,"cannot start worker %d: %s",i,strerror(rc));rt->stopping=1;break;}++started;}
-    if(started!=rt->worker_count){pthread_mutex_lock(&rt->queue_mutex);pthread_cond_broadcast(&rt->queue_cond);pthread_mutex_unlock(&rt->queue_mutex);for(int i=0;i<started;++i)pthread_join(rt->workers[i],NULL);free(rt->workers);rt->workers=NULL;goto startup_fail;}
-    fprintf(stderr,"agent-orchestrator-c TCP %s:%d; workers=%d; priority-aging=%ds\n",rt->config.host,rt->config.port,rt->worker_count,rt->config.priority_aging_seconds);
-    if(unix_fd>=0)fprintf(stderr,"secure Unix socket: %s (mode 0600; same-UID peers only)\n",rt->config.unix_socket_path);
-    if(ui_fd>=0)fprintf(stderr,"local web UI: http://127.0.0.1:%d/ (token required)\n",rt->config.ui_port);
-    if(rt->config.sandbox_enabled)fprintf(stderr,"MCP sandbox: rlimits + no_new_privs + seccomp; Landlock %s; network %s\n",
-        rt->config.sandbox_require_landlock?"required":"best-effort",rt->config.sandbox_allow_network?"allowed":"denied");
-
-    while(!rt->stopping){
-        struct pollfd fds[3];int map[3];nfds_t count=0;
-        if(tcp_fd>=0){fds[count]=(struct pollfd){.fd=tcp_fd,.events=POLLIN};map[count++]=0;}
-        if(unix_fd>=0){fds[count]=(struct pollfd){.fd=unix_fd,.events=POLLIN};map[count++]=1;}
-        if(ui_fd>=0){fds[count]=(struct pollfd){.fd=ui_fd,.events=POLLIN};map[count++]=2;}
-        int pr=poll(fds,count,250);
-        if(pr<0&&errno==EINTR)continue;
-        if(pr<0){if(err&&err_size)snprintf(err,err_size,"poll listeners: %s",strerror(errno));rt->stopping=1;break;}
-        if(pr==0)continue;
-        if (rt->stopping) break;
-        for(nfds_t i=0;i<count;++i){
-            if (rt->stopping) break;
-            if(fds[i].revents&(POLLERR|POLLNVAL)){if(err&&err_size)snprintf(err,err_size,"listener poll error");rt->stopping=1;break;}
-            if(fds[i].revents&POLLIN)accept_ready_connections(rt,fds[i].fd,map[i]==2,map[i]==1);
-        }
+    if (open_listeners(rt, err, err_size) != 0 || start_workers(rt, err, err_size) != 0) {
+        close_all_listeners(rt);
+        return -1;
     }
-    rt->stopping=1;
+    log_startup(rt);
+
+    int rc = serve_until_stopped(rt, err, err_size);
+    rt->stopping = 1;
     fprintf(stderr, "shutdown: draining active workers; queued tasks remain durable for next startup\n");
     shutdown_active_connections(rt);
-    pthread_mutex_lock(&rt->queue_mutex);pthread_cond_broadcast(&rt->queue_cond);pthread_mutex_unlock(&rt->queue_mutex);
+    wake_workers(rt, true);
     if (rt->plan_sync_initialized) {
         pthread_mutex_lock(&rt->plan_mutex);
         pthread_cond_broadcast(&rt->plan_cond);
         pthread_mutex_unlock(&rt->plan_mutex);
     }
-    if(tcp_fd>=0){shutdown(tcp_fd,SHUT_RDWR);close(tcp_fd);}if(unix_fd>=0){shutdown(unix_fd,SHUT_RDWR);close(unix_fd);}if(ui_fd>=0){shutdown(ui_fd,SHUT_RDWR);close(ui_fd);}
-    rt->listen_fd=-1;rt->unix_listen_fd=-1;rt->ui_listen_fd=-1;
-    if(unix_fd>=0){struct stat st;if(lstat(rt->config.unix_socket_path,&st)==0&&S_ISSOCK(st.st_mode)&&st.st_uid==geteuid())(void)unlink(rt->config.unix_socket_path);}
-    for(int i=0;i<started;++i)pthread_join(rt->workers[i],NULL);
-    free(rt->workers);rt->workers=NULL;rt->worker_count=0;
-    for(;;){pthread_mutex_lock(&rt->connections_mutex);int active=rt->active_connections;pthread_mutex_unlock(&rt->connections_mutex);if(active==0)break;struct timespec pause={.tv_sec=0,.tv_nsec=20000000L};(void)nanosleep(&pause,NULL);}
+    close_all_listeners(rt);
+    join_workers(rt);
+    wait_for_connections_to_drain(rt);
+    (void)rc; /* A listener failure still performs a graceful shutdown; err carries the cause. */
     return 0;
-startup_fail:
-    if(tcp_fd>=0)close(tcp_fd);
-    if(unix_fd>=0)close(unix_fd);
-    if(ui_fd>=0)close(ui_fd);
-    rt->listen_fd=-1;rt->unix_listen_fd=-1;rt->ui_listen_fd=-1;
-    if(unix_fd>=0){struct stat st;if(lstat(rt->config.unix_socket_path,&st)==0&&S_ISSOCK(st.st_mode)&&st.st_uid==geteuid())(void)unlink(rt->config.unix_socket_path);}
-    return -1;
 }

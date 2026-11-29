@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO

@@ -14,7 +14,6 @@ import sqlite3
 import sys
 import tempfile
 import threading
-import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -142,7 +141,7 @@ def run(root: Path) -> None:
             return rows if any(row.get("type") == "llm_status" and
                                row.get("payload", {}).get("status") == "streaming" for row in rows) else None
 
-        started_rows = integration.wait_for(stream_started, timeout=8, label="model stream begins before RPC cancel")
+        integration.wait_for(stream_started, timeout=8, label="model stream begins before RPC cancel")
         cancel_reply = integration.rpc(port, {"op": "cancel", "task_id": cancel_id}, token=TOKEN, timeout=4)
         require(cancel_reply.get("ok") is True and cancel_reply.get("status") == "cancellation_requested",
                 "cancel should acknowledge an active task", cancel_reply)

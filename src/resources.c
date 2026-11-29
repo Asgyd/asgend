@@ -16,10 +16,6 @@
 
 #define RESOURCE_MAX_FILES 512
 #define RESOURCE_FILE_BYTES (48U * 1024U)
-#define RESOURCE_CATALOG_BYTES (64U * 1024U)
-#define RESOURCE_PROMPT_BYTES (256U * 1024U)
-#define RESOURCE_INSTRUCTION_BYTES (32U * 1024U)
-#define RESOURCE_APPEND_LIMIT (AO_MAX_TEXT - 1U)
 
 typedef struct {
     char id[AO_MAX_PATH];
@@ -195,7 +191,6 @@ static void catalog_add_mcp(Runtime *rt, ResourceFile *files, size_t *count) {
     }
 }
 
-#define RESOURCE_INDEX_SCHEMA_VERSION 1
 #define RESOURCE_FTS_TERMS_MAX 24
 #define RESOURCE_QUERY_MAX 2048
 #define RESOURCE_CONTENT_BUDGET 12000U

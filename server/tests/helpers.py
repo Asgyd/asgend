@@ -22,7 +22,6 @@ if SERVER_DIR not in sys.path:
 from asgend_cp import admin  # noqa: E402
 from asgend_cp.cli import build_server  # noqa: E402
 from asgend_cp.config import Config  # noqa: E402
-from asgend_cp.db import open_storage  # noqa: E402
 from asgend_cp.logs import setup_logging  # noqa: E402
 from asgend_cp.util import Clock  # noqa: E402
 

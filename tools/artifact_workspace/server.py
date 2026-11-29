@@ -14,12 +14,10 @@ import html
 import json
 import mimetypes
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.parse
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -77,7 +75,7 @@ def _relative_path(root: Path, raw: Any) -> Path:
     for part in rel.parts[:-1]:
         current = current / part
         try:
-            st = current.lstat()
+            current.lstat()
             if current.is_symlink() or not current.is_dir():
                 raise ValueError("path contains a symlink or non-directory component")
         except FileNotFoundError:

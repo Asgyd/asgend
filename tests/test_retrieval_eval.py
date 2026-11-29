@@ -2,7 +2,6 @@
 """Smoke test for benchmark metrics against a tiny deterministic judged corpus."""
 from __future__ import annotations
 import json
-import os
 import sqlite3
 import subprocess
 import sys

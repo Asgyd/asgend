@@ -22,7 +22,6 @@ import platform
 import random
 import subprocess
 import sqlite3
-import statistics
 import sys
 import threading
 import time
@@ -171,7 +170,7 @@ def candidate_query(conn: sqlite3.Connection, limit: int, now: str, aging: int,
             # For a non-queued status effective_priority == priority exactly;
             # making this explicit allows the (status, priority, created_at)
             # index to satisfy ordering without a computed ORDER BY expression.
-            sql = (f"SELECT id,status,attempts,max_attempts,priority,cancel_requested,created_at,"
+            sql = ("SELECT id,status,attempts,max_attempts,priority,cancel_requested,created_at,"
                    "updated_at,session_id,error,priority AS effective_priority,workspace_path,title,"
                    "task_json,next_attempt_at,rowid AS _rowid FROM tasks WHERE status=:status "
                    "ORDER BY priority DESC, created_at ASC, id ASC LIMIT :limit")
