@@ -28,7 +28,14 @@ json_object *llm_chat_model(Runtime *rt, const char *model_id, bool decision, js
     json_object_object_add(reply, "content", json_object_new_string(text));
     return reply;
 }
-bool model_configured_enabled(Runtime *rt, const char *id, bool decision) { (void)rt; (void)id; (void)decision; return true; }
+static bool stub_decision_enabled = true;
+bool model_configured_enabled(Runtime *rt, const char *id, bool decision) { (void)rt; (void)id; (void)decision; return stub_decision_enabled; }
+void llm_set_active_task(const char *task_id) { (void)task_id; }
+int json_to_string(json_object *obj, char **out) {
+    const char *text = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+    *out = text ? strdup(text) : NULL;
+    return *out ? 0 : -1;
+}
 int path_mkdirs(const char *path, unsigned mode) {
     char buf[AO_MAX_PATH];
     (void)snprintf(buf, sizeof(buf), "%s", path);
@@ -105,6 +112,11 @@ static void test_heuristic(void) {
     assert(!strcmp(c.task_type, "plan") && !strcmp(c.tier, "high") && !strcmp(c.task_class, "high"));
     classify_heuristic("Напиши функцию сортировки на C", &c);
     assert(!strcmp(c.task_type, "code_writing") && !strcmp(c.tier, "medium"));
+    /* Cyrillic capitals are folded: "Планирование" is planning, not a low request. */
+    classify_heuristic("Планирование и проверка устойчивой очереди", &c);
+    assert(!strcmp(c.task_type, "plan") && !strcmp(c.task_class, "medium") && !strcmp(c.tier, "high"));
+    classify_heuristic("НАПИШИ ТЕСТЫ", &c);
+    assert(!strcmp(c.task_type, "testing"));
     assert(!task_class_valid("huge") && !task_tier_valid("slow"));
 }
 
@@ -176,6 +188,53 @@ static void bench_catalog(const char *root) {
     free(rt);
 }
 
+static void test_contracts(void) {
+    char why[160];
+    json_object *ok = json_tokener_parse("{\"inputs\":[\"diff\"],\"acceptance\":[\"tests pass\",\"documented\"]}");
+    assert(contract_valid(ok, why, sizeof(why)));
+    json_object *full = contract_normalize(ok);
+    assert(json_object_array_length(json_object_object_get(full, "outputs")) == 0);      /* missing arrays are added */
+    assert(json_object_array_length(json_object_object_get(full, "constraints")) == 0);
+    char *text = contract_render(full);
+    assert(!strcmp(text, "Inputs:\n- diff\n\nAcceptance checks:\n- tests pass\n- documented\n"));   /* empty sections omitted */
+    free(text);
+    json_object *bad = json_tokener_parse("{\"outputs\":\"one\"}");
+    assert(!contract_valid(bad, why, sizeof(why)) && strstr(why, "contract.outputs"));
+    json_object *not_object = json_tokener_parse("[1]");
+    assert(!contract_valid(not_object, why, sizeof(why)));
+    json_object_put(ok); json_object_put(full); json_object_put(bad); json_object_put(not_object);
+    assert(tier_rank("ultra-fast") == 0 && tier_rank("high") == 3 && tier_rank("huge") == -1 && tier_rank(NULL) == -1);
+}
+
+/* Without a planner or decision model the formalization falls back to one
+   subtask per reviewed step, chained, inheriting the task tier. */
+static void test_formalize_fallback(void) {
+    Runtime *rt = calloc(1, sizeof(*rt));
+    rt->config.orchestrator_selection_retries = 1;
+    stub_decision_enabled = false;
+    json_object *steps = json_tokener_parse(
+        "[{\"title\":\"Read\",\"instruction\":\"Read the input.\",\"acceptance_criteria\":\"Input listed.\"},"
+        " {\"title\":\"Write\",\"instruction\":\"Write the output.\",\"acceptance_criteria\":\"Output saved.\"}]");
+    TaskClass tc;
+    classify_heuristic("Implement a small exporter", &tc);
+    json_object *record = NULL;
+    json_object *subtasks = formalize_task(rt, NULL, "Implement a small exporter", &tc, steps, NULL, &record);
+    assert(json_object_array_length(subtasks) == 2);
+    json_object *second = json_object_array_get_idx(subtasks, 1);
+    assert(!strcmp(json_object_get_string(json_object_object_get(second, "subtask_id")), "step-2"));
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(json_object_object_get(second, "depends_on"), 0)), "step-1"));
+    assert(!strcmp(json_object_get_string(json_object_object_get(second, "tier")), tc.tier));
+    json_object *acceptance = json_object_object_get(json_object_object_get(second, "contract"), "acceptance");
+    assert(!strcmp(json_object_get_string(json_object_array_get_idx(acceptance, 0)), "Output saved."));
+    assert(!strcmp(json_object_get_string(json_object_object_get(record, "mode")), "fallback_steps"));
+    json_object *verification = verify_task(rt, NULL, "x", &tc, json_tokener_parse("[{\"subtask_id\":\"step-1\",\"solved\":false}]"), NULL);
+    assert(!json_object_get_boolean(json_object_object_get(verification, "passed")));
+    assert(json_object_array_length(json_object_object_get(verification, "issues")) == 1);
+    json_object_put(verification); json_object_put(subtasks); json_object_put(record); json_object_put(steps);
+    stub_decision_enabled = true;
+    free(rt);
+}
+
 int main(void) {
     char root[] = "/tmp/asgend-orch-XXXXXX";
     assert(mkdtemp(root));
@@ -184,6 +243,8 @@ int main(void) {
     test_decision_retries();
     test_heuristic();
     test_catalog(root);
+    test_contracts();
+    test_formalize_fallback();
     bench_catalog(root);
     char command[128];
     (void)snprintf(command, sizeof(command), "rm -rf '%s'", root);

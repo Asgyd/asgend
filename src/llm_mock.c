@@ -14,6 +14,11 @@
  *   MOCK_SELECT_INVALID           a select_* answer outside the catalog, valid on retry
  *   MOCK_SELECT_ALWAYS_INVALID    select_* answers stay invalid (BM25 fallback)
  *   MOCK_REPORT_CONTEXT           agent answers with the *_MARKER_* tokens of its system prompt
+ *   MOCK_REPORT_DEPS              agent answers {solved, result, compaction} with the prerequisite count
+ *   MOCK_INTELLECTUAL             formalize marks subtasks intellectual (downscale checks run;
+ *                                 a subtask containing "Implement" is split in two)
+ *   MOCK_INVALID_FORMALIZATION    invalid formalization until the retry message
+ *   MOCK_VERIFY_FAIL              final verification reports gaps
  * select_* answers pick catalog paths whose name occurs in the task text.
  * Answers already given ("User clarifications:") suppress questions.
  */
@@ -274,10 +279,105 @@ static json_object *mock_selection(json_object *messages) {
     return out;
 }
 
+/* formalize.md: one subtask per reviewed step (parsed from "## Reviewed steps").
+   MOCK_INTELLECTUAL marks every subtask intellectual; MOCK_INVALID_FORMALIZATION
+   answers with a forward dependency until it is told so. */
+static json_object *mock_formalization(json_object *messages) {
+    const char *prompt = first_text(messages, "user", false);
+    char *task = section(prompt, "Task");
+    char *steps_text = section(prompt, "Reviewed steps");
+    json_object *steps = steps_text ? json_tokener_parse(steps_text) : NULL;
+    bool intellectual = task && strstr(task, "MOCK_INTELLECTUAL");
+    bool invalid = task && strstr(task, "MOCK_INVALID_FORMALIZATION") && !any_text_contains(messages, "The previous answer was invalid");
+    json_object *subtasks = json_object_new_array();
+    size_t step_count = json_object_is_type(steps, json_type_array) ? json_object_array_length(steps) : 0;
+    for (size_t i = 0; i < step_count; ++i) {
+        json_object *step = json_object_array_get_idx(steps, i), *item = json_object_new_object();
+        json_object *deps = json_object_new_array(), *contract = json_object_new_object(), *value = NULL;
+        const char *title = json_object_object_get_ex(step, "title", &value) ? json_object_get_string(value) : "Step";
+        const char *instruction = json_object_object_get_ex(step, "instruction", &value) ? json_object_get_string(value) : title;
+        const char *criteria = json_object_object_get_ex(step, "acceptance_criteria", &value) ? json_object_get_string(value) : "Done.";
+        json_object_object_add(item, "title", json_object_new_string(title));
+        json_object_object_add(item, "task", json_object_new_string(instruction));
+        json_object_object_add(item, "kind", json_object_new_string(intellectual ? "intellectual" : "routine"));
+        if (i > 0) json_object_array_add(deps, json_object_new_int((int)i - 1));
+        if (invalid && i == 0) json_object_array_add(deps, json_object_new_int(5));
+        json_object_object_add(item, "depends_on", deps);
+        json_object *outputs = json_object_new_array(), *acceptance = json_object_new_array();
+        json_object_array_add(outputs, json_object_new_string(title));
+        json_object_array_add(acceptance, json_object_new_string(criteria));
+        json_object_object_add(contract, "inputs", json_object_new_array());
+        json_object_object_add(contract, "outputs", outputs);
+        json_object_object_add(contract, "acceptance", acceptance);
+        json_object_object_add(contract, "constraints", json_object_new_array());
+        json_object_object_add(item, "contract", contract);
+        json_object_array_add(subtasks, item);
+    }
+    json_object_put(steps);
+    free(steps_text);
+    free(task);
+    json_object *out = json_object_new_object();
+    json_object_object_add(out, "subtasks", subtasks);
+    return out;
+}
+
+/* route_agent.md: "fast" unless the subtask names a tier with MOCK_TIER_<tier>. */
+static json_object *mock_route(json_object *messages) {
+    const char *prompt = first_text(messages, "user", false);
+    const char *tier = strstr(prompt, "MOCK_TIER_HIGH") ? "high" : strstr(prompt, "MOCK_TIER_MEDIUM") ? "medium" : "fast";
+    json_object *out = json_object_new_object();
+    json_object_object_add(out, "tier", json_object_new_string(tier));
+    json_object_object_add(out, "rationale", json_object_new_string("mock routing"));
+    return out;
+}
+
+/* check_downscale.md: a subtask whose text contains "Implement" is split in two. */
+static json_object *mock_downscale(json_object *messages) {
+    const char *prompt = first_text(messages, "user", false);
+    char *subtask = section(prompt, "Subtask");
+    bool split = subtask && strstr(subtask, "Implement");
+    json_object *out = json_object_new_object();
+    json_object_object_add(out, "feasible", json_object_new_boolean(!split));
+    json_object_object_add(out, "reason", json_object_new_string(split ? "mock: too large for the weaker model" : "mock: feasible"));
+    if (split) {
+        json_object *steps = json_object_new_array();
+        static const char *const parts[2][3] = {
+            {"Implement the core change", "Implement only the central behavior.", "The central behavior exists."},
+            {"Wire and document the change", "Connect the change and document it.", "The change is connected and documented."},
+        };
+        for (int i = 0; i < 2; ++i) {
+            json_object *step = json_object_new_object();
+            json_object_object_add(step, "title", json_object_new_string(parts[i][0]));
+            json_object_object_add(step, "task", json_object_new_string(parts[i][1]));
+            json_object_object_add(step, "acceptance", json_object_new_string(parts[i][2]));
+            json_object_array_add(steps, step);
+        }
+        json_object_object_add(out, "steps", steps);
+    }
+    free(subtask);
+    return out;
+}
+
+/* final_verification.md: passes unless the task contains MOCK_VERIFY_FAIL. */
+static json_object *mock_verification(json_object *messages) {
+    const char *prompt = first_text(messages, "user", false);
+    char *task = section(prompt, "Task");
+    bool fail = task && strstr(task, "MOCK_VERIFY_FAIL");
+    free(task);
+    json_object *out = json_object_new_object(), *issues = json_object_new_array();
+    if (fail) json_object_array_add(issues, json_object_new_string("mock: the acceptance checks are not met"));
+    json_object_object_add(out, "passed", json_object_new_boolean(!fail));
+    json_object_object_add(out, "summary", json_object_new_string(fail ? "mock verification found gaps" : "mock verification passed"));
+    json_object_object_add(out, "issues", issues);
+    return out;
+}
+
 static json_object *mock_clarification(json_object *messages) {
     const char *user = first_text(messages, "user", true);
     bool answered = strstr(user, "User clarifications:") != NULL;
-    bool two = strstr(user, "NEEDS_MULTIPLE_CLARIFICATIONS") && !answered;
+    /* Dense questioning (high class) asks the whole batch at once. */
+    bool dense = strstr(first_text(messages, "system", false), "Dense questioning") != NULL;
+    bool two = (strstr(user, "NEEDS_MULTIPLE_CLARIFICATIONS") || (dense && strstr(user, "NEEDS_CLARIFICATION"))) && !answered;
     bool one = (strstr(user, "NEEDS_CLARIFICATION") && !answered) || two;
     static const char *const known[] = {"Task text is available", "Execution is asynchronous"};
     static const char *const assumptions[] = {"Use repository-local conventions"};
@@ -365,6 +465,22 @@ static size_t mock_agent(SseBuffer *out, json_object *messages, json_object *fun
         json_object_object_add(question, "questions", mock_questions(true));
         return tokens + sse_json_content(out, question);
     }
+    if (any_text_contains(messages, "MOCK_REPORT_DEPS")) {
+        /* Structured result {solved, result, compaction}; reports how many
+           prerequisite results the instruction carried. */
+        const char *instruction = first_text(messages, "user", true);
+        const char *at = strstr(instruction, "Subtask ");
+        char subtask[64] = "unknown";
+        if (at) { at += 8; size_t n = strcspn(at, ":"); if (n < sizeof(subtask)) { memcpy(subtask, at, n); subtask[n] = '\0'; } }
+        int prerequisites = 0;
+        const char *deps = strstr(instruction, "Results of prerequisite subtasks:");
+        for (const char *p = deps; p && (p = strstr(p, "\n- ")) != NULL; ++p) ++prerequisites;
+        char answer[512];
+        (void)snprintf(answer, sizeof(answer),
+                       "{\"solved\":true,\"result\":\"%s finished; prerequisites seen: %d; contract: %s\",\"compaction\":\"compact-%s\"}",
+                       subtask, prerequisites, strstr(instruction, "\nContract:\n") ? "yes" : "no", subtask);
+        return tokens + sse_text(out, "content", answer);
+    }
     if (any_text_contains(messages, "MOCK_REPORT_CONTEXT")) {
         /* Report which *_MARKER_* tokens the system prompt carries. */
         const char *system = first_text(messages, "system", false);
@@ -392,6 +508,14 @@ char *llm_mock_sse_body(json_object *messages, json_object *functions) {
     size_t tokens;
     if (strstr(system, "Instruction: classify_task"))
         tokens = sse_json_content(&out, mock_classification(messages));
+    else if (strstr(system, "Instruction: route_agent"))
+        tokens = sse_json_content(&out, mock_route(messages));
+    else if (strstr(system, "Instruction: formalize"))
+        tokens = sse_json_content(&out, mock_formalization(messages));
+    else if (strstr(system, "Instruction: check_downscale"))
+        tokens = sse_json_content(&out, mock_downscale(messages));
+    else if (strstr(system, "Instruction: final_verification"))
+        tokens = sse_json_content(&out, mock_verification(messages));
     else if (strstr(system, "Instruction: select_"))
         tokens = sse_json_content(&out, mock_selection(messages));
     else if (strstr(system, "clarification stage of a task decomposition loop"))

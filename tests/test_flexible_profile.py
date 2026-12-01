@@ -67,6 +67,13 @@ def mock_registry(with_decision=True):
     return registry
 
 
+def project_dir(root: Path) -> Path:
+    """An empty project root, separate from the configuration and resources."""
+    path = root / "project"
+    path.mkdir(exist_ok=True)
+    return path
+
+
 def make_resources(root: Path) -> dict:
     """A small catalog of each kind, plus the instruction templates."""
     dirs = {name: root / name for name in ("skills", "system_prompts", "mcp", "knowledge")}
@@ -135,7 +142,7 @@ def assert_profile_valid(profile: dict, dirs: dict, live_mcp_servers: set[str]) 
 
 def scenario_mock_decision(tmp: Path) -> None:
     dirs = make_resources(tmp / "res")
-    proc = integration.start_server(free_port(), tmp / "a.sqlite3", model_registry=mock_registry(),
+    proc = integration.start_server(free_port(), tmp / "a.sqlite3", project_root=project_dir(tmp), model_registry=mock_registry(),
                                     resource_dirs=dirs, mcp_servers=MCP_SERVERS)
     try:
         port = proc.test_port
@@ -144,12 +151,12 @@ def scenario_mock_decision(tmp: Path) -> None:
                      "select_knowledge.md", "agent_base.md", "task_types/testing.md"):
             assert (dirs["instructions"] / name).is_file(), name
         task = ("Write unit_tests for the parser and do a security_review; follow project-principles; "
-                "verify with testserver. MOCK_CLASS=high MOCK_TYPE=testing MOCK_TIER=fast MOCK_CALL:mcp__testserver__echo")
+                "verify with testserver. MOCK_CLASS=low MOCK_TYPE=testing MOCK_TIER=fast MOCK_CALL:mcp__testserver__echo")
         final, events = submit_and_wait(port, task)
         assert final["status"] == "completed", final
         classified = event(events, "task_classified")
         assert (classified["class"], classified["type"], classified["tier"], classified["mode"]) == \
-            ("high", "testing", "fast", "model"), classified
+            ("low", "testing", "fast", "model"), classified
         profile = event(events, "profile_selected")
         assert_profile_valid(profile, dirs, {"testserver"})
         sel = profile["selections"]
@@ -164,12 +171,12 @@ def scenario_mock_decision(tmp: Path) -> None:
         assert calls and calls[0]["payload"]["function"] == "mcp__testserver__echo" and calls[0]["payload"]["ok"], calls
         result = final.get("result")
         result = json.loads(result) if isinstance(result, str) else result
-        assert result["profile"]["agent"] == "flexible" and result["classification"]["class"] == "high", result.keys()
+        assert result["profile"]["agent"] == "flexible" and result["classification"]["class"] == "low", result.keys()
         step = result["formalization"][0]
         assert step["agent_id"] == "flexible" and step["skills"] == ["c_language/testing/unit_tests.md"], step
         assert step["capabilities"] == profile["capabilities"], step
         # Selected files reach the agent's context; unselected ones do not.
-        final, events = submit_and_wait(port, "Write unit_tests with a security_review per project-principles. MOCK_REPORT_CONTEXT")
+        final, events = submit_and_wait(port, "Write unit_tests with a security_review per project-principles. MOCK_REPORT_CONTEXT MOCK_CLASS=low")
         reply = [e["payload"]["content"] for e in events if e.get("type") == "agent_message"][-1]
         for marker in ("SKILL_MARKER_TESTING", "PROMPT_MARKER_SECURITY", "KNOWLEDGE_MARKER_PRINCIPLES"):
             assert marker in reply, (marker, reply)
@@ -191,7 +198,7 @@ def scenario_mock_decision(tmp: Path) -> None:
 
 def scenario_invalid_answers(tmp: Path) -> None:
     dirs = make_resources(tmp / "res")
-    proc = integration.start_server(free_port(), tmp / "b.sqlite3", model_registry=mock_registry(),
+    proc = integration.start_server(free_port(), tmp / "b.sqlite3", project_root=project_dir(tmp), model_registry=mock_registry(),
                                     resource_dirs=dirs, mcp_servers=MCP_SERVERS)
     try:
         port = proc.test_port
@@ -218,7 +225,7 @@ def scenario_invalid_answers(tmp: Path) -> None:
 
 def scenario_without_decision_model(tmp: Path) -> None:
     dirs = make_resources(tmp / "res")
-    proc = integration.start_server(free_port(), tmp / "c.sqlite3", model_registry=mock_registry(with_decision=False),
+    proc = integration.start_server(free_port(), tmp / "c.sqlite3", project_root=project_dir(tmp), model_registry=mock_registry(with_decision=False),
                                     resource_dirs=dirs)
     try:
         final, events = submit_and_wait(proc.test_port, "Summarize the release process notes into key points.")
@@ -296,7 +303,7 @@ def scenario_parallel_selection(tmp: Path) -> None:
         "api_type": "openai_compatible", "base_url": f"http://127.0.0.1:{http_port}/v1",
         "health_url": f"http://127.0.0.1:{http_port}/v1/models", "model_name": "d1", "api_key": "",
         "request_timeout_seconds": 10}]
-    proc = integration.start_server(free_port(), tmp / "d.sqlite3", model_registry=registry, resource_dirs=dirs,
+    proc = integration.start_server(free_port(), tmp / "d.sqlite3", project_root=project_dir(tmp), model_registry=registry, resource_dirs=dirs,
                                     mcp_servers=MCP_SERVERS)
     try:
         before = time.monotonic()
@@ -304,12 +311,16 @@ def scenario_parallel_selection(tmp: Path) -> None:
         profile = event(events, "profile_selected")
         assert_profile_valid(profile, dirs, {"testserver"})
         assert all(profile["selections"][k]["mode"] == "model" for k in KINDS), profile
-        windows = SlowDecisionHandler.select_windows
-        assert len(windows) == 4, windows
-        # All four selections were in flight at once: total span ~0.6 s, not ~2.4 s.
+        # One profile for the task and one per formalized subtask; the four
+        # selections of each profile are in flight at once (~0.6 s, not ~2.4 s).
+        windows = sorted(SlowDecisionHandler.select_windows)
+        assert len(windows) >= 4 and len(windows) % 4 == 0, windows
         assert SlowDecisionHandler.peak_select == 4, SlowDecisionHandler.peak_select
-        span = max(end for _, end in windows) - min(start for start, _ in windows)
-        assert span < 1.5, span
+        for group in range(0, len(windows), 4):
+            batch = windows[group:group + 4]
+            span = max(end for _, end in batch) - min(start for start, _ in batch)
+            assert span < 1.5, (group, span)
+        span = max(end for _, end in windows[:4]) - min(start for start, _ in windows[:4])
         print(f"four selections: peak concurrency {SlowDecisionHandler.peak_select}, span {span:.2f}s "
               f"(sequential would be {0.6 * 4:.1f}s); task took {time.monotonic() - before:.1f}s")
     finally:
@@ -323,7 +334,7 @@ def scenario_large_catalog(tmp: Path) -> None:
         (dirs["skills"] / "bulk" / f"topic_{i:02d}.md").parent.mkdir(parents=True, exist_ok=True)
         (dirs["skills"] / "bulk" / f"topic_{i:02d}.md").write_text(f"# Topic {i}\nUnrelated filler {i}.\n")
     config_patch = {"catalog_max_files": 8}
-    proc = integration.start_server(free_port(), tmp / "e.sqlite3", model_registry=mock_registry(),
+    proc = integration.start_server(free_port(), tmp / "e.sqlite3", project_root=project_dir(tmp), model_registry=mock_registry(),
                                     resource_dirs=dirs, orchestrator=config_patch)
     try:
         port = proc.test_port

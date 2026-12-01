@@ -1068,6 +1068,30 @@ async def run_browser_editor_regression(ui_port, token, task_one_id, task_two_id
     return True
 
 
+def planning_answer(system_text, prompt):
+    """Deterministic answers for the planning-model and routing instructions (phase 4)."""
+    import re as _re
+    if "Instruction: formalize" in system_text:
+        steps_text = prompt.split("## Reviewed steps", 1)[-1].split("## Answer", 1)[0].strip()
+        try:
+            steps = json.loads(steps_text)
+        except ValueError:
+            steps = []
+        subtasks = [{"title": s.get("title", "Step"), "task": s.get("instruction", s.get("title", "Step")),
+                     "kind": "routine", "depends_on": [i - 1] if i else [],
+                     "contract": {"inputs": [], "outputs": [s.get("title", "Step")],
+                                  "acceptance": [s.get("acceptance_criteria", "Done.")], "constraints": []}}
+                    for i, s in enumerate(steps if isinstance(steps, list) else [])]
+        return {"subtasks": subtasks}
+    if "Instruction: route_agent" in system_text:
+        return {"tier": "medium", "rationale": "deterministic test routing"}
+    if "Instruction: check_downscale" in system_text:
+        return {"feasible": True, "reason": "deterministic test check"}
+    if "Instruction: final_verification" in system_text:
+        return {"passed": True, "summary": "deterministic test verification", "issues": []}
+    return None
+
+
 class MockLLMHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     delay_seconds = 0.0
@@ -1219,7 +1243,8 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         system_text = next(((m.get("content") or "") for m in messages if m.get("role") == "system"), "")
         # Classification and profile selection are decision-model calls; fault
         # markers in the task text target the agent and decomposition calls.
-        decision_instruction = "You are the ASGEND decision model. Instruction:" in system_text
+        decision_instruction = "You are the ASGEND decision model. Instruction:" in system_text or \
+            "You are the ASGEND planning model. Instruction:" in system_text
         if request.get("stream") is True and not decision_instruction:
             for marker, mode in (("__SSE_HTTP_404__", "http_404"), ("__SSE_HTTP_500__", "http_500"),
                                  ("__SSE_HTTP_500_SECRET_BODY__", "http_500_secret_body"),
@@ -1243,7 +1268,10 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         available = [x.get("function", {}).get("name") for x in request.get("tools", [])]
         tool_messages = [m for m in messages if m.get("role") == "tool"]
         context_seen = any(m.get("role") == "assistant" and '"agent_results"' in (m.get("content") or "") for m in messages)
-        if "Instruction: classify_task" in system_text:
+        planned = planning_answer(system_text, next((m.get("content", "") for m in messages if m.get("role") == "user"), ""))
+        if planned is not None:
+            message = {"role": "assistant", "content": json.dumps(planned)}
+        elif "Instruction: classify_task" in system_text:
             message = {"role": "assistant", "content": json.dumps({"class": "medium", "type": "code_writing", "tier": "medium",
                                                                    "rationale": "mock classification"})}
         elif "Instruction: select_" in system_text:

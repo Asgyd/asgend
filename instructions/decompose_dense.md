@@ -1,0 +1,1 @@
+Dense questioning (high-class task): this task is large, risky or uncertain. Collect everything that is still missing in this one batch: ask every question whose answer changes the plan, scope, interfaces, acceptance or risks, up to 8 questions at once. Do not ask the user again later about anything you could have asked now.

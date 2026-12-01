@@ -39,6 +39,9 @@ bool decision_model_available(Runtime *rt);
    calls. Returns the validated object (caller owns) or NULL. */
 json_object *decision_json(Runtime *rt, const char *instruction, const char *prompt, int max_attempts,
                            DecisionValidator validate, void *ctx, DecisionOutcome *outcome);
+/* The same loop for any model and system text (planning model stages). */
+json_object *model_json(Runtime *rt, const char *model_id, bool decision, const char *system, const char *prompt,
+                        int max_attempts, DecisionValidator validate, void *ctx, DecisionOutcome *outcome);
 
 /* ---- Resource catalogs (resources.c) ---- */
 
@@ -97,6 +100,23 @@ bool task_tier_valid(const char *value);
    assembled agent. Returns the profile record (caller owns) or NULL. */
 json_object *profile_build(Runtime *rt, const char *task_id, const char *task, const TaskClass *task_class,
                            Agent *agent, char *err, size_t err_size);
+/* ---- Formalization, routing, downscale, verification (formalize.c) ---- */
+
+/* 0..3 for ultra-fast..high, -1 when unknown. */
+int tier_rank(const char *tier);
+/* Contract {inputs, outputs, acceptance, constraints}: arrays of strings (spec §5.4). */
+bool contract_valid(json_object *contract, char *why, size_t why_size);
+json_object *contract_normalize(json_object *contract);
+char *contract_render(json_object *contract);
+/* Reviewed steps -> subtasks {subtask_id, title, task, kind, tier, depends_on,
+   contract, routing, downscaled_from?}. `planner` is the planning model id
+   ("" = legacy endpoint, NULL = none: deterministic fallback). */
+json_object *formalize_task(Runtime *rt, const char *task_id, const char *task, const TaskClass *task_class,
+                            json_object *steps, const char *planner, json_object **record);
+/* {passed, summary, issues, mode, attempts} for a high-class task. */
+json_object *verify_task(Runtime *rt, const char *task_id, const char *task, const TaskClass *task_class,
+                         json_object *agent_results, const char *planner);
+
 /* Rebuild the agent from a saved profile record without model calls. */
 int profile_restore(Runtime *rt, json_object *profile, Agent *agent, char *err, size_t err_size);
 /* Function schemas the model may call, and the call itself (MCP). */

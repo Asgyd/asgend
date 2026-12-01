@@ -25,12 +25,29 @@ static bool has_any(const char *text, const char *const *words, size_t count) {
     return false;
 }
 
+/* Lower-case copy: ASCII via strcasestr later, Cyrillic А-Я/Ё mapped here
+   (strcasestr does not fold non-ASCII letters). */
+static char *fold_cyrillic(const char *text) {
+    size_t n = strlen(text);
+    unsigned char *out = malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, text, n + 1);
+    for (size_t i = 0; i + 1 < n; ++i) {
+        unsigned char a = out[i], b = out[i + 1];
+        if (a == 0xD0 && b >= 0x90 && b <= 0x9F) out[i + 1] = (unsigned char)(b + 0x20);          /* А-П -> а-п */
+        else if (a == 0xD0 && b >= 0xA0 && b <= 0xAF) { out[i] = 0xD1; out[i + 1] = (unsigned char)(b - 0x20); } /* Р-Я -> р-я */
+        else if (a == 0xD0 && b == 0x81) { out[i] = 0xD1; out[i + 1] = 0x91; }                    /* Ё -> ё */
+    }
+    return (char *)out;
+}
+
 void classify_heuristic(const char *task, TaskClass *out) {
     static const char *const summary_words[] = {"summarize", "summarise", "summary", "extract", "key points", "transcript",
                                                 "tl;dr", "кратко", "резюм", "выдели главное", "сожми"};
     static const char *const planning_words[] = {"architecture", "plan", "design", "ambiguous", "strategy", "compare",
                                                  "trade-off", "tradeoff", "decompose", "multi-step", "requirements",
-                                                 "архитектур", "спланир", "план ", "декомпоз", "требован"};
+                                                 "архитектур", "спланир", "планир", "план ", "проектир", "декомпоз",
+                                                 "требован", "сравни"};
     static const char *const reasoning_words[] = {"calculate", "compute", "equation", "prove", "evaluate", "analyze",
                                                   "analyse", "investigate", "research", "анализ", "исслед", "докаж"};
     static const char *const code_words[] = {"implement", "write", "create", "build", "modify", "patch", "refactor",
@@ -40,7 +57,8 @@ void classify_heuristic(const char *task, TaskClass *out) {
     static const char *const error_words[] = {"error", "crash", "fails", "failing", "bug", "debug", "stack trace", "segfault",
                                               "ошибк", "падает", "сбой"};
     static const char *const verify_words[] = {"verify", "check that", "acceptance", "провер"};
-    const char *text = task ? task : "";
+    char *folded = fold_cyrillic(task ? task : "");
+    const char *text = folded ? folded : (task ? task : "");
     size_t length = strlen(text), newlines = 0;
     for (const char *p = text; *p; ++p) newlines += *p == '\n';
 
@@ -74,6 +92,7 @@ void classify_heuristic(const char *task, TaskClass *out) {
     (void)snprintf(out->tier, sizeof(out->tier), "%s", tier);
     (void)snprintf(out->rationale, sizeof(out->rationale), "%s", why);
     (void)snprintf(out->mode, sizeof(out->mode), "heuristic");
+    free(folded);
 }
 
 typedef struct { const Catalog *types; } ClassifyContext;

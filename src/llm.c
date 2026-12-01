@@ -895,6 +895,43 @@ static json_object *systemone_task_classification(const LocalModel *profile, con
     return message;
 }
 
+/* route_agent.md: one typed choice among the four tiers. */
+static json_object *systemone_route_agent(const LocalModel *profile, const char *user_text, char *err, size_t err_size) {
+    json_object *state = json_object_new_object(), *questions = json_object_new_object();
+    json_object *question = json_object_new_object(), *criteria = json_object_new_object();
+    if (!state || !questions || !question || !criteria) {
+        json_object_put(state); json_object_put(questions); json_object_put(question); json_object_put(criteria);
+        set_error(err, err_size, "out of memory creating System One routing"); return NULL;
+    }
+    const char *answer_at = strstr(user_text, "## Answer");
+    size_t context_len = answer_at ? (size_t)(answer_at - user_text) : strlen(user_text);
+    if (context_len > 12000) context_len = 12000;
+    json_object_object_add(state, "subtask", json_object_new_string_len(user_text, (int)context_len));
+    json_object_object_add(criteria, "ultra-fast", json_object_new_string("Summarization and compression of large inputs."));
+    json_object_object_add(criteria, "fast", json_object_new_string("Simple, single-purpose work."));
+    json_object_object_add(criteria, "medium", json_object_new_string("Work a fast model cannot do reliably."));
+    json_object_object_add(criteria, "high", json_object_new_string("Design, requirements, formalization, hard reasoning."));
+    json_object_object_add(question, "type", json_object_new_string("choice"));
+    json_object_object_add(question, "instructions", json_object_new_string("Choose the weakest model tier that completes the subtask reliably."));
+    json_object_object_add(question, "criteria", criteria);
+    json_object_object_add(questions, "tier", question);
+    json_object *response = systemone_request(profile, state, questions, err, err_size);
+    json_object_put(state);
+    json_object_put(questions);
+    if (!response) return NULL;
+    const char *choice = json_string(json_get(json_get(response, "answers"), "tier"), "choice");
+    json_object *content = json_object_new_object();
+    if (content) {
+        json_object_object_add(content, "tier", json_object_new_string(choice ? choice : ""));
+        json_object_object_add(content, "rationale", json_object_new_string("System One typed choice."));
+    }
+    json_object_put(response);
+    if (!content) { set_error(err, err_size, "out of memory creating System One routing result"); return NULL; }
+    json_object *message = make_assistant_message(content);
+    json_object_put(content);
+    return message;
+}
+
 static json_object *systemone_resource_selection(const LocalModel *profile, const char *system_text,
                                                 const char *user_text, char *err, size_t err_size) {
     ResourceCandidate candidates[512];
@@ -1102,6 +1139,8 @@ static json_object *llm_systemone_chat(Runtime *rt, const LocalModel *profile, j
     if (!user_text) { set_error(err, err_size, "System One request requires a user-state message"); return NULL; }
     if (system_text && strstr(system_text, "Instruction: classify_task"))
         return systemone_task_classification(profile, user_text, err, err_size);
+    if (system_text && strstr(system_text, "Instruction: route_agent"))
+        return systemone_route_agent(profile, user_text, err, err_size);
     if (system_text && strstr(system_text, "Instruction: select_"))
         return systemone_resource_selection(profile, system_text, user_text, err, err_size);
     json_object *typed_decision = systemone_decision_adapter(profile, system_text, user_text, err, err_size);

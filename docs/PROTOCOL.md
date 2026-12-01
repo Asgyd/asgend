@@ -25,7 +25,7 @@
 | `task.answer` | `answer` | `resources.list` | `resources` |
 | `task.cancel` | `cancel` | `mcp.status` | `mcp_status` |
 | `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
-| `queue.dead_letters` | `dead_letters` | | |
+| `queue.dead_letters` | `dead_letters` | `asgend.dispatch` | `dispatch` |
 
 Параметры методов совпадают с полями операций, описанными ниже. Результат — объект ответа операции без поля `ok`.
 
@@ -76,6 +76,7 @@ config_get
 config_save
 config_update_settings
 dead_letters
+dispatch
 events
 health
 list_tasks
@@ -117,6 +118,7 @@ workspace_write
 | `config_save` | `main` object, `models` object | `restart_required` boolean, `message` string |
 | `config_update_settings` | non-empty `settings` object using the allow-listed keys | `restart_required` boolean, `message` string |
 | `dead_letters` | none; optional integer `limit` | `dead_letters` array |
+| `dispatch` | `subagent_id`, non-empty `task`; optional `contract` object, integer `timeout_seconds`, `session_id`, `priority`, `idempotency_key` | `task_id`, `subagent_id`, `status`, boolean `timed_out`; when finished `solved`, `result`, `compaction`, `profile` |
 | `events` | `task_id`; optional integer `after_id` and `limit` | `events` array |
 | `health` | none | `tasks_by_status` object, integer counters, boolean flags |
 | `list_tasks` | none; optional integer `limit` and string `status` | `tasks` array |
@@ -155,6 +157,7 @@ Additional operations not expanded in the examples below:
 - `lsp_diagnostics`: runs host-side LSP diagnostics for a `file_path` under the configured project root. Diagnostics run on the machine hosting the core, not on the client device; the client path is validated by the core.
 
 - `{"op":"ping"}`: liveness and version.
+- `{"op":"dispatch","subagent_id":"writer-1","task":"...","contract":{"inputs":[],"outputs":[],"acceptance":[],"constraints":[]},"timeout_seconds":600}` (JSON-RPC `asgend.dispatch`, spec §5.4): launch an agent for an already formalized subtask. The task goes through the normal queue (events, cancellation, workspace); the orchestrator classifies it and assembles the agent but does not decompose it. The call waits up to `timeout_seconds` (0 returns at once) and returns `task_id`, `status`, `timed_out` and, when finished, `solved`, `result`, `compaction` and `profile`; a task waiting for user input returns its `question`.
 - `{"op":"health"}`: counts of jobs by state plus worker/scheduling information.
 - `{"op":"list_tasks","limit":100,"status":"queued"}`: up to 200 tasks with priority, retry schedule and timestamps; `status` is optional and validated.
 - `{"op":"dead_letters","limit":50}`: inspect terminal `failed` tasks, including the last error, attempts and task title.

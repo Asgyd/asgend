@@ -6,19 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STAGE1_PROMPT \
-    "You are the clarification stage of a task decomposition loop. Return ONLY a JSON object with keys: " \
-    "title (a concise task title of at most 8 words), goal (string), known_information (array of strings), questions (array of objects), assumptions (array of strings), " \
-    "constraints (array of strings). Each question has question (string) and options (array of objects with id and label). " \
-    "Ask only questions whose answers materially change the solution. Offer concise useful options when possible; empty options are allowed. " \
-    "Identify missing information, never invent facts, and incorporate any user clarifications already present in the task."
-#define STAGE2_PROMPT \
-    "You are stage 2 of a task decomposition loop. Return ONLY JSON: {\"steps\":[{\"title\":string,\"instruction\":string,\"acceptance_criteria\":string}]}. " \
-    "Produce 3 to 5 ordered, independently actionable steps. Instructions must be self-contained for a weak agent, include relevant inputs and constraints, and define a verifiable acceptance criterion. Do not claim execution."
-#define STAGE3_PROMPT \
-    "You are an independent quality reviewer for a task decomposition. Return ONLY JSON with keys steps and review. steps must be the corrected final array of 3 to 5 objects containing title, instruction and acceptance_criteria. " \
-    "review must contain score (integer 1..10), summary (string), issues (array of strings), and changes (array of strings). Check requirement coverage, dependency order, ambiguity, hallucinated requirements and testability. Repair defects rather than merely describe them."
-
 static json_object *parse_complete_json_object(const char *text, size_t length);
 static json_object *normalize_questions(json_object *source);
 
@@ -30,6 +17,11 @@ static const char *object_string(json_object *obj, const char *key) {
     json_object *v = NULL;
     if (!obj || !json_object_object_get_ex(obj, key, &v) || !v || json_object_get_type(v) != json_type_string) return NULL;
     return json_object_get_string(v);
+}
+
+static const char *object_string_or(json_object *obj, const char *key) {
+    const char *value = object_string(obj, key);
+    return value ? value : "";
 }
 
 static json_object *object_ref(json_object *obj, const char *key) {
@@ -563,7 +555,8 @@ void orchestrator_diagnose_failure(Runtime *rt, const char *task_id, const char 
     }
 }
 
-static json_object *run_decomposition(Runtime *rt, const char *task, const char *analysis_model_id,
+/* prompts: system texts of the three stages (decompose_clarify/steps/review.md). */
+static json_object *run_decomposition(Runtime *rt, const char *const prompts[3], const char *task, const char *analysis_model_id,
                                       bool allow_pause,
                                       json_object **stage1_out, json_object **stage2_steps_out,
                                       json_object **stage3_review_out, json_object **stage2_out,
@@ -575,7 +568,7 @@ static json_object *run_decomposition(Runtime *rt, const char *task, const char 
     json_object *stage1_candidate = NULL;
     if (analysis_available) {
         char *text = NULL;
-        if (ask_model_text_for(rt, analysis_choice, false, STAGE1_PROMPT, task, &text, err, err_size) != 0) return NULL;
+        if (ask_model_text_for(rt, analysis_choice, false, prompts[0], task, &text, err, err_size) != 0) return NULL;
         stage1_candidate = parse_model_json(text);
         free(text);
         stage1_model = stage1_candidate != NULL;
@@ -603,7 +596,7 @@ static json_object *run_decomposition(Runtime *rt, const char *task, const char 
         if (!prompt) { free(stage1_text); json_object_put(stage1); append_error(err, err_size, "out of memory creating decomposition prompt"); return NULL; }
         (void)snprintf(prompt, cap, "User task:\n%s\n\nClarification analysis:\n%s", task, stage1_text);
         char *text = NULL;
-        int rc = ask_model_text_for(rt, analysis_choice, false, STAGE2_PROMPT, prompt, &text, err, err_size);
+        int rc = ask_model_text_for(rt, analysis_choice, false, prompts[1], prompt, &text, err, err_size);
         free(prompt); free(stage1_text);
         if (rc != 0) { json_object_put(stage1); return NULL; }
         stage2_candidate = parse_model_json(text);
@@ -626,7 +619,7 @@ static json_object *run_decomposition(Runtime *rt, const char *task, const char 
         if (!prompt) { free(stage2_text); json_object_put(stage1); json_object_put(stage2_steps); append_error(err, err_size, "out of memory creating quality-review prompt"); return NULL; }
         (void)snprintf(prompt, cap, "User task:\n%s\n\nProposed steps to review and repair:\n%s", task, stage2_text);
         char *text = NULL;
-        int rc = ask_model_text_for(rt, analysis_choice, false, STAGE3_PROMPT, prompt, &text, err, err_size);
+        int rc = ask_model_text_for(rt, analysis_choice, false, prompts[2], prompt, &text, err, err_size);
         free(prompt); free(stage2_text);
         if (rc != 0) { json_object_put(stage1); json_object_put(stage2_steps); return NULL; }
         stage3_candidate = parse_model_json(text);
@@ -687,13 +680,19 @@ typedef struct {
     json_object *resume_checkpoint;
     json_object *stage1, *stage2, *stage3, *stage2_steps, *stage3_review, *final_steps;
     json_object *pending_question;
-    json_object *formalized, *agent_results, *result;
+    json_object *formalized;      /* subtasks: task, contract, tier, depends_on, profile */
+    json_object *formalization;   /* formalization record: mode, attempts, downscale checks */
+    json_object *agent_results, *result, *verification;
+    json_object *dispatch;        /* {subagent_id, contract} of an asgend.dispatch request */
     const char *task;
     const char *session_id;
+    const char *skip_reason;      /* set when decomposition and formalization are skipped */
     TaskClass task_class;
-    json_object *classification;   /* classify_task record */
-    json_object *profile;          /* flexible agent profile record */
-    Agent *agent;                  /* assembled from the profile (heap: large) */
+    json_object *classification;  /* classify_task record */
+    json_object *profile;         /* task-level flexible agent profile */
+    Agent *agent;                 /* scratch agent for the subtask being executed (heap: large) */
+    char planner[AO_MAX_ID];      /* planning model: "" legacy endpoint */
+    bool has_planner;
     char workspace[AO_MAX_PATH];
     bool has_workspace;
     size_t answer_count;
@@ -703,7 +702,8 @@ typedef struct {
 static void task_run_free(TaskRun *run) {
     json_object *owned[] = {run->request, run->resume_checkpoint, run->stage1, run->stage2, run->stage3,
                             run->stage2_steps, run->stage3_review, run->final_steps, run->pending_question,
-                            run->formalized, run->agent_results, run->result, run->classification, run->profile};
+                            run->formalized, run->formalization, run->agent_results, run->result, run->verification,
+                            run->dispatch, run->classification, run->profile};
     for (size_t i = 0; i < sizeof(owned) / sizeof(owned[0]); ++i) json_object_put(owned[i]);
     free(run->agent);
 }
@@ -719,6 +719,9 @@ static void task_event_with_string(TaskRun *run, const char *type, const char *m
     task_event(run, type, "orchestrator", message, payload);
     json_object_put(payload);
 }
+
+static bool task_is_high(const TaskRun *run) { return !strcmp(run->task_class.task_class, "high"); }
+static bool task_is_low(const TaskRun *run) { return !strcmp(run->task_class.task_class, "low"); }
 
 /* Append up to eight clarification answers to the task text. */
 static int merge_clarification_answers(TaskRun *run, char *err, size_t err_size) {
@@ -754,6 +757,7 @@ static int task_run_prepare(TaskRun *run, const char *request_json, char *err, s
         return -1;
     }
     run->resume_checkpoint = object_ref(run->request, "resume_checkpoint");
+    run->dispatch = object_ref(run->request, "dispatch");
     json_object_object_del(run->request, "resume_checkpoint");
     json_object_object_del(run->request, "workspace_path");
     if (run->has_workspace) {
@@ -767,60 +771,103 @@ static int task_run_prepare(TaskRun *run, const char *request_json, char *err, s
     }
     (void)json_get_string(run->request, "session_id", &run->session_id);
     if (!run->task || !*run->task) { append_error(err, err_size, "task must not be empty"); return -1; }
+    run->agent = calloc(1, sizeof(*run->agent));
+    if (!run->agent) { append_error(err, err_size, "out of memory creating the agent"); return -1; }
     return merge_clarification_answers(run, err, err_size);
 }
 
-static int task_run_restore_checkpoint(TaskRun *run, char *err, size_t err_size) {
-    json_object *cp = run->resume_checkpoint;
-    run->stage1 = object_ref(cp, "stage1");
-    run->stage2_steps = object_ref(cp, "stage2_steps");
-    run->stage3_review = object_ref(cp, "stage3_review");
-    run->stage2 = object_ref(cp, "stage2");
-    run->stage3 = object_ref(cp, "stage3");
-    run->final_steps = object_ref(cp, "final_steps");
-    json_object *index = NULL;
-    if (json_object_object_get_ex(cp, "next_step_index", &index) && json_object_is_type(index, json_type_int) &&
-        json_object_get_int(index) >= 0) run->resume_step = (size_t)json_object_get_int(index);
-    if (!run->stage1 || !run->stage2_steps || !run->stage3_review || !run->stage2 || !run->stage3 || !run->final_steps) {
-        append_error(err, err_size, "saved task checkpoint is incomplete");
-        return -1;
+/* Classify the task and assemble the task-level flexible agent (spec §4.2,
+   §4.3, §6). A resumed task reuses the saved classification and profile. */
+static int task_run_profile(TaskRun *run, char *err, size_t err_size) {
+    json_object *saved_profile = object_ref(run->resume_checkpoint, "profile");
+    json_object *saved_class = object_ref(run->resume_checkpoint, "classification");
+    if (saved_profile && saved_class) {
+        run->profile = saved_profile;
+        run->classification = saved_class;
+        classify_heuristic(run->task, &run->task_class);
+        const char *keys[] = {"class", "type", "tier"};
+        char *fields[] = {run->task_class.task_class, run->task_class.task_type, run->task_class.tier};
+        const size_t sizes[] = {sizeof(run->task_class.task_class), sizeof(run->task_class.task_type), sizeof(run->task_class.tier)};
+        for (size_t i = 0; i < 3; ++i) {
+            const char *value = object_string(saved_class, keys[i]);
+            if (value) (void)snprintf(fields[i], sizes[i], "%s", value);
+        }
+        return 0;
     }
-    task_event(run, "task_resumed", "orchestrator", "Resuming from the saved subtask checkpoint after user input.", NULL);
+    json_object_put(saved_profile);
+    json_object_put(saved_class);
+
+    run->classification = classify_task(run->rt, run->task, &run->task_class);
+    char message[256];
+    (void)snprintf(message, sizeof(message), "Task classified: class %s, type %s, %s tier.",
+                   run->task_class.task_class, run->task_class.task_type, run->task_class.tier);
+    task_event(run, "task_classified", "orchestrator", message, run->classification);
+
+    if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
+    run->profile = profile_build(run->rt, run->task_id, run->task, &run->task_class, run->agent, err, err_size);
+    if (!run->profile) return -1;
+    if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
+    task_event(run, "profile_selected", "orchestrator",
+               "Flexible agent assembled from four parallel selections: skills, system prompts, MCP and knowledge.", run->profile);
     return 0;
 }
 
-/* Choose the analysis model tier, run the three-stage decomposition and store a model-generated title. */
-static void task_run_analyze(TaskRun *run, char *err, size_t err_size) {
+/* Planning model: decomposition, formalization and verification of medium and
+   high tasks are high-tier work (spec §7.3); a low task keeps its own tier. */
+static void task_run_choose_planner(TaskRun *run) {
     Runtime *rt = run->rt;
-    task_event(run, "analysis_started", "orchestrator", "Analyzing requirements and preparing the task decomposition.", NULL);
-    /* Decomposition and planning are high-tier work (spec §7.3) for medium and
-       high tasks; a low task stays on its own tier. Execution uses the
-       classified tier (profile.c). */
-    char tier[24] = "fast", rationale[512] = "", model_id[AO_MAX_ID] = {0};
-    bool low = strcmp(run->task_class.task_class, "low") == 0;
+    char tier[24], rationale[512], model_id[AO_MAX_ID] = {0};
+    bool low = task_is_low(run);
     (void)snprintf(tier, sizeof(tier), "%s", low ? run->task_class.tier : "high");
     (void)snprintf(rationale, sizeof(rationale), "%s", low ? run->task_class.rationale
                    : "Decomposition and planning use the high tier; execution uses the classified tier.");
     const char *choice = strcmp(tier, "high") == 0 ? models_choose_analysis_model(rt, model_id, sizeof(model_id)) : NULL;
     if (!choice) choice = models_choose_task_model(rt, tier, model_id, sizeof(model_id));
-    if (choice && *choice && string_copy(model_id, sizeof(model_id), choice) != 0) model_id[0] = '\0';
+    run->has_planner = choice != NULL;
+    (void)snprintf(run->planner, sizeof(run->planner), "%s", choice ? choice : "");
 
-    json_object *tier_payload = json_object_new_object();
-    if (tier_payload) {
-        json_object_object_add(tier_payload, "tier", json_object_new_string(tier));
-        json_object_object_add(tier_payload, "execution_tier", json_object_new_string(run->task_class.tier));
-        json_object_object_add(tier_payload, "rationale", json_object_new_string(rationale));
-        json_object_object_add(tier_payload, "model_id", json_object_new_string(
-            choice && *choice ? choice : (choice ? "legacy-local_llm" : "deterministic-fallback")));
-        char message[512];
-        (void)snprintf(message, sizeof(message), "Selected %s tier before analysis: %.400s", tier, rationale);
-        task_event(run, "task_tier_selected", "orchestrator", message, tier_payload);
-        json_object_put(tier_payload);
+    json_object *payload = json_object_new_object();
+    if (!payload) return;
+    json_object_object_add(payload, "tier", json_object_new_string(tier));
+    json_object_object_add(payload, "execution_tier", json_object_new_string(run->task_class.tier));
+    json_object_object_add(payload, "rationale", json_object_new_string(rationale));
+    json_object_object_add(payload, "model_id", json_object_new_string(
+        choice && *choice ? choice : (choice ? "legacy-local_llm" : "deterministic-fallback")));
+    char message[512];
+    (void)snprintf(message, sizeof(message), "Selected %s tier for planning: %.400s", tier, rationale);
+    task_event(run, "task_tier_selected", "orchestrator", message, payload);
+    json_object_put(payload);
+}
+
+static void release_planner(TaskRun *run, const char *reason) {
+    if (run->has_planner && run->planner[0]) stop_task_model_if_managed(run->rt, run->planner, false, run->task_id, reason);
+}
+
+/* Decomposition loop (spec §5.1): three stages; dense questioning for high tasks. */
+static void task_run_analyze(TaskRun *run, char *err, size_t err_size) {
+    Runtime *rt = run->rt;
+    task_event(run, "analysis_started", "orchestrator", "Analyzing requirements and preparing the task decomposition.", NULL);
+    char *clarify = instructions_load(rt, "decompose_clarify.md");
+    char *steps = instructions_load(rt, "decompose_steps.md");
+    char *review = instructions_load(rt, "decompose_review.md");
+    if (clarify && task_is_high(run)) {
+        char *dense = instructions_load(rt, "decompose_dense.md");
+        if (dense) {
+            size_t cap = strlen(clarify) + strlen(dense) + 4;
+            char *joined = malloc(cap);
+            if (joined) { (void)snprintf(joined, cap, "%s\n\n%s", clarify, dense); free(clarify); clarify = joined; }
+            free(dense);
+        }
     }
-
-    run->final_steps = run_decomposition(rt, run->task, choice, run->answer_count < 8, &run->stage1, &run->stage2_steps,
-                                         &run->stage3_review, &run->stage2, &run->stage3, &run->pending_question, err, err_size);
-    if (choice && model_id[0]) stop_task_model_if_managed(rt, model_id, false, run->task_id, "analysis/decomposition/review");
+    if (!clarify || !steps || !review) {
+        append_error(err, err_size, "decomposition instructions are missing");
+    } else {
+        const char *const prompts[3] = {clarify, steps, review};
+        run->final_steps = run_decomposition(rt, prompts, run->task, run->has_planner ? run->planner : NULL,
+                                             run->answer_count < 8, &run->stage1, &run->stage2_steps, &run->stage3_review,
+                                             &run->stage2, &run->stage3, &run->pending_question, err, err_size);
+    }
+    free(clarify); free(steps); free(review);
 
     json_object *assisted = NULL;
     const char *title = object_string(run->stage1, "title");
@@ -832,6 +879,127 @@ static void task_run_analyze(TaskRun *run, char *err, size_t err_size) {
         task_event_with_string(run, "task_title_updated", "Task title generated by the selected LLM and saved.", "title", title);
     else
         fprintf(stderr, "could not save generated title for task %s: %s\n", run->task_id, title_err[0] ? title_err : "database update failed");
+}
+
+/* Copy the agent's selections into the subtask record. */
+static void describe_agent(json_object *item, const Agent *agent, json_object *profile) {
+    json_object *skills = json_object_new_array(), *capabilities = json_object_new_array();
+    for (size_t j = 0; j < agent->skill_count; ++j) json_object_array_add(skills, json_object_new_string(agent->skills[j]));
+    for (size_t j = 0; j < agent->capability_count; ++j) json_object_array_add(capabilities, json_object_new_string(agent->capabilities[j]));
+    json_object_object_add(item, "agent_id", json_object_new_string(agent->id));
+    json_object_object_add(item, "model_id", json_object_new_string(agent->model_id));
+    json_object_object_add(item, "skills", skills);
+    json_object_object_add(item, "capabilities", capabilities);
+    json_object_object_add(item, "profile", json_object_get(profile));
+}
+
+/* Without loops (low class, or an already formalized asgend.dispatch call):
+   one subtask on the task-level agent. */
+static int task_run_single(TaskRun *run, char *err, size_t err_size) {
+    json_object *item = json_object_new_object();
+    json_object *contract = NULL;
+    if (run->dispatch) contract = contract_normalize(json_object_object_get(run->dispatch, "contract"));
+    else {
+        contract = json_object_new_object();
+        json_object_object_add(contract, "inputs", json_object_new_array());
+        json_object_object_add(contract, "outputs", json_object_new_array());
+        json_object *acceptance = json_object_new_array();
+        json_object_array_add(acceptance, json_object_new_string("The request is fulfilled as asked."));
+        json_object_object_add(contract, "acceptance", acceptance);
+        json_object_object_add(contract, "constraints", json_object_new_array());
+    }
+    run->formalized = json_object_new_array();
+    if (!item || !contract || !run->formalized) {
+        json_object_put(item); json_object_put(contract);
+        append_error(err, err_size, "out of memory creating the subtask");
+        return -1;
+    }
+    const char *subagent = run->dispatch ? object_string(run->dispatch, "subagent_id") : NULL;
+    json_object_object_add(item, "subtask_id", json_object_new_string(subagent ? subagent : "step-1"));
+    json_object_object_add(item, "title", json_object_new_string(subagent ? subagent : "Direct request"));
+    json_object_object_add(item, "task", json_object_new_string(run->task));
+    json_object_object_add(item, "kind", json_object_new_string("routine"));
+    json_object_object_add(item, "tier", json_object_new_string(run->task_class.tier));
+    json_object_object_add(item, "depends_on", json_object_new_array());
+    json_object_object_add(item, "contract", contract);
+    if (profile_restore(run->rt, run->profile, run->agent, err, err_size) != 0) { json_object_put(item); return -1; }
+    describe_agent(item, run->agent, run->profile);
+    json_object_array_add(run->formalized, item);
+    run->formalization = json_object_new_object();
+    json_object_object_add(run->formalization, "mode", json_object_new_string(run->dispatch ? "dispatch" : "skipped"));
+    run->skip_reason = run->dispatch
+        ? "asgend.dispatch delivers an already formalized subtask with its contract (spec §5.4)."
+        : "Low-class task: decomposition and formalization loops are skipped (spec §4.2).";
+    task_event(run, "loops_skipped", "orchestrator", run->skip_reason, run->classification);
+    return 0;
+}
+
+/* Formalization loop (spec §5.2): subtasks with contracts, tiers chosen by
+   route_agent, downscale splits, and a flexible agent per subtask. */
+static int task_run_formalize(TaskRun *run, char *err, size_t err_size) {
+    Runtime *rt = run->rt;
+    run->formalized = formalize_task(rt, run->task_id, run->task, &run->task_class, run->final_steps,
+                                     run->has_planner ? run->planner : NULL, &run->formalization);
+    if (!run->formalized || !json_object_array_length(run->formalized)) { append_error(err, err_size, "formalization produced no subtasks"); return -1; }
+    json_object *checks = json_object_object_get(run->formalization, "downscale_checks");
+    if (json_object_array_length(checks) > 0)
+        task_event(run, "downscale_checked", "orchestrator",
+                   "Intellectual subtasks routed below the planner's tier were checked by the stronger model.", checks);
+    release_planner(run, "formalization");
+    size_t count = json_object_array_length(run->formalized);
+    for (size_t i = 0; i < count; ++i) {
+        if (db_task_cancelled(rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
+        json_object *item = json_object_array_get_idx(run->formalized, i);
+        TaskClass sub = run->task_class;
+        const char *tier = object_string(item, "tier");
+        if (tier && tier_rank(tier) >= 0) (void)snprintf(sub.tier, sizeof(sub.tier), "%s", tier);
+        /* The selections see the subtask and, as context, the task it serves:
+           formalized subtask texts alone are often too generic to choose by. */
+        const char *title = object_string(item, "title"), *task = object_string(item, "task");
+        size_t cap = strlen(title ? title : "") + strlen(task ? task : "") + 2100;
+        char *text = malloc(cap);
+        if (!text) { append_error(err, err_size, "out of memory"); return -1; }
+        (void)snprintf(text, cap, "%s\n%s\n\nPart of the overall task:\n%.2000s", title ? title : "", task ? task : "", run->task);
+        json_object *profile = profile_build(rt, run->task_id, text, &sub, run->agent, err, err_size);
+        free(text);
+        if (!profile) return -1;
+        describe_agent(item, run->agent, profile);
+        json_object *payload = json_object_new_object();
+        json_object_object_add(payload, "subtask_id", json_object_new_string(object_string(item, "subtask_id")));
+        json_object_object_add(payload, "profile", profile);
+        task_event(run, "subtask_profile_selected", "orchestrator", "Flexible agent assembled for a subtask.", payload);
+        json_object_put(payload);
+    }
+    json_object *payload = json_object_new_object();
+    json_object_object_add(payload, "formalization", json_object_get(run->formalization));
+    json_object_object_add(payload, "subtasks", json_object_get(run->formalized));
+    task_event(run, "formalization_completed", "orchestrator", "Decomposition formalized into subtasks with contracts.", payload);
+    json_object_put(payload);
+    return 0;
+}
+
+static int task_run_restore_checkpoint(TaskRun *run, char *err, size_t err_size) {
+    json_object *cp = run->resume_checkpoint;
+    run->stage1 = object_ref(cp, "stage1");
+    run->stage2_steps = object_ref(cp, "stage2_steps");
+    run->stage3_review = object_ref(cp, "stage3_review");
+    run->stage2 = object_ref(cp, "stage2");
+    run->stage3 = object_ref(cp, "stage3");
+    run->final_steps = object_ref(cp, "final_steps");
+    run->formalized = object_ref(cp, "formalized");
+    run->formalization = object_ref(cp, "formalization");
+    const char *skip = object_string(cp, "skip_reason");
+    if (skip) run->skip_reason = skip;
+    json_object *index = NULL;
+    if (json_object_object_get_ex(cp, "next_step_index", &index) && json_object_is_type(index, json_type_int) &&
+        json_object_get_int(index) >= 0) run->resume_step = (size_t)json_object_get_int(index);
+    if (!json_object_is_type(run->formalized, json_type_array) || !json_object_array_length(run->formalized) ||
+        (!run->skip_reason && (!run->stage1 || !run->final_steps))) {
+        append_error(err, err_size, "saved task checkpoint is incomplete");
+        return -1;
+    }
+    task_event(run, "task_resumed", "orchestrator", "Resuming from the saved subtask checkpoint after user input.", NULL);
+    return 0;
 }
 
 /* Add questions[] and the first question to target from an array or a single question. */
@@ -867,29 +1035,35 @@ static int task_run_wait_for_clarification(TaskRun *run, char **result_json, cha
 
 static int task_run_build_result(TaskRun *run, char *err, size_t err_size) {
     json_object *cp = run->resume_checkpoint;
-    run->formalized = cp ? object_ref(cp, "formalized") : NULL;
     run->agent_results = cp ? object_ref(cp, "agent_results") : NULL;
-    if (!run->formalized) run->formalized = json_object_new_array();
     if (!run->agent_results) run->agent_results = json_object_new_array();
     run->result = json_object_new_object();
     json_object *decomposition = json_object_new_object();
-    if (!decomposition || !run->formalized || !run->agent_results || !run->result) {
+    if (!decomposition || !run->agent_results || !run->result) {
         json_object_put(decomposition);
         append_error(err, err_size, "out of memory creating task result");
         return -1;
     }
-    json_object_object_add(decomposition, "stage_1_clarification", json_object_get(run->stage1));
-    json_object_object_add(decomposition, "stage_2_step_decomposition", json_object_get(run->stage2));
-    json_object_object_add(decomposition, "stage_3_quality_review", json_object_get(run->stage3));
-    json_object_object_add(decomposition, "steps", json_object_get(run->final_steps));
-    json_object_object_add(decomposition, "review_score", json_object_new_int(json_object_get_int(json_object_object_get(run->stage3_review, "score"))));
+    if (run->skip_reason) {
+        json_object_object_add(decomposition, "skipped", json_object_new_boolean(true));
+        json_object_object_add(decomposition, "reason", json_object_new_string(run->skip_reason));
+        json_object_object_add(decomposition, "steps", json_object_new_array());
+    } else {
+        json_object_object_add(decomposition, "stage_1_clarification", json_object_get(run->stage1));
+        json_object_object_add(decomposition, "stage_2_step_decomposition", json_object_get(run->stage2));
+        json_object_object_add(decomposition, "stage_3_quality_review", json_object_get(run->stage3));
+        json_object_object_add(decomposition, "steps", json_object_get(run->final_steps));
+        json_object_object_add(decomposition, "review_score", json_object_new_int(json_object_get_int(json_object_object_get(run->stage3_review, "score"))));
+    }
     json_object_object_add(run->result, "task_id", json_object_new_string(run->task_id));
     json_object_object_add(run->result, "original_task", json_object_new_string(run->task));
     json_object_object_add(run->result, "classification", json_object_get(run->classification));
     json_object_object_add(run->result, "profile", json_object_get(run->profile));
     json_object_object_add(run->result, "decomposition", decomposition);
     json_object_object_add(run->result, "formalization", json_object_get(run->formalized));
+    json_object_object_add(run->result, "formalization_record", json_object_get(run->formalization));
     json_object_object_add(run->result, "agent_results", json_object_get(run->agent_results));
+    if (run->dispatch) json_object_object_add(run->result, "dispatch", json_object_get(run->dispatch));
     return 0;
 }
 
@@ -909,12 +1083,12 @@ static void task_run_checkpoint_question(TaskRun *run, size_t step_index, json_o
         const struct { const char *key; json_object *value; } parts[] = {
             {"stage1", run->stage1}, {"stage2_steps", run->stage2_steps}, {"stage3_review", run->stage3_review},
             {"stage2", run->stage2}, {"stage3", run->stage3}, {"final_steps", run->final_steps},
-            {"formalized", run->formalized}, {"agent_results", run->agent_results},
+            {"formalized", run->formalized}, {"formalization", run->formalization}, {"agent_results", run->agent_results},
+            {"classification", run->classification}, {"profile", run->profile},
         };
         for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i)
-            json_object_object_add(checkpoint, parts[i].key, json_object_get(parts[i].value));
-        json_object_object_add(checkpoint, "classification", json_object_get(run->classification));
-        json_object_object_add(checkpoint, "profile", json_object_get(run->profile));
+            if (parts[i].value) json_object_object_add(checkpoint, parts[i].key, json_object_get(parts[i].value));
+        if (run->skip_reason) json_object_object_add(checkpoint, "skip_reason", json_object_new_string(run->skip_reason));
         json_object_object_add(checkpoint, "next_step_index", json_object_new_int64((int64_t)step_index));
         json_object_object_add(run->result, "checkpoint", checkpoint);
     }
@@ -929,20 +1103,66 @@ static void task_run_checkpoint_question(TaskRun *run, size_t step_index, json_o
     task_event(run, "agent_question", "orchestrator", message, question);
 }
 
-static json_object *agent_result_json(const char *subtask_id, const char *agent_id, bool model_used, const char *output) {
+/* Agent output (spec §5.3): {solved, result, compaction}. A JSON answer may
+   supply them; plain text counts as a solved result with a bounded compaction. */
+#define COMPACTION_CHARS 800
+
+static json_object *agent_result_json(json_object *subtask, const Agent *agent, bool model_used, const char *output) {
     json_object *item = json_object_new_object();
     if (!item) return NULL;
-    json_object_object_add(item, "subtask_id", json_object_new_string(subtask_id));
-    json_object_object_add(item, "agent_id", json_object_new_string(agent_id));
+    json_object_object_add(item, "subtask_id", json_object_new_string(object_string(subtask, "subtask_id")));
+    json_object_object_add(item, "title", json_object_new_string(object_string(subtask, "title")));
+    json_object_object_add(item, "agent_id", json_object_new_string(agent->id));
+    json_object_object_add(item, "model_id", json_object_new_string(agent->model_id));
     json_object_object_add(item, "model_used", json_object_new_boolean(model_used));
-    json_object *parsed = output ? json_tokener_parse(output) : NULL;
-    if (json_object_is_type(parsed, json_type_object)) {
-        json_object_object_add(item, "output", parsed);
-    } else {
+    const char *text = output ? output : "";
+    json_object *parsed = json_tokener_parse(text);
+    bool structured = json_object_is_type(parsed, json_type_object);
+    json_object *solved = NULL;
+    const char *result = structured ? object_string(parsed, "result") : NULL;
+    const char *compaction = structured ? object_string(parsed, "compaction") : NULL;
+    bool is_solved = !(structured && json_object_object_get_ex(parsed, "solved", &solved) &&
+                       json_object_is_type(solved, json_type_boolean) && !json_object_get_boolean(solved));
+    if (!result) result = text;
+    json_object_object_add(item, "solved", json_object_new_boolean(is_solved));
+    json_object_object_add(item, "result", json_object_new_string(result));
+    if (compaction) json_object_object_add(item, "compaction", json_object_new_string(compaction));
+    else {
+        size_t n = strlen(result);
+        if (n > COMPACTION_CHARS) {
+            n = COMPACTION_CHARS;
+            while (n > 0 && ((unsigned char)result[n] & 0xC0U) == 0x80U) --n;  /* keep UTF-8 whole */
+        }
+        json_object_object_add(item, "compaction", json_object_new_string_len(result, (int)n));
+    }
+    if (structured) json_object_object_add(item, "output", parsed);
+    else {
         json_object_put(parsed);
-        json_object_object_add(item, "output", json_object_new_string(output ? output : ""));
+        json_object_object_add(item, "output", json_object_new_string(text));
     }
     return item;
+}
+
+/* "Results of prerequisite subtasks" from the compactions of depends_on. */
+static char *dependency_context(TaskRun *run, json_object *subtask) {
+    json_object *deps = json_object_object_get(subtask, "depends_on");
+    size_t cap = 64;
+    for (size_t i = 0; i < json_object_array_length(run->agent_results); ++i)
+        cap += strlen(object_string_or(json_object_array_get_idx(run->agent_results, i), "compaction")) + 64;
+    char *out = calloc(1, cap);
+    if (!out) return NULL;
+    size_t used = 0;
+    for (size_t d = 0; d < json_object_array_length(deps); ++d) {
+        const char *dep = json_object_get_string(json_object_array_get_idx(deps, d));
+        for (size_t i = 0; i < json_object_array_length(run->agent_results); ++i) {
+            json_object *row = json_object_array_get_idx(run->agent_results, i);
+            if (!dep || strcmp(object_string_or(row, "subtask_id"), dep) != 0) continue;
+            int n = snprintf(out + used, cap - used, "%s- %s: %s\n", used ? "" : "Results of prerequisite subtasks:\n",
+                             dep, object_string_or(row, "compaction"));
+            if (n > 0 && (size_t)n < cap - used) used += (size_t)n;
+        }
+    }
+    return out;
 }
 
 typedef enum { STEP_DONE, STEP_WAITING, STEP_CANCELLED, STEP_FAILED } StepOutcome;
@@ -950,48 +1170,30 @@ typedef enum { STEP_DONE, STEP_WAITING, STEP_CANCELLED, STEP_FAILED } StepOutcom
 static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, bool *model_used_out,
                                  char *err, size_t err_size) {
     Runtime *rt = run->rt;
-    json_object *step = json_object_array_get_idx(run->final_steps, index);
-    const char *title = object_string(step, "title");
-    const char *instruction = object_string(step, "instruction");
-    const char *criteria = object_string(step, "acceptance_criteria");
-    if (!criteria) criteria = "The output satisfies the instruction.";
-    if (!instruction) instruction = "";
+    json_object *subtask = json_object_array_get_idx(run->formalized, index);
+    const char *title = object_string(subtask, "title");
+    const char *task = object_string(subtask, "task");
     char message[512];
     (void)snprintf(message, sizeof(message), "Preparing subtask %zu/%zu: %s", index + 1, step_count, title ? title : "untitled");
-    task_event(run, "subtask_started", "orchestrator", message, step);
+    task_event(run, "subtask_started", "orchestrator", message, subtask);
 
-    /* Every step runs on the flexible agent assembled for this task.
-       Per-subtask profiles come with the formalization loop (phase 4). */
+    if (profile_restore(rt, json_object_object_get(subtask, "profile"), run->agent, err, err_size) != 0) return STEP_FAILED;
     const Agent *agent = run->agent;
-    char subtask_id[32];
-    (void)snprintf(subtask_id, sizeof(subtask_id), "step-%zu", index + 1);
-    json_object *item = json_object_new_object();
-    if (!item) {
-        append_error(err, err_size, "out of memory creating formalized subtask");
-        return STEP_FAILED;
-    }
-    json_object *skills = json_object_new_array(), *capabilities = json_object_new_array();
-    for (size_t j = 0; j < agent->skill_count; ++j) json_object_array_add(skills, json_object_new_string(agent->skills[j]));
-    for (size_t j = 0; j < agent->capability_count; ++j) json_object_array_add(capabilities, json_object_new_string(agent->capabilities[j]));
-    json_object_object_add(item, "subtask_id", json_object_new_string(subtask_id));
-    json_object_object_add(item, "title", json_object_new_string(title ? title : "Untitled step"));
-    json_object_object_add(item, "agent_id", json_object_new_string(agent->id));
-    json_object_object_add(item, "model_id", json_object_new_string(agent->model_id));
-    json_object_object_add(item, "skills", skills);
-    json_object_object_add(item, "capabilities", capabilities);
-    json_object_object_add(item, "acceptance_criteria", json_object_new_string(criteria));
-    json_object_object_add(item, "instruction", json_object_new_string(instruction));
-    /* A resumed checkpoint already contains the formalized waiting step. */
-    if (index < json_object_array_length(run->formalized)) json_object_put(item);
-    else json_object_array_add(run->formalized, item);
-
-    char full_instruction[8192];
+    char *contract = contract_render(json_object_object_get(subtask, "contract"));
+    char *deps = dependency_context(run, subtask);
+    size_t cap = strlen(task ? task : "") + strlen(contract ? contract : "") + strlen(deps ? deps : "") + AO_MAX_PATH + 512;
+    char *instruction = malloc(cap);
+    if (!instruction) { free(contract); free(deps); append_error(err, err_size, "out of memory"); return STEP_FAILED; }
+    size_t used = 0;
     if (run->has_workspace)
-        (void)snprintf(full_instruction, sizeof(full_instruction),
-                       "Task workspace: %s\nKeep files created for this task inside that directory.\n\n%.5500s\n\nAcceptance criteria:\n%.1200s",
-                       run->workspace, instruction, criteria);
-    else
-        (void)snprintf(full_instruction, sizeof(full_instruction), "%.6000s\n\nAcceptance criteria:\n%.1500s", instruction, criteria);
+        used += (size_t)snprintf(instruction + used, cap - used,
+                                 "Task workspace: %s\nKeep files created for this task inside that directory.\n\n", run->workspace);
+    used += (size_t)snprintf(instruction + used, cap - used, "Subtask %s: %s\n%s\n",
+                             object_string_or(subtask, "subtask_id"), title ? title : "", task ? task : "");
+    if (contract && *contract) used += (size_t)snprintf(instruction + used, cap - used, "\nContract:\n%s", contract);
+    if (deps && *deps) (void)snprintf(instruction + used, cap - used, "\n%s", deps);
+    free(contract);
+    free(deps);
 
     (void)snprintf(message, sizeof(message), "Started execution step '%s'.", title ? title : "untitled");
     task_event(run, "agent_started", "model", message, NULL);
@@ -1002,8 +1204,9 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
     }
     char *output = NULL, agent_err[1024] = {0};
     bool model_used = false;
-    int agent_rc = agent_execute(rt, agent, run->task_id, run->session_id, run->task, full_instruction,
+    int agent_rc = agent_execute(rt, agent, run->task_id, run->session_id, run->task, instruction,
                                  &output, &model_used, agent_err, sizeof(agent_err));
+    free(instruction);
     if (model_id && *model_id) stop_task_model_if_managed(rt, model_id, false, run->task_id, "agent subtask");
 
     StepOutcome outcome = STEP_DONE;
@@ -1021,49 +1224,24 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
         *model_used_out = model_used;
         (void)snprintf(message, sizeof(message), "Execution step '%s' completed.", title ? title : "untitled");
         task_event(run, "agent_completed", "model", message, NULL);
-        json_object *agent_result = agent_result_json(subtask_id, run->agent->id, model_used, output);
+        json_object *agent_result = agent_result_json(subtask, agent, model_used, output);
         if (agent_result) json_object_array_add(run->agent_results, agent_result);
     }
     free(output);
     return outcome;
 }
 
-/* Classify the task and assemble the flexible agent (spec §4.2, §4.3, §6).
-   A resumed task reuses the saved classification and profile. */
-static int task_run_profile(TaskRun *run, char *err, size_t err_size) {
-    run->agent = calloc(1, sizeof(*run->agent));
-    if (!run->agent) { append_error(err, err_size, "out of memory creating the agent"); return -1; }
-    json_object *saved_profile = object_ref(run->resume_checkpoint, "profile");
-    json_object *saved_class = object_ref(run->resume_checkpoint, "classification");
-    if (saved_profile && saved_class) {
-        run->profile = saved_profile;
-        run->classification = saved_class;
-        classify_heuristic(run->task, &run->task_class);
-        const char *keys[] = {"class", "type", "tier"};
-        char *fields[] = {run->task_class.task_class, run->task_class.task_type, run->task_class.tier};
-        const size_t sizes[] = {sizeof(run->task_class.task_class), sizeof(run->task_class.task_type), sizeof(run->task_class.tier)};
-        for (size_t i = 0; i < 3; ++i) {
-            const char *value = object_string(saved_class, keys[i]);
-            if (value) (void)snprintf(fields[i], sizes[i], "%s", value);
-        }
-        return profile_restore(run->rt, run->profile, run->agent, err, err_size);
-    }
-    json_object_put(saved_profile);
-    json_object_put(saved_class);
-
-    run->classification = classify_task(run->rt, run->task, &run->task_class);
-    char message[256];
-    (void)snprintf(message, sizeof(message), "Task classified: class %s, type %s, %s tier.",
-                   run->task_class.task_class, run->task_class.task_type, run->task_class.tier);
-    task_event(run, "task_classified", "orchestrator", message, run->classification);
-
-    if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
-    run->profile = profile_build(run->rt, run->task_id, run->task, &run->task_class, run->agent, err, err_size);
-    if (!run->profile) return -1;
-    if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
-    task_event(run, "profile_selected", "orchestrator",
-               "Flexible agent assembled from four parallel selections: skills, system prompts, MCP and knowledge.", run->profile);
-    return 0;
+/* High-class tasks: check the results against the original goal (spec §4.2). */
+static void task_run_verify(TaskRun *run) {
+    run->verification = verify_task(run->rt, run->task_id, run->task, &run->task_class, run->agent_results,
+                                    run->has_planner ? run->planner : NULL);
+    if (!run->verification) return;
+    json_object_object_add(run->result, "verification", json_object_get(run->verification));
+    json_object *passed = json_object_object_get(run->verification, "passed");
+    task_event(run, "final_verification", "orchestrator", json_object_get_boolean(passed)
+               ? "Final verification against the original goal passed."
+               : "Final verification found gaps against the original goal.", run->verification);
+    release_planner(run, "final verification");
 }
 
 int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_json,
@@ -1088,23 +1266,27 @@ int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_j
     }
     if (task_run_profile(&run, err, err_size) != 0) goto done;
     if (run.session_id && *run.session_id) (void)db_append_session_message(rt, run.session_id, task_id, "user", run.task);
+    task_run_choose_planner(&run);
 
     if (run.resume_checkpoint) {
         if (task_run_restore_checkpoint(&run, err, err_size) != 0) goto done;
+    } else if (run.dispatch || task_is_low(&run)) {
+        if (task_run_single(&run, err, err_size) != 0) goto done;
     } else {
         task_run_analyze(&run, err, err_size);
-    }
-    if (!run.final_steps) {
-        if (!run.pending_question || task_run_wait_for_clarification(&run, result_json, err, err_size) != 0) goto done;
-        (void)snprintf(status, status_size, "waiting_input");
-        rc = 0;
-        goto done;
-    }
-    if (!run.resume_checkpoint)
+        if (!run.final_steps) {
+            release_planner(&run, "analysis/decomposition/review");
+            if (!run.pending_question || task_run_wait_for_clarification(&run, result_json, err, err_size) != 0) goto done;
+            (void)snprintf(status, status_size, "waiting_input");
+            rc = 0;
+            goto done;
+        }
         task_event(&run, "decomposition_completed", "orchestrator", "Requirement analysis, decomposition and quality review completed.", run.stage3_review);
+        if (task_run_formalize(&run, err, err_size) != 0) goto done;
+    }
     if (task_run_build_result(&run, err, err_size) != 0) goto done;
 
-    size_t step_count = json_object_array_length(run.final_steps);
+    size_t step_count = json_object_array_length(run.formalized);
     bool any_model = model_configured_enabled(rt, rt->config.decision_model_id, true);
     for (size_t i = run.resume_step; i < step_count; ++i) {
         StepOutcome outcome = db_task_cancelled(rt, task_id) ? STEP_CANCELLED : STEP_DONE;
@@ -1117,6 +1299,7 @@ int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_j
         }
         any_model = any_model || model_used;
     }
+    if (task_is_high(&run) && !run.dispatch) task_run_verify(&run);
     json_object_object_add(run.result, "note", json_object_new_string(any_model
         ? "The task stages ran through the configured model; decomposition stages are marked individually as model-assisted when their structured responses were valid."
         : "The deterministic fallback decomposition ran, but no model-backed execution occurred because local_llm.enabled is false."));

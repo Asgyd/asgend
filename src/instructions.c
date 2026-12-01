@@ -189,16 +189,21 @@ static json_object *message(const char *role, const char *content) {
 
 json_object *decision_json(Runtime *rt, const char *instruction, const char *prompt, int max_attempts,
                            DecisionValidator validate, void *ctx, DecisionOutcome *outcome) {
-    DecisionOutcome local = {0};
-    DecisionOutcome *out = outcome ? outcome : &local;
-    *out = (DecisionOutcome){0};
-    if (!rt || !prompt || max_attempts < 1) { set_error(out->error, sizeof(out->error), "invalid decision call"); return NULL; }
-    json_object *messages = json_object_new_array();
-    if (!messages) { set_error(out->error, sizeof(out->error), "out of memory"); return NULL; }
     char system[256];
     (void)snprintf(system, sizeof(system),
                    "You are the ASGEND decision model. Instruction: %s. Answer with one JSON object and nothing else.",
                    instruction ? instruction : "decision");
+    return model_json(rt, rt ? rt->config.decision_model_id : NULL, true, system, prompt, max_attempts, validate, ctx, outcome);
+}
+
+json_object *model_json(Runtime *rt, const char *model_id, bool decision, const char *system, const char *prompt,
+                        int max_attempts, DecisionValidator validate, void *ctx, DecisionOutcome *outcome) {
+    DecisionOutcome local = {0};
+    DecisionOutcome *out = outcome ? outcome : &local;
+    *out = (DecisionOutcome){0};
+    if (!rt || !system || !prompt || max_attempts < 1) { set_error(out->error, sizeof(out->error), "invalid model call"); return NULL; }
+    json_object *messages = json_object_new_array();
+    if (!messages) { set_error(out->error, sizeof(out->error), "out of memory"); return NULL; }
     json_object_array_add(messages, message("system", system));
     json_object_array_add(messages, message("user", prompt));
     json_object *answer = NULL;
@@ -206,8 +211,8 @@ json_object *decision_json(Runtime *rt, const char *instruction, const char *pro
     for (int attempt = 1; attempt <= max_attempts && !answer; ++attempt) {
         out->attempts = attempt;
         char llm_err[384] = {0};
-        json_object *reply = llm_chat_model(rt, rt->config.decision_model_id, true, messages, NULL, llm_err, sizeof(llm_err));
-        if (!reply) { set_error(out->error, sizeof(out->error), llm_err[0] ? llm_err : "decision model request failed"); break; }
+        json_object *reply = llm_chat_model(rt, model_id, decision, messages, NULL, llm_err, sizeof(llm_err));
+        if (!reply) { set_error(out->error, sizeof(out->error), llm_err[0] ? llm_err : "model request failed"); break; }
         out->model_used = true;
         json_object *content = NULL;
         const char *text = json_object_object_get_ex(reply, "content", &content) && json_object_is_type(content, json_type_string)

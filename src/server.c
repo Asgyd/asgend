@@ -572,6 +572,142 @@ static json_object *plan_wait_reply(Runtime *rt, json_object *request) {
     return out;
 }
 
+/* Validate and enqueue a task request (submit and asgend.dispatch). */
+static json_object *submit_task(Runtime *rt, json_object *request) {
+    const char *task = NULL, *session_id = NULL, *idem = NULL;
+    int priority = 5;
+    if (json_get_string(request, "task", &task) != 0 && json_get_string(request, "prompt", &task) != 0)
+        return make_reply(false, "task is required and must be a string");
+    if (!task || !*task) return make_reply(false, "task must not be empty");
+    if (strlen(task) > 100000) return make_reply(false, "task exceeds 100000 bytes");
+    (void)json_get_string(request, "session_id", &session_id);
+    (void)json_get_string(request, "idempotency_key", &idem);
+    if (session_id && strlen(session_id) > 128) return make_reply(false, "session_id exceeds 128 bytes");
+    if (idem && strlen(idem) > 128) return make_reply(false, "idempotency_key exceeds 128 bytes");
+    json_object *priority_obj = NULL;
+    if (json_object_object_get_ex(request, "priority", &priority_obj)) {
+        if (!priority_obj || json_object_get_type(priority_obj) != json_type_int) return make_reply(false, "priority must be an integer in 0..9");
+        priority = json_object_get_int(priority_obj);
+        if (priority < 0 || priority > 9) return make_reply(false, "priority must be an integer in 0..9");
+    }
+    /* Do not persist transport credentials inside the durable task payload. */
+    json_object_object_del(request, "auth_token");
+    char *raw = NULL;
+    if (json_to_string(request, &raw) != 0) return make_reply(false, "could not serialize submitted task");
+    char task_id[AO_MAX_ID]; bool duplicate = false; char db_err[512] = {0};
+    int rc = db_enqueue(rt, raw, session_id, idem, priority, task_id, sizeof(task_id), &duplicate, db_err, sizeof(db_err));
+    free(raw);
+    if (rc == -2) {
+        json_object *out = make_reply(false, "task queue is full");
+        json_object_object_add(out, "retryable", json_object_new_boolean(true));
+        return out;
+    }
+    if (rc != 0) return make_reply(false, db_err[0] ? db_err : "could not enqueue task");
+    if (!duplicate) {
+        char workspace_path[AO_MAX_PATH] = {0};
+        json_object *workspace_payload = json_object_new_object();
+        if (db_task_workspace_path(rt, task_id, workspace_path, sizeof(workspace_path)) == 0) {
+            json_add_string(workspace_payload, "workspace_path", workspace_path);
+            (void)db_append_task_event(rt, task_id, "task_workspace_created", "orchestrator",
+                                       "A private working directory was created for this task.", workspace_payload);
+        }
+        if (workspace_payload) json_object_put(workspace_payload);
+        (void)db_append_task_event(rt, task_id, "task_created", "user", task, NULL);
+        pthread_mutex_lock(&rt->queue_mutex); pthread_cond_signal(&rt->queue_cond); pthread_mutex_unlock(&rt->queue_mutex);
+    }
+    json_object *out = make_reply(true, NULL);
+    json_object_object_add(out, "accepted", json_object_new_boolean(true));
+    json_add_string(out, "task_id", task_id);
+    json_add_string(out, "status", duplicate ? "existing" : "queued");
+    json_object_object_add(out, "duplicate", json_object_new_boolean(duplicate));
+    json_object_object_add(out, "priority", json_object_new_int(priority));
+    return out;
+}
+
+static bool valid_subagent_id(const char *id) {
+    size_t n = id ? strlen(id) : 0;
+    if (n == 0 || n > 128) return false;
+    for (const char *p = id; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '.'))
+            return false;
+    return true;
+}
+
+/* asgend.dispatch (spec §5.4): {subagent_id, task, contract{inputs, outputs,
+   acceptance, constraints}}. The orchestrator chooses profile, model and
+   resources and runs the agent; the call waits for the result (up to
+   timeout_seconds) and returns {solved, result, compaction}. A task that is
+   still running or waiting for an answer is returned with its task_id. */
+static json_object *dispatch_task(Runtime *rt, json_object *request) {
+    const char *subagent_id = NULL, *task = NULL;
+    if (json_get_string(request, "subagent_id", &subagent_id) != 0 || !valid_subagent_id(subagent_id))
+        return make_reply(false, "subagent_id is required: 1..128 characters of letters, digits, '_', '-' or '.'");
+    if (json_get_string(request, "task", &task) != 0 || !task || !*task) return make_reply(false, "task is required and must be a string");
+    json_object *contract = NULL;
+    char why[256] = {0};
+    if (json_object_object_get_ex(request, "contract", &contract) && !contract_valid(contract, why, sizeof(why)))
+        return make_reply(false, why);
+    int timeout = 600;
+    json_object *timeout_obj = NULL;
+    if (json_object_object_get_ex(request, "timeout_seconds", &timeout_obj)) {
+        if (!json_object_is_type(timeout_obj, json_type_int) || json_object_get_int(timeout_obj) < 0 || json_object_get_int(timeout_obj) > 3600)
+            return make_reply(false, "timeout_seconds must be an integer in 0..3600");
+        timeout = json_object_get_int(timeout_obj);
+    }
+    json_object *queued = json_object_new_object(), *dispatch = json_object_new_object();
+    if (!queued || !dispatch) { json_object_put(queued); json_object_put(dispatch); return make_reply(false, "out of memory"); }
+    json_object_object_add(queued, "task", json_object_new_string(task));
+    json_object_object_add(dispatch, "subagent_id", json_object_new_string(subagent_id));
+    json_object_object_add(dispatch, "contract", contract_normalize(contract));
+    json_object_object_add(queued, "dispatch", dispatch);
+    const char *copy[] = {"session_id", "priority", "idempotency_key"};
+    for (size_t i = 0; i < 3; ++i) {
+        json_object *value = NULL;
+        if (json_object_object_get_ex(request, copy[i], &value)) json_object_object_add(queued, copy[i], json_object_get(value));
+    }
+    json_object *accepted = submit_task(rt, queued);
+    json_object_put(queued);
+    json_object *ok = NULL;
+    if (!json_object_object_get_ex(accepted, "ok", &ok) || !json_object_get_boolean(ok)) return accepted;
+    char task_id[AO_MAX_ID];
+    (void)snprintf(task_id, sizeof(task_id), "%s", json_object_get_string(json_object_object_get(accepted, "task_id")));
+    json_object_put(accepted);
+
+    json_object *out = make_reply(true, NULL);
+    json_add_string(out, "task_id", task_id);
+    json_add_string(out, "subagent_id", subagent_id);
+    for (int waited_ms = 0;; waited_ms += 100) {
+        char db_err[256] = {0};
+        json_object *state = db_task_status(rt, task_id, db_err, sizeof(db_err));
+        const char *status = state ? json_object_get_string(json_object_object_get(state, "status")) : NULL;
+        bool done = status && (!strcmp(status, "completed") || !strcmp(status, "completed_without_model") ||
+                               !strcmp(status, "failed") || !strcmp(status, "cancelled") || !strcmp(status, "waiting_input"));
+        if (done || waited_ms >= timeout * 1000 || rt->stopping) {
+            json_add_string(out, "status", status ? status : "unknown");
+            json_object_object_add(out, "timed_out", json_object_new_boolean(!done));
+            json_object *result = state ? json_object_object_get(state, "result") : NULL;
+            json_object *rows = json_object_object_get(result, "agent_results");
+            json_object *row = json_object_is_type(rows, json_type_array) && json_object_array_length(rows)
+                             ? json_object_array_get_idx(rows, 0) : NULL;
+            const char *keys[] = {"solved", "result", "compaction"};
+            for (size_t i = 0; row && i < 3; ++i)
+                json_object_object_add(out, keys[i], json_object_get(json_object_object_get(row, keys[i])));
+            if (result) {
+                json_object_object_add(out, "profile", json_object_get(json_object_object_get(result, "profile")));
+                json_object *question = json_object_object_get(result, "question");
+                if (question) json_object_object_add(out, "question", json_object_get(question));
+            }
+            json_object *error = state ? json_object_object_get(state, "error") : NULL;
+            if (error && json_object_is_type(error, json_type_string)) json_object_object_add(out, "error", json_object_get(error));
+            json_object_put(state);
+            return out;
+        }
+        json_object_put(state);
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 100000000L};
+        (void)nanosleep(&pause, NULL);
+    }
+}
+
 static json_object *server_handle_request(Runtime *rt, json_object *request) {
     if (!request || json_object_get_type(request) != json_type_object) return make_reply(false, "request must be a JSON object");
     const char *token = NULL;
@@ -857,56 +993,8 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
             return make_reply(false, "content must be a string without embedded NUL bytes");
         return workspace_write_reply(rt, task_id, path, content, content_size);
     }
-    if (strcmp(op, "submit") == 0) {
-        const char *task = NULL, *session_id = NULL, *idem = NULL;
-        int priority = 5;
-        if (json_get_string(request, "task", &task) != 0 && json_get_string(request, "prompt", &task) != 0)
-            return make_reply(false, "task is required and must be a string");
-        if (!task || !*task) return make_reply(false, "task must not be empty");
-        if (strlen(task) > 100000) return make_reply(false, "task exceeds 100000 bytes");
-        (void)json_get_string(request, "session_id", &session_id);
-        (void)json_get_string(request, "idempotency_key", &idem);
-        if (session_id && strlen(session_id) > 128) return make_reply(false, "session_id exceeds 128 bytes");
-        if (idem && strlen(idem) > 128) return make_reply(false, "idempotency_key exceeds 128 bytes");
-        json_object *priority_obj = NULL;
-        if (json_object_object_get_ex(request, "priority", &priority_obj)) {
-            if (!priority_obj || json_object_get_type(priority_obj) != json_type_int) return make_reply(false, "priority must be an integer in 0..9");
-            priority = json_object_get_int(priority_obj);
-            if (priority < 0 || priority > 9) return make_reply(false, "priority must be an integer in 0..9");
-        }
-        /* Do not persist transport credentials inside the durable task payload. */
-        json_object_object_del(request, "auth_token");
-        char *raw = NULL;
-        if (json_to_string(request, &raw) != 0) return make_reply(false, "could not serialize submitted task");
-        char task_id[AO_MAX_ID]; bool duplicate = false; char db_err[512] = {0};
-        int rc = db_enqueue(rt, raw, session_id, idem, priority, task_id, sizeof(task_id), &duplicate, db_err, sizeof(db_err));
-        free(raw);
-        if (rc == -2) {
-            json_object *out = make_reply(false, "task queue is full");
-            json_object_object_add(out, "retryable", json_object_new_boolean(true));
-            return out;
-        }
-        if (rc != 0) return make_reply(false, db_err[0] ? db_err : "could not enqueue task");
-        if (!duplicate) {
-            char workspace_path[AO_MAX_PATH] = {0};
-            json_object *workspace_payload = json_object_new_object();
-            if (db_task_workspace_path(rt, task_id, workspace_path, sizeof(workspace_path)) == 0) {
-                json_add_string(workspace_payload, "workspace_path", workspace_path);
-                (void)db_append_task_event(rt, task_id, "task_workspace_created", "orchestrator",
-                                           "A private working directory was created for this task.", workspace_payload);
-            }
-            if (workspace_payload) json_object_put(workspace_payload);
-            (void)db_append_task_event(rt, task_id, "task_created", "user", task, NULL);
-            pthread_mutex_lock(&rt->queue_mutex); pthread_cond_signal(&rt->queue_cond); pthread_mutex_unlock(&rt->queue_mutex);
-        }
-        json_object *out = make_reply(true, NULL);
-        json_object_object_add(out, "accepted", json_object_new_boolean(true));
-        json_add_string(out, "task_id", task_id);
-        json_add_string(out, "status", duplicate ? "existing" : "queued");
-        json_object_object_add(out, "duplicate", json_object_new_boolean(duplicate));
-        json_object_object_add(out, "priority", json_object_new_int(priority));
-        return out;
-    }
+    if (strcmp(op, "submit") == 0) return submit_task(rt, request);
+    if (strcmp(op, "dispatch") == 0) return dispatch_task(rt, request);
     if (strcmp(op, "status") == 0) {
         const char *task_id = NULL;
         if (json_get_string(request, "task_id", &task_id) != 0 || !*task_id) return make_reply(false, "task_id is required");
@@ -1007,7 +1095,7 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         json_add_string(out, "status", "queued");
         return out;
     }
-    return make_reply(false, "unsupported op; use ping, health, submit, status, list_tasks, events, answer, cancel, workspace operations, plan_list/plan_add/plan_update/plan_delete/plan_wait, config, models, resources and mcp_status");
+    return make_reply(false, "unsupported op; use ping, health, submit, dispatch, status, list_tasks, events, answer, cancel, workspace operations, plan_list/plan_add/plan_update/plan_delete/plan_wait, config, models, resources and mcp_status");
 }
 
 static void connection_release(Runtime *rt, int fd) {
@@ -1855,7 +1943,7 @@ static const char *const RPC_METHODS[][2] = {
     {"system.ping", "ping"}, {"system.health", "health"},
     {"task.submit", "submit"}, {"task.status", "status"}, {"task.list", "list_tasks"},
     {"task.events", "events"}, {"task.answer", "answer"}, {"task.cancel", "cancel"},
-    {"task.retry", "retry_task"}, {"queue.dead_letters", "dead_letters"},
+    {"task.retry", "retry_task"}, {"asgend.dispatch", "dispatch"}, {"queue.dead_letters", "dead_letters"},
     {"workspace.list", "workspace_list"}, {"workspace.read", "workspace_read"},
     {"workspace.write", "workspace_write"}, {"workspace.read_chunk", "workspace_read_chunk"},
     {"workspace.read_bytes", "workspace_read_bytes"}, {"artifacts.list", "artifact_list"},

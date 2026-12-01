@@ -7,7 +7,7 @@
 | 1 | Каркас, CMake, конфиг, протокол, очередь, mock-LLM | **выполнена** (отчёт ниже) | TOML, JSON-RPC 2.0 + поток событий, mock-LLM, `-Werror`, санитайзеры | — |
 | 2 | Nodes, рантайм, планировщик памяти (UMA) | **выполнена** (отчёт ниже) | memplan: KV по GGUF, единый пул UMA, LRU, авто-ctx/parallel по тирам, `[memory]`, SIGHUP | перезагрузка прочих секций и `nodes/*.toml` → фаза 12 (D-013) |
 | 3 | Оркестратор: 4 инструкции параллельно, классификация, гибкий агент | **выполнена** (отчёт ниже) | классификация класс/тип/тир, 4 параллельные выборки с `{{FILES}}` и JSON Schema, гибкий агент, «tools» и предсозданные агенты удалены | предотбор через `asgend_mem` → фаза 10; профили подзадач → фаза 4 |
-| 4 | Decomposition + Formalization, понижение мощности, `asgend.dispatch` | есть основа | 3-этапная декомпозиция с вопросами | пропуск loops для low, formalization как отдельный loop, check_downscale, dispatch |
+| 4 | Decomposition + Formalization, понижение мощности, `asgend.dispatch` | **выполнена** (отчёт ниже) | поток по классу, formalization loop с контрактами и агентом на подзадачу, `route_agent`, `check_downscale`, финальная проверка, `asgend.dispatch` (JSON-RPC) | dispatch в MCP-сервере → фаза 5; параллельное исполнение подзадач → после фазы 7 |
 | 5 | MCP полностью | частично | stdio + Streamable HTTP клиент, tools/resources/prompts, перезапуск | sampling/roots/elicitation, subscribe, OAuth, сервер `asgend-mcp`, conformance |
 | 6 | Connector runtime + SDK + документация | нет | — | всё |
 | 6b | `asgend-mcp-ui` | нет | — | всё |

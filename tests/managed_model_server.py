@@ -18,6 +18,29 @@ STEPS = [
     {"title": "Verify output", "instruction": "Run relevant verification and report limitations.", "acceptance_criteria": "Verification outcome is recorded."},
 ]
 
+def planning_answer(system_text, prompt):
+    """Deterministic answers for the planning-model and routing instructions (phase 4)."""
+    import re as _re
+    if "Instruction: formalize" in system_text:
+        steps_text = prompt.split("## Reviewed steps", 1)[-1].split("## Answer", 1)[0].strip()
+        try:
+            steps = json.loads(steps_text)
+        except ValueError:
+            steps = []
+        subtasks = [{"title": s.get("title", "Step"), "task": s.get("instruction", s.get("title", "Step")),
+                     "kind": "routine", "depends_on": [i - 1] if i else [],
+                     "contract": {"inputs": [], "outputs": [s.get("title", "Step")],
+                                  "acceptance": [s.get("acceptance_criteria", "Done.")], "constraints": []}}
+                    for i, s in enumerate(steps if isinstance(steps, list) else [])]
+        return {"subtasks": subtasks}
+    if "Instruction: route_agent" in system_text:
+        return {"tier": "medium", "rationale": "deterministic test routing"}
+    if "Instruction: check_downscale" in system_text:
+        return {"feasible": True, "reason": "deterministic test check"}
+    if "Instruction: final_verification" in system_text:
+        return {"passed": True, "summary": "deterministic test verification", "issues": []}
+    return None
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/health", "/v1/models"):
@@ -42,7 +65,11 @@ class Handler(BaseHTTPRequestHandler):
         log_entry["auto_resource_v1_in_context"] = "ASGEND_AUTO_RESOURCE_DISCOVERY_V1" in system
         log_entry["auto_resource_refresh_v2_in_context"] = "ASGEND_AUTO_RESOURCE_REFRESH_V2" in system
         log_entry["auto_project_refresh_v2_in_context"] = "ASGEND_AUTO_PROJECT_REFRESH_V2" in system
-        if "Instruction: classify_task" in system:
+        planned = planning_answer(system, user)
+        if planned is not None:
+            content = json.dumps(planned)
+            log_entry.update({"purpose": "planning", "instruction": re.search(r"Instruction: ([a-z_]+)", system).group(1)})
+        elif "Instruction: classify_task" in system:
             task = user.split("## Task", 1)[-1].split("## Task types", 1)[0]
             lowered = task.lower()
             planning = any(w in lowered for w in ("plan", "architecture", "design", "trade-off", "compare"))
