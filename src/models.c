@@ -456,18 +456,6 @@ int models_load(Runtime *rt, char *err, size_t err_size) {
         if (err && err_size) (void)snprintf(err, err_size, "voice_interpreter model '%s' cannot be assigned to project analysis", analysis_model->id);
         return -1;
     }
-    for (size_t i = 0; i < rt->agent_count; ++i) {
-        Agent *a = &rt->agents[i];
-        const LocalModel *agent_model = a->model_id[0] ? model_find(rt, a->model_id, false) : NULL;
-        if (a->model_id[0] && !agent_model) {
-            if (err && err_size) (void)snprintf(err, err_size, "agent '%s' refers to undefined model_id '%s'", a->id, a->model_id);
-            return -1;
-        }
-        if (agent_model && strcmp(agent_model->model_role, "voice_interpreter") == 0) {
-            if (err && err_size) (void)snprintf(err, err_size, "agent '%s' cannot use voice_interpreter model '%s'; it is reserved for report preparation", a->id, agent_model->id);
-            return -1;
-        }
-    }
     return 0;
 }
 
@@ -1196,6 +1184,14 @@ json_object *models_resource_snapshot_json(Runtime *rt) {
     return out;
 }
 
+/* A model the orchestrator may pick on its own: enabled, not the voice
+   interpreter, and either external, startable on demand or already running.
+   A managed model with auto_start = false is started only by an operator. */
+static bool model_auto_eligible(const LocalModel *m) {
+    if (!m->enabled || strcmp(m->model_role, "voice_interpreter") == 0) return false;
+    return !m->executable[0] || m->auto_start || m->start_at_boot || m->running;
+}
+
 const char *models_choose_analysis_model(Runtime *rt, char *out, size_t out_size) {
     if (!rt || !out || !out_size) return NULL;
     out[0] = '\0';
@@ -1209,12 +1205,12 @@ const char *models_choose_analysis_model(Runtime *rt, char *out, size_t out_size
     const LocalModel *best = NULL;
     for (size_t i = 0; i < rt->model_count; ++i) {
         const LocalModel *m = &rt->models[i];
-        if (!m->enabled || strcmp(m->model_role, "voice_interpreter") == 0 || strcmp(m->tier, "large") != 0) continue;
+        if (!model_auto_eligible(m) || strcmp(m->tier, "large") != 0) continue;
         if (!best || m->ram_estimate_mb > best->ram_estimate_mb) best = m;
     }
     if (best && string_copy(out, out_size, best->id) == 0) return out;
-    /* Backward-compatibility only: legacy local_llm can handle analysis when no registry model exists. */
-    if (rt->model_count == 0 && rt->config.llm_enabled) return "";
+    /* Backward compatibility: the legacy local_llm endpoint serves when no registry model is eligible. */
+    if (rt->config.llm_enabled) return "";
     return NULL;
 }
 
@@ -1238,7 +1234,7 @@ const char *models_choose_task_model(Runtime *rt, const char *tier, char *out, s
         const LocalModel *best = NULL;
         for (size_t i = 0; i < rt->model_count; ++i) {
             const LocalModel *model = &rt->models[i];
-            if (!model->enabled || strcmp(model->model_role, "voice_interpreter") == 0 || strcmp(model->tier, order[tier_index]) != 0) continue;
+            if (!model_auto_eligible(model) || strcmp(model->tier, order[tier_index]) != 0) continue;
             /* Within one tier prefer the smaller configured footprint for routine work. */
             if (!best || (model->ram_estimate_mb > 0 &&
                           (best->ram_estimate_mb <= 0 || model->ram_estimate_mb < best->ram_estimate_mb))) best = model;
@@ -1246,7 +1242,7 @@ const char *models_choose_task_model(Runtime *rt, const char *tier, char *out, s
         if (best && string_copy(out, out_size, best->id) == 0) return out;
     }
     /* Older installs may use only the legacy endpoint instead of a model registry. */
-    if (rt->model_count == 0 && rt->config.llm_enabled) return "";
+    if (rt->config.llm_enabled) return "";
     return NULL;
 }
 

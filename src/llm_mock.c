@@ -9,6 +9,12 @@
  *   MOCK_AGENT_QUESTIONS          agent asks two questions at once
  *   NEEDS_CLARIFICATION           decomposition stage 1 asks one question
  *   NEEDS_MULTIPLE_CLARIFICATIONS decomposition stage 1 asks two questions
+ *   MOCK_CLASS= MOCK_TYPE= MOCK_TIER=  classify_task answer (defaults medium/code_writing/medium)
+ *   MOCK_INVALID_CLASSIFICATION   invalid class until the retry message
+ *   MOCK_SELECT_INVALID           a select_* answer outside the catalog, valid on retry
+ *   MOCK_SELECT_ALWAYS_INVALID    select_* answers stay invalid (BM25 fallback)
+ *   MOCK_REPORT_CONTEXT           agent answers with the *_MARKER_* tokens of its system prompt
+ * select_* answers pick catalog paths whose name occurs in the task text.
  * Answers already given ("User clarifications:") suppress questions.
  */
 #include "runtime.h"
@@ -16,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define MOCK_CHUNK_BYTES 24U
 
@@ -177,18 +184,93 @@ static json_object *mock_steps(void) {
     return array;
 }
 
-/* Decision-model routing: choose the first agent ID listed as "{id=...,". */
-static json_object *mock_routing(const char *user) {
-    char agent_id[AO_MAX_ID] = "";
-    const char *at = strstr(user, "{id=");
-    if (at) {
-        at += 4;
-        size_t n = strcspn(at, ",}");
-        if (n < sizeof(agent_id)) { memcpy(agent_id, at, n); agent_id[n] = '\0'; }
-    }
+/* Text of a "## <name>" section of a rendered instruction, up to the next "## ". */
+static char *section(const char *text, const char *name) {
+    char header[64];
+    (void)snprintf(header, sizeof(header), "## %s\n", name);
+    const char *start = strstr(text, header);
+    if (!start) return string_duplicate("");
+    start += strlen(header);
+    const char *end = strstr(start, "\n## ");
+    size_t n = end ? (size_t)(end - start) : strlen(start);
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, start, n);
+    out[n] = '\0';
+    return out;
+}
+
+static bool contains_ci(const char *haystack, const char *needle, size_t needle_len) {
+    for (const char *p = haystack; *p; ++p)
+        if (strncasecmp(p, needle, needle_len) == 0) return true;
+    return false;
+}
+
+/* MARKER=value in the task text, e.g. MOCK_CLASS=high. */
+static void marker_value(const char *text, const char *marker, char *out, size_t size, const char *fallback) {
+    const char *at = strstr(text, marker);
+    (void)snprintf(out, size, "%s", fallback);
+    if (!at) return;
+    at += strlen(marker);
+    size_t n = strcspn(at, " \t\r\n,.;");
+    if (n < size) { memcpy(out, at, n); out[n] = '\0'; }
+}
+
+/* classify_task.md: class/type/tier from MOCK_CLASS=, MOCK_TYPE=, MOCK_TIER= or defaults.
+   MOCK_INVALID_CLASSIFICATION answers with an invalid class until it is told so. */
+static json_object *mock_classification(json_object *messages) {
+    const char *prompt = first_text(messages, "user", false);
+    char *task = section(prompt, "Task");
+    char task_class[16], type[64], tier[16];
+    marker_value(task ? task : "", "MOCK_CLASS=", task_class, sizeof(task_class), "medium");
+    marker_value(task ? task : "", "MOCK_TYPE=", type, sizeof(type), "code_writing");
+    marker_value(task ? task : "", "MOCK_TIER=", tier, sizeof(tier), "medium");
+    if (task && strstr(task, "MOCK_INVALID_CLASSIFICATION") && !any_text_contains(messages, "The previous answer was invalid"))
+        (void)snprintf(task_class, sizeof(task_class), "enormous");
+    free(task);
     json_object *out = json_object_new_object();
-    json_object_object_add(out, "agent_id", json_object_new_string(agent_id));
-    json_object_object_add(out, "rationale", json_object_new_string("mock: first listed profile"));
+    json_object_object_add(out, "class", json_object_new_string(task_class));
+    json_object_object_add(out, "type", json_object_new_string(type));
+    json_object_object_add(out, "tier", json_object_new_string(tier));
+    json_object_object_add(out, "rationale", json_object_new_string("mock classification"));
+    return out;
+}
+
+/* select_*.md: every catalog path with a path component (3+ letters, not
+   SKILL/README) that occurs in the task text, at most maxItems.
+   MOCK_SELECT_INVALID: the first answer names a path outside the catalog.
+   MOCK_SELECT_ALWAYS_INVALID: every answer does (forces the BM25 fallback). */
+static json_object *mock_selection(json_object *messages) {
+    const char *prompt = first_text(messages, "user", false);
+    char *task = section(prompt, "Task");
+    const char *max_marker = strstr(prompt, "\"maxItems\":");
+    size_t max_items = max_marker ? (size_t)strtoul(max_marker + 11, NULL, 10) : 8;
+    json_object *selected = json_object_new_array();
+    bool invalid = task && (strstr(task, "MOCK_SELECT_ALWAYS_INVALID") ||
+                            (strstr(task, "MOCK_SELECT_INVALID") && !any_text_contains(messages, "The previous answer was invalid")));
+    if (invalid) json_object_array_add(selected, json_object_new_string("not-in-the-catalog.md"));
+    for (const char *p = strstr(prompt, "### FILE: "); p && task && !invalid && json_object_array_length(selected) < max_items;
+         p = strstr(p, "### FILE: ")) {
+        p += strlen("### FILE: ");
+        size_t length = strcspn(p, "\n");
+        char path[512];
+        if (length >= sizeof(path)) continue;
+        memcpy(path, p, length);
+        path[length] = '\0';
+        bool match = false;
+        for (const char *word = path; *word && !match;) {
+            size_t n = strcspn(word, "/.");
+            if (n >= 3 && strncmp(word, "SKILL", n) != 0 && strncmp(word, "README", n) != 0 && strncmp(word, "md", n) != 0)
+                match = contains_ci(task, word, n);
+            word += n;
+            while (*word == '/' || *word == '.') ++word;
+        }
+        if (match) json_object_array_add(selected, json_object_new_string(path));
+    }
+    free(task);
+    json_object *out = json_object_new_object();
+    json_object_object_add(out, "selected", selected);
+    json_object_object_add(out, "reason", json_object_new_string("mock: catalog paths named in the task"));
     return out;
 }
 
@@ -283,6 +365,19 @@ static size_t mock_agent(SseBuffer *out, json_object *messages, json_object *fun
         json_object_object_add(question, "questions", mock_questions(true));
         return tokens + sse_json_content(out, question);
     }
+    if (any_text_contains(messages, "MOCK_REPORT_CONTEXT")) {
+        /* Report which *_MARKER_* tokens the system prompt carries. */
+        const char *system = first_text(messages, "system", false);
+        char answer[1024] = "Context markers:";
+        for (const char *p = strstr(system, "_MARKER_"); p; p = strstr(p + 8, "_MARKER_")) {
+            const char *start = p;
+            while (start > system && (start[-1] == '_' || (start[-1] >= 'A' && start[-1] <= 'Z'))) --start;
+            size_t n = (size_t)(p - start) + 8 + strspn(p + 8, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_");
+            size_t used = strlen(answer);
+            if (used + n + 2 < sizeof(answer)) { answer[used] = ' '; memcpy(answer + used + 1, start, n); answer[used + 1 + n] = '\0'; }
+        }
+        return tokens + sse_text(out, "content", answer);
+    }
     const char *instruction = first_text(messages, "user", true);
     char answer[512];
     (void)snprintf(answer, sizeof(answer), "Mock agent result: %.300s", instruction);
@@ -295,8 +390,10 @@ char *llm_mock_sse_body(json_object *messages, json_object *functions) {
     SseBuffer out = {0};
     const char *system = first_text(messages, "system", false);
     size_t tokens;
-    if (strstr(system, "decision model routing"))
-        tokens = sse_json_content(&out, mock_routing(first_text(messages, "user", true)));
+    if (strstr(system, "Instruction: classify_task"))
+        tokens = sse_json_content(&out, mock_classification(messages));
+    else if (strstr(system, "Instruction: select_"))
+        tokens = sse_json_content(&out, mock_selection(messages));
     else if (strstr(system, "clarification stage of a task decomposition loop"))
         tokens = sse_json_content(&out, mock_clarification(messages));
     else if (strstr(system, "stage 2 of a task decomposition loop")) {

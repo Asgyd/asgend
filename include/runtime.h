@@ -11,9 +11,9 @@
 #include <stdatomic.h>
 #include <sys/types.h>
 
-#define AO_MAX_AGENTS 64
-#define AO_MAX_TOOLS 32
+#define AO_MAX_CAPABILITIES 64
 #define AO_MAX_SKILLS 32
+#define AO_MAX_STREAM_CALLS 32   /* function calls one streamed model message may carry */
 #define AO_MAX_MCP_SERVERS 16
 #define AO_MAX_MODELS 32
 #define AO_MAX_MODEL_ARGS 32
@@ -38,15 +38,18 @@
 struct Runtime;
 typedef struct Runtime Runtime;
 
+/* The flexible agent: assembled per task by the orchestrator (profile.c),
+   never created in advance (spec §6). */
 typedef struct {
     char id[AO_MAX_ID];
     char name[192];
     char description[512];
-    char system_prompt[AO_MAX_TEXT];
+    char system_prompt[AO_MAX_TEXT * 2];  /* base + selected system prompts + knowledge payload */
     char model_id[AO_MAX_ID];
-    char tools[AO_MAX_TOOLS][AO_MAX_NAME];
-    size_t tool_count;
-    char skills[AO_MAX_SKILLS][AO_MAX_NAME];
+    char tier[16];
+    char capabilities[AO_MAX_CAPABILITIES][AO_MAX_ID];  /* MCP functions the agent may call */
+    size_t capability_count;
+    char skills[AO_MAX_SKILLS][AO_MAX_PATH];            /* paths below skills_dir */
     size_t skill_count;
 } Agent;
 
@@ -236,6 +239,10 @@ typedef struct {
     int memory_max_context_tokens;   /* upper bound for automatic context; 0 = 131072 */
     long memory_simulate_ram_mb;     /* [memory.simulate] ram_mb; 0 = use the real machine */
     long memory_simulate_vram_mb;    /* [memory.simulate] vram_mb (carve-out on UMA, device memory on discrete) */
+    /* [orchestrator]: classification and profile selection (spec §4). */
+    int orchestrator_selection_retries;   /* extra decision-model attempts after an invalid answer */
+    int orchestrator_catalog_max_files;   /* larger catalogs are preselected by BM25 */
+    int orchestrator_preview_lines;       /* lines of each file shown in {{FILES}} */
     bool sandbox_enabled;
     bool sandbox_require_landlock;
     bool sandbox_allow_network;
@@ -250,11 +257,10 @@ typedef struct {
     char default_model_id[AO_MAX_ID];
     char decision_model_id[AO_MAX_ID];
     char analysis_model_id[AO_MAX_ID];
-    char agents_dir[AO_MAX_PATH];
     char skills_dir[AO_MAX_PATH];
     char knowledge_dir[AO_MAX_PATH];
     char system_prompts_dir[AO_MAX_PATH];
-    char tools_dir[AO_MAX_PATH];
+    char mcp_dir[AO_MAX_PATH];           /* descriptions of MCP servers for select_mcp.md */
     char instructions_dir[AO_MAX_PATH];
     char root_dir[AO_MAX_PATH]; /* configuration/state root */
     char project_root[AO_MAX_PATH]; /* code/document corpus used by project memory */
@@ -284,8 +290,6 @@ typedef struct {
 
 struct Runtime {
     Config config;
-    Agent agents[AO_MAX_AGENTS];
-    size_t agent_count;
     LocalModel models[AO_MAX_MODELS];
     size_t model_count;
     LocalModel decision_models[AO_MAX_MODELS];
@@ -323,14 +327,8 @@ struct Runtime {
 };
 
 int config_load(Config *cfg, const char *path, char *err, size_t err_size);
-int agents_load(Runtime *rt, char *err, size_t err_size);
 int models_load(Runtime *rt, char *err, size_t err_size);
 int model_set_enabled(Runtime *rt, const char *id, bool decision, bool enabled, char *err, size_t err_size);
-int resources_init_instructions(Runtime *rt, char *err, size_t err_size);
-int resources_prepare_agent(Runtime *rt, const char *task, const char *task_id,
-                            const Agent *base, Agent *prepared, json_object **selection,
-                            char *err, size_t err_size);
-json_object *resources_status_json(Runtime *rt);
 uint64_t config_editor_fingerprint(Runtime *rt);
 json_object *config_editor_get(Runtime *rt, char *err, size_t err_size);
 int config_editor_save(Runtime *rt, json_object *body, char *err, size_t err_size);
@@ -352,8 +350,6 @@ const char *models_choose_analysis_model(Runtime *rt, char *out, size_t out_size
 const char *models_choose_task_model(Runtime *rt, const char *tier, char *out, size_t out_size);
 json_object *models_resource_snapshot_json(Runtime *rt);
 json_object *models_status_json(Runtime *rt);
-const Agent *agent_find(const Runtime *rt, const char *id);
-const Agent *agent_choose(const Runtime *rt, const char *task, const char *requested_id);
 
 int db_init(Runtime *rt, char *err, size_t err_size);
 void db_close(Runtime *rt);
@@ -416,14 +412,11 @@ char *config_document_serialize(const char *path, json_object *doc);
 char *llm_mock_sse_body(json_object *messages, json_object *functions);
 const char *llm_get_active_task(void);
 void llm_set_stream_context(const char *kind);
-json_object *tools_schemas_for_agent(Runtime *rt, const Agent *agent);
 int mcp_start_all(Runtime *rt, char *err, size_t err_size);
 void mcp_stop_all(Runtime *rt);
 /* Internal single-threaded exec mode used to prepare an MCP stdio child. */
 int mcp_launcher_main(int control_fd);
 char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char *err, size_t err_size);
-char *tool_execute(Runtime *rt, const Agent *agent, const char *name,
-                   json_object *arguments, char *err, size_t err_size);
 char *lsp_run_diagnostics(Runtime *rt, const char *file_path, char *err, size_t err_size);
 int lsp_init_all(Runtime *rt, char *err, size_t err_size);
 void lsp_stop_all(Runtime *rt);

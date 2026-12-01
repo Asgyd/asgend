@@ -126,7 +126,8 @@ class CoreRepository(private val client: CoreRpcTransport) {
 
     suspend fun health(): JSONObject = client.call(JSONObject().put("op", "health"))
     suspend fun models(): JSONObject = client.call(JSONObject().put("op", "models"))
-    suspend fun agents(): List<JSONObject> = jsonArrayObjects(client.call(JSONObject().put("op", "list_agents")).optJSONArray("agents"))
+    /** The core assembles a flexible agent per task (spec §6); there are no pre-created agents. */
+    suspend fun agents(): List<JSONObject> = emptyList()
     suspend fun resources(): JSONObject = client.call(JSONObject().put("op", "resources"))
     suspend fun mcpStatus(): List<JSONObject> = jsonArrayObjects(client.call(JSONObject().put("op", "mcp_status")).optJSONArray("servers"))
     suspend fun modelAction(operation: String, modelId: String, kind: String): JSONObject {

@@ -42,37 +42,35 @@ class Handler(BaseHTTPRequestHandler):
         log_entry["auto_resource_v1_in_context"] = "ASGEND_AUTO_RESOURCE_DISCOVERY_V1" in system
         log_entry["auto_resource_refresh_v2_in_context"] = "ASGEND_AUTO_RESOURCE_REFRESH_V2" in system
         log_entry["auto_project_refresh_v2_in_context"] = "ASGEND_AUTO_PROJECT_REFRESH_V2" in system
-        if "You are one of four independent resource classifiers" in system:
-            match = re.search(r"Resource type:\s*([a-z_]+)", user)
-            agent_match = re.search(r"Agent:\s*([A-Za-z0-9_-]+)", user)
-            category = match.group(1) if match else "unknown"
-            agent_id = agent_match.group(1) if agent_match else "unknown"
-            files = re.findall(r"^### FILE: (.+)$", user, flags=re.MULTILINE)
-            directory = {"agent-alpha": "planning", "agent-beta": "coding", "agent-gamma": "review"}.get(agent_id, "")
-            desired = None
-            if category == "skills":
-                desired = f"{directory}/SKILL.md" if directory else None
-            elif category == "system_prompts":
-                desired = "security_review.md" if agent_id == "agent-gamma" else ("coding_style.md" if agent_id == "agent-beta" else None)
-            elif category == "tools":
-                desired = "echo.md" if agent_id == "agent-beta" else "knowledge_search.md"
-            elif category == "knowledge":
-                desired = "project-principles.md"
-            selected = [desired] if desired and desired in files else []
-            content = json.dumps({"selected": selected, "reason": "Deterministic integration-test resource classifier"})
-            log_entry.update({"purpose": "resource_classifier", "resource_type": category, "agent": agent_id,
-                              "catalog_files": files, "selected": selected})
-        elif "decision model routing" in system:
-            if "Inspect" in user or "Review" in user:
-                routed_id = "agent-alpha"
-            elif "Implement" in user or "change" in user.lower():
-                routed_id = "agent-beta"
-            elif "Verify" in user or "verification" in user.lower():
-                routed_id = "agent-gamma"
-            else:
-                routed_id = "generalist"
-            content = json.dumps({"agent_id": routed_id, "rationale": "The configured flexible profile best matches this subtask."})
-            log_entry.update({"purpose": "router"})
+        if "Instruction: classify_task" in system:
+            task = user.split("## Task", 1)[-1].split("## Task types", 1)[0]
+            lowered = task.lower()
+            planning = any(w in lowered for w in ("plan", "architecture", "design", "trade-off", "compare"))
+            coding = any(w in lowered for w in ("implement", "code", "fix"))
+            # Execution tier: coding needs medium; pure planning high; the rest fast.
+            tier = "medium" if coding else ("high" if planning else "fast")
+            task_class = "high" if planning else ("medium" if coding else "low")
+            content = json.dumps({"class": task_class, "type": "code_writing" if coding else ("plan" if planning else "summary"),
+                                  "tier": tier, "rationale": "deterministic integration-test classifier"})
+            log_entry.update({"purpose": "classifier", "tier": tier})
+        elif "Instruction: select_" in system:
+            # One of the four parallel profile selections (spec §4.3). A catalog entry
+            # is chosen when its file stem or an upper-case marker from its preview
+            # occurs in the task; select_mcp grants every live server.
+            kind = re.search(r"Instruction: (select_[a-z_]+)", system).group(1)
+            task = user.split("## Task", 1)[-1].split("## Classification", 1)[0]
+            entries = re.split(r"^### FILE: ", user.split("## Catalog", 1)[-1], flags=re.MULTILINE)[1:]
+            limit = int((re.search(r'"maxItems":(\d+)', user) or [0, 8])[1])
+            selected = []
+            for entry in entries:
+                path, _, body = entry.partition("\n")
+                stem = path.rsplit("/", 1)[-1].removesuffix(".md")
+                markers = set(re.findall(r"[A-Z][A-Z0-9_]{11,}", body)) & set(re.findall(r"[A-Z][A-Z0-9_]{11,}", task))
+                if kind == "select_mcp" or (stem not in ("SKILL", "README") and stem in task) or markers:
+                    selected.append(path)
+            content = json.dumps({"selected": selected[:limit], "reason": "deterministic integration-test selector"})
+            log_entry.update({"purpose": "resource_selector", "instruction": kind, "selected": selected[:limit],
+                              "catalog_files": [e.partition("\n")[0] for e in entries]})
         elif "clarification stage of a task decomposition loop" in system:
             needs_question = "NEEDS_CLARIFICATION" in user and "User clarifications:" not in user
             questions = ([{"question": "Which environment should be targeted?", "options": [

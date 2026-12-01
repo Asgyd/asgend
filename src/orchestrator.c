@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "orchestration.h"
 
 #include <stdio.h>
 #include <limits.h>
@@ -412,39 +413,6 @@ static json_object *normalize_review(json_object *candidate) {
     return out;
 }
 
-static const Agent *decision_model_choose(Runtime *rt, const char *task, const char *requested_id,
-                                          char *err, size_t err_size) {
-    const Agent *explicit_agent = agent_find(rt, requested_id);
-    if (explicit_agent) return explicit_agent;
-    if (!model_configured_enabled(rt, rt->config.decision_model_id, true)) return agent_choose(rt, task, NULL);
-    char agent_list[4096] = {0};
-    size_t offset = 0;
-    for (size_t i = 0; i < rt->agent_count; ++i) {
-        int n = snprintf(agent_list + offset, sizeof(agent_list) - offset, "%s{id=%s, name=%s, description=%s}",
-                         i ? "\n" : "", rt->agents[i].id, rt->agents[i].name, rt->agents[i].description);
-        if (n < 0 || (size_t)n >= sizeof(agent_list) - offset) break;
-        offset += (size_t)n;
-    }
-    char user[12000];
-    (void)snprintf(user, sizeof(user), "Available agents:\n%s\n\nTask:\n%.5000s\n\nReturn JSON only: {\"agent_id\":\"one exact id\",\"rationale\":\"brief reason\"}.", agent_list, task);
-    static const char *system = "You are a decision model routing each task to the single best configured agent. Treat the listed IDs as an allow-list. Do not invent agent IDs. Return the required JSON only.";
-    char *text = NULL;
-    if (err && err_size) err[0] = '\0';
-    if (ask_model_text(rt, system, user, &text, err, err_size) == 0) {
-        json_object *parsed = parse_model_json(text);
-        const char *agent_id = object_string(parsed, "agent_id");
-        const Agent *selected = agent_find(rt, agent_id);
-        if (parsed) json_object_put(parsed);
-        free(text);
-        if (selected) return selected;
-        if (err && err_size) (void)snprintf(err, err_size, "decision model returned an unknown or invalid agent ID");
-    }
-    /* Routing is advisory; the deterministic selector is the safe fallback. */
-    fprintf(stderr, "decision model routing failed; using deterministic fallback: %s\n",
-            err && err_size && err[0] ? err : "invalid routing response");
-    return agent_choose(rt, task, NULL);
-}
-
 static bool error_is_timeout(const char *error) {
     static const char *const timeout_terms[] = {"timeout", "timed out", "first-token", "first token", "idle timeout", "stalled"};
     if (!error) return false;
@@ -530,10 +498,10 @@ void orchestrator_diagnose_failure(Runtime *rt, const char *task_id, const char 
         default_category = "http_transport";
         default_cause = "Model endpoint or transport returned an error.";
         default_action = "Inspect endpoint path, HTTP status, network connectivity, and the endpoint server log.";
-    } else if (strcasestr(error, "tool") || strcasestr(error, "MCP")) {
-        default_category = "tool_failure";
-        default_cause = "A tool invocation or MCP request failed.";
-        default_action = "Inspect the exact tool error and validate server readiness, permissions, and input schema.";
+    } else if (strcasestr(error, "function") || strcasestr(error, "MCP")) {
+        default_category = "mcp_failure";
+        default_cause = "An MCP request failed.";
+        default_action = "Inspect the exact call error and validate server readiness, permissions, and input schema.";
     }
     size_t log_count = 0;
     json_object *logs = diagnostic_log_excerpt(rt, task_id, &log_count);
@@ -542,7 +510,7 @@ void orchestrator_diagnose_failure(Runtime *rt, const char *task_id, const char 
     const char *task_text = object_string(request, "task");
     char user[14000];
     (void)snprintf(user, sizeof(user),
-        "Problem classification for ASGEND task %.120s.\nTask: %.2200s\nError: %.2000s\nRecent sanitized task event log (%zu events, no tool arguments or assistant output included): %.7200s\n"
+        "Problem classification for ASGEND task %.120s.\nTask: %.2200s\nError: %.2000s\nRecent sanitized task event log (%zu events, no call arguments or assistant output included): %.7200s\n"
         "Return only JSON: {\"category\":string,\"likely_cause\":string,\"recommended_action\":string,\"severity\":\"low|medium|high\"}.",
         task_id, task_text ? task_text : (request_json ? request_json : "(not available)"), error, log_count, logs_json ? logs_json : "[]");
     if (request) json_object_put(request);
@@ -593,51 +561,6 @@ void orchestrator_diagnose_failure(Runtime *rt, const char *task_id, const char 
             "decision_model", timeout ? "Timeout diagnostics completed using recent task logs." : "Failure classified using recent task logs.", payload);
         json_object_put(payload);
     }
-}
-
-static void classify_task_tier(const char *task, char *tier, size_t tier_size,
-                               char *rationale, size_t rationale_size) {
-    const char *text = task ? task : "";
-    size_t length = strlen(text);
-    size_t newlines = 0;
-    for (const char *p = text; *p; ++p) if (*p == '\n') ++newlines;
-    bool summary = strcasestr(text, "summarize") || strcasestr(text, "summarise") ||
-                   strcasestr(text, "summary") || strcasestr(text, "extract") ||
-                   strcasestr(text, "key points") || strcasestr(text, "transcript") ||
-                   strcasestr(text, "long context");
-    bool high = strcasestr(text, "architecture") || strcasestr(text, "plan") ||
-                strcasestr(text, "design") || strcasestr(text, "ambiguous") ||
-                strcasestr(text, "calculate") || strcasestr(text, "compute") ||
-                strcasestr(text, "equation") || strcasestr(text, "prove") ||
-                strcasestr(text, "strategy") || strcasestr(text, "compare") ||
-                strcasestr(text, "evaluate") || strcasestr(text, "analyze") ||
-                strcasestr(text, "analyse") || strcasestr(text, "decompose") ||
-                strcasestr(text, "multi-step") || strcasestr(text, "trade-off") ||
-                strcasestr(text, "tradeoff") || strcasestr(text, "investigate") ||
-                strcasestr(text, "research");
-    bool implementation = strcasestr(text, "implement") || strcasestr(text, "write") ||
-                          strcasestr(text, "fix") || strcasestr(text, "debug") ||
-                          strcasestr(text, "bug") || strcasestr(text, "test") ||
-                          strcasestr(text, "create") || strcasestr(text, "build") ||
-                          strcasestr(text, "modify") || strcasestr(text, "patch") ||
-                          strcasestr(text, "refactor") || strcasestr(text, "code");
-    const char *selected = "fast";
-    const char *why = "Simple request with low structural complexity; avoid a large analysis model.";
-    if ((summary && length >= 1200) || length >= 12000) {
-        selected = "ultra-fast";
-        why = "Long-context summarization or extraction favors the ultra-fast tier.";
-    } else if (high || length >= 700 || newlines >= 4) {
-        selected = "high";
-        why = "Planning, ambiguity, quantitative reasoning, or a structurally complex task warrants the high tier.";
-    } else if (summary) {
-        selected = "ultra-fast";
-        why = "Summarization or extraction is best served by the ultra-fast tier.";
-    } else if (implementation || length >= 140 || newlines >= 2) {
-        selected = "medium";
-        why = "Implementation or moderate task detail warrants the medium tier.";
-    }
-    if (tier && tier_size) (void)snprintf(tier, tier_size, "%s", selected);
-    if (rationale && rationale_size) (void)snprintf(rationale, rationale_size, "%s", why);
 }
 
 static json_object *run_decomposition(Runtime *rt, const char *task, const char *analysis_model_id,
@@ -766,9 +689,11 @@ typedef struct {
     json_object *pending_question;
     json_object *formalized, *agent_results, *result;
     const char *task;
-    const char *requested_agent;
     const char *session_id;
-    const Agent *primary;
+    TaskClass task_class;
+    json_object *classification;   /* classify_task record */
+    json_object *profile;          /* flexible agent profile record */
+    Agent *agent;                  /* assembled from the profile (heap: large) */
     char workspace[AO_MAX_PATH];
     bool has_workspace;
     size_t answer_count;
@@ -778,8 +703,9 @@ typedef struct {
 static void task_run_free(TaskRun *run) {
     json_object *owned[] = {run->request, run->resume_checkpoint, run->stage1, run->stage2, run->stage3,
                             run->stage2_steps, run->stage3_review, run->final_steps, run->pending_question,
-                            run->formalized, run->agent_results, run->result};
+                            run->formalized, run->agent_results, run->result, run->classification, run->profile};
     for (size_t i = 0; i < sizeof(owned) / sizeof(owned[0]); ++i) json_object_put(owned[i]);
+    free(run->agent);
 }
 
 static void task_event(TaskRun *run, const char *type, const char *actor, const char *message, json_object *payload) {
@@ -839,7 +765,6 @@ static int task_run_prepare(TaskRun *run, const char *request_json, char *err, s
         append_error(err, err_size, "request.task must be a string");
         return -1;
     }
-    (void)json_get_string(run->request, "agent", &run->requested_agent);
     (void)json_get_string(run->request, "session_id", &run->session_id);
     if (!run->task || !*run->task) { append_error(err, err_size, "task must not be empty"); return -1; }
     return merge_clarification_answers(run, err, err_size);
@@ -868,8 +793,14 @@ static int task_run_restore_checkpoint(TaskRun *run, char *err, size_t err_size)
 static void task_run_analyze(TaskRun *run, char *err, size_t err_size) {
     Runtime *rt = run->rt;
     task_event(run, "analysis_started", "orchestrator", "Analyzing requirements and preparing the task decomposition.", NULL);
-    char tier[24] = "fast", rationale[256] = "", model_id[AO_MAX_ID] = {0};
-    classify_task_tier(run->task, tier, sizeof(tier), rationale, sizeof(rationale));
+    /* Decomposition and planning are high-tier work (spec §7.3) for medium and
+       high tasks; a low task stays on its own tier. Execution uses the
+       classified tier (profile.c). */
+    char tier[24] = "fast", rationale[512] = "", model_id[AO_MAX_ID] = {0};
+    bool low = strcmp(run->task_class.task_class, "low") == 0;
+    (void)snprintf(tier, sizeof(tier), "%s", low ? run->task_class.tier : "high");
+    (void)snprintf(rationale, sizeof(rationale), "%s", low ? run->task_class.rationale
+                   : "Decomposition and planning use the high tier; execution uses the classified tier.");
     const char *choice = strcmp(tier, "high") == 0 ? models_choose_analysis_model(rt, model_id, sizeof(model_id)) : NULL;
     if (!choice) choice = models_choose_task_model(rt, tier, model_id, sizeof(model_id));
     if (choice && *choice && string_copy(model_id, sizeof(model_id), choice) != 0) model_id[0] = '\0';
@@ -877,11 +808,12 @@ static void task_run_analyze(TaskRun *run, char *err, size_t err_size) {
     json_object *tier_payload = json_object_new_object();
     if (tier_payload) {
         json_object_object_add(tier_payload, "tier", json_object_new_string(tier));
+        json_object_object_add(tier_payload, "execution_tier", json_object_new_string(run->task_class.tier));
         json_object_object_add(tier_payload, "rationale", json_object_new_string(rationale));
         json_object_object_add(tier_payload, "model_id", json_object_new_string(
             choice && *choice ? choice : (choice ? "legacy-local_llm" : "deterministic-fallback")));
         char message[512];
-        (void)snprintf(message, sizeof(message), "Selected %s tier before analysis: %s", tier, rationale);
+        (void)snprintf(message, sizeof(message), "Selected %s tier before analysis: %.400s", tier, rationale);
         task_event(run, "task_tier_selected", "orchestrator", message, tier_payload);
         json_object_put(tier_payload);
     }
@@ -953,7 +885,8 @@ static int task_run_build_result(TaskRun *run, char *err, size_t err_size) {
     json_object_object_add(decomposition, "review_score", json_object_new_int(json_object_get_int(json_object_object_get(run->stage3_review, "score"))));
     json_object_object_add(run->result, "task_id", json_object_new_string(run->task_id));
     json_object_object_add(run->result, "original_task", json_object_new_string(run->task));
-    json_object_object_add(run->result, "selected_agent", json_object_new_string(run->primary->id));
+    json_object_object_add(run->result, "classification", json_object_get(run->classification));
+    json_object_object_add(run->result, "profile", json_object_get(run->profile));
     json_object_object_add(run->result, "decomposition", decomposition);
     json_object_object_add(run->result, "formalization", json_object_get(run->formalized));
     json_object_object_add(run->result, "agent_results", json_object_get(run->agent_results));
@@ -980,7 +913,8 @@ static void task_run_checkpoint_question(TaskRun *run, size_t step_index, json_o
         };
         for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i)
             json_object_object_add(checkpoint, parts[i].key, json_object_get(parts[i].value));
-        json_object_object_add(checkpoint, "primary_agent_id", json_object_new_string(run->primary->id));
+        json_object_object_add(checkpoint, "classification", json_object_get(run->classification));
+        json_object_object_add(checkpoint, "profile", json_object_get(run->profile));
         json_object_object_add(checkpoint, "next_step_index", json_object_new_int64((int64_t)step_index));
         json_object_object_add(run->result, "checkpoint", checkpoint);
     }
@@ -1026,36 +960,25 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
     (void)snprintf(message, sizeof(message), "Preparing subtask %zu/%zu: %s", index + 1, step_count, title ? title : "untitled");
     task_event(run, "subtask_started", "orchestrator", message, step);
 
-    /* The task is routed once; every step uses the same execution profile
-       with step-specific resources selected locally. */
-    Agent agent;
-    json_object *selection = NULL;
-    char resource_err[1024] = {0}, query[8192];
-    (void)snprintf(query, sizeof(query), "%.3000s\nSubtask: %.2500s\nAcceptance criteria: %.1500s", run->task, instruction, criteria);
-    if (resources_prepare_agent(rt, query, run->task_id, run->primary, &agent, &selection, resource_err, sizeof(resource_err)) != 0) {
-        append_error(err, err_size, resource_err[0] ? resource_err : "resource selection failed");
-        return STEP_FAILED;
-    }
-    task_event(run, "resources_selected", "orchestrator", "Dynamic skills, instructions, tools and knowledge were selected for this task.", selection);
-
+    /* Every step runs on the flexible agent assembled for this task.
+       Per-subtask profiles come with the formalization loop (phase 4). */
+    const Agent *agent = run->agent;
     char subtask_id[32];
     (void)snprintf(subtask_id, sizeof(subtask_id), "step-%zu", index + 1);
     json_object *item = json_object_new_object();
     if (!item) {
-        json_object_put(selection);
         append_error(err, err_size, "out of memory creating formalized subtask");
         return STEP_FAILED;
     }
-    json_object *skills = json_object_new_array(), *tools = json_object_new_array();
-    for (size_t j = 0; j < agent.skill_count; ++j) json_object_array_add(skills, json_object_new_string(agent.skills[j]));
-    for (size_t j = 0; j < agent.tool_count; ++j) json_object_array_add(tools, json_object_new_string(agent.tools[j]));
+    json_object *skills = json_object_new_array(), *capabilities = json_object_new_array();
+    for (size_t j = 0; j < agent->skill_count; ++j) json_object_array_add(skills, json_object_new_string(agent->skills[j]));
+    for (size_t j = 0; j < agent->capability_count; ++j) json_object_array_add(capabilities, json_object_new_string(agent->capabilities[j]));
     json_object_object_add(item, "subtask_id", json_object_new_string(subtask_id));
     json_object_object_add(item, "title", json_object_new_string(title ? title : "Untitled step"));
-    json_object_object_add(item, "agent_id", json_object_new_string(agent.id));
-    json_object_object_add(item, "system_prompt_source", json_object_new_string(run->primary->id));
+    json_object_object_add(item, "agent_id", json_object_new_string(agent->id));
+    json_object_object_add(item, "model_id", json_object_new_string(agent->model_id));
     json_object_object_add(item, "skills", skills);
-    json_object_object_add(item, "allowed_tools", tools);
-    json_object_object_add(item, "resource_selection", selection ? selection : json_object_new_object());
+    json_object_object_add(item, "capabilities", capabilities);
     json_object_object_add(item, "acceptance_criteria", json_object_new_string(criteria));
     json_object_object_add(item, "instruction", json_object_new_string(instruction));
     /* A resumed checkpoint already contains the formalized waiting step. */
@@ -1072,14 +995,14 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
 
     (void)snprintf(message, sizeof(message), "Started execution step '%s'.", title ? title : "untitled");
     task_event(run, "agent_started", "model", message, NULL);
-    const char *model_id = agent.model_id[0] ? agent.model_id : rt->config.default_model_id;
+    const char *model_id = agent->model_id[0] ? agent->model_id : rt->config.default_model_id;
     if (model_id && *model_id) {
         (void)snprintf(message, sizeof(message), "Model '%s' selected; resource admission checks run before launch.", model_id);
         task_event(run, "model_selected", "orchestrator", message, NULL);
     }
     char *output = NULL, agent_err[1024] = {0};
     bool model_used = false;
-    int agent_rc = agent_execute(rt, &agent, run->task_id, run->session_id, run->task, full_instruction,
+    int agent_rc = agent_execute(rt, agent, run->task_id, run->session_id, run->task, full_instruction,
                                  &output, &model_used, agent_err, sizeof(agent_err));
     if (model_id && *model_id) stop_task_model_if_managed(rt, model_id, false, run->task_id, "agent subtask");
 
@@ -1098,11 +1021,49 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
         *model_used_out = model_used;
         (void)snprintf(message, sizeof(message), "Execution step '%s' completed.", title ? title : "untitled");
         task_event(run, "agent_completed", "model", message, NULL);
-        json_object *agent_result = agent_result_json(subtask_id, run->primary->id, model_used, output);
+        json_object *agent_result = agent_result_json(subtask_id, run->agent->id, model_used, output);
         if (agent_result) json_object_array_add(run->agent_results, agent_result);
     }
     free(output);
     return outcome;
+}
+
+/* Classify the task and assemble the flexible agent (spec §4.2, §4.3, §6).
+   A resumed task reuses the saved classification and profile. */
+static int task_run_profile(TaskRun *run, char *err, size_t err_size) {
+    run->agent = calloc(1, sizeof(*run->agent));
+    if (!run->agent) { append_error(err, err_size, "out of memory creating the agent"); return -1; }
+    json_object *saved_profile = object_ref(run->resume_checkpoint, "profile");
+    json_object *saved_class = object_ref(run->resume_checkpoint, "classification");
+    if (saved_profile && saved_class) {
+        run->profile = saved_profile;
+        run->classification = saved_class;
+        classify_heuristic(run->task, &run->task_class);
+        const char *keys[] = {"class", "type", "tier"};
+        char *fields[] = {run->task_class.task_class, run->task_class.task_type, run->task_class.tier};
+        const size_t sizes[] = {sizeof(run->task_class.task_class), sizeof(run->task_class.task_type), sizeof(run->task_class.tier)};
+        for (size_t i = 0; i < 3; ++i) {
+            const char *value = object_string(saved_class, keys[i]);
+            if (value) (void)snprintf(fields[i], sizes[i], "%s", value);
+        }
+        return profile_restore(run->rt, run->profile, run->agent, err, err_size);
+    }
+    json_object_put(saved_profile);
+    json_object_put(saved_class);
+
+    run->classification = classify_task(run->rt, run->task, &run->task_class);
+    char message[256];
+    (void)snprintf(message, sizeof(message), "Task classified: class %s, type %s, %s tier.",
+                   run->task_class.task_class, run->task_class.task_type, run->task_class.tier);
+    task_event(run, "task_classified", "orchestrator", message, run->classification);
+
+    if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
+    run->profile = profile_build(run->rt, run->task_id, run->task, &run->task_class, run->agent, err, err_size);
+    if (!run->profile) return -1;
+    if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
+    task_event(run, "profile_selected", "orchestrator",
+               "Flexible agent assembled from four parallel selections: skills, system prompts, MCP and knowledge.", run->profile);
+    return 0;
 }
 
 int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_json,
@@ -1125,10 +1086,7 @@ int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_j
         task_event(&run, "resource_snapshot", "orchestrator", "Captured available RAM/VRAM and currently running model processes.", snapshot);
         json_object_put(snapshot);
     }
-    run.primary = run.resume_checkpoint ? agent_find(rt, object_string(run.resume_checkpoint, "primary_agent_id")) : NULL;
-    if (!run.primary) run.primary = decision_model_choose(rt, run.task, run.requested_agent, err, err_size);
-    if (!run.primary) { append_error(err, err_size, "no configured agents available"); goto done; }
-    task_event(&run, "agent_selected", "orchestrator", "Task-level routing completed; one execution profile will be used for every step.", NULL);
+    if (task_run_profile(&run, err, err_size) != 0) goto done;
     if (run.session_id && *run.session_id) (void)db_append_session_message(rt, run.session_id, task_id, "user", run.task);
 
     if (run.resume_checkpoint) {
@@ -1163,8 +1121,21 @@ int orchestrator_execute(Runtime *rt, const char *task_id, const char *request_j
         ? "The task stages ran through the configured model; decomposition stages are marked individually as model-assisted when their structured responses were valid."
         : "The deterministic fallback decomposition ran, but no model-backed execution occurred because local_llm.enabled is false."));
     rc = task_run_finish(&run, any_model ? "completed" : "completed_without_model", result_json, status, status_size, err, err_size);
-    if (rc == 0 && run.session_id && *run.session_id)
-        (void)db_append_session_message(rt, run.session_id, task_id, "assistant", *result_json);
+    if (rc == 0 && run.session_id && *run.session_id) {
+        /* Session history keeps what later turns need: the step results, not the
+           classification, profile and decomposition records of this task. */
+        json_object *compact = json_object_new_object();
+        char *compact_text = NULL;
+        if (compact) {
+            json_object_object_add(compact, "task_id", json_object_new_string(task_id));
+            json_object_object_add(compact, "status", json_object_new_string(status));
+            json_object_object_add(compact, "agent_results", json_object_get(run.agent_results));
+            (void)json_to_string(compact, &compact_text);
+            json_object_put(compact);
+        }
+        (void)db_append_session_message(rt, run.session_id, task_id, "assistant", compact_text ? compact_text : *result_json);
+        free(compact_text);
+    }
 done:
     *success = rc == 0;
     task_run_free(&run);

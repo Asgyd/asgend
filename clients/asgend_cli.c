@@ -553,8 +553,8 @@ static const char *human_key(const char *key) {
         {"constraints", "Ограничения"}, {"issues", "Замечания"}, {"defects", "Недочёты"},
         {"unverified_claims", "Не удалось проверить"}, {"changes", "Изменения"},
         {"score", "Оценка качества"}, {"output", "Результат"}, {"error", "Ошибка"},
-        {"tool", "Инструмент"}, {"skills", "Навыки"}, {"system_prompts", "Инструкции"},
-        {"tools", "Инструменты"}, {"knowledge", "Знания"}, {"model", "Модель"},
+        {"function", "Функция"}, {"skills", "Навыки"}, {"system_prompts", "Системные промпты"},
+        {"mcp", "MCP"}, {"capabilities", "Возможности"}, {"knowledge", "Знания"}, {"model", "Модель"},
         {"title", "Этап"}, {"instruction", "Инструкция"}, {"acceptance_criteria", "Критерии готовности"},
         {"verification", "Проверка"}, {"review", "Ревью"}, {"defects", "Недочёты"},
         {"rationale", "Обоснование"}, {"fallback", "Резервный режим"}
@@ -787,7 +787,7 @@ static CliToolOutputState *cli_tool_state(const char *call_key, const char *stre
     const char *key = call_key ? call_key : "";
     const char *sid = stream_id ? stream_id : "";
     const char *model = model_name && *model_name ? model_name : "Модель";
-    const char *tool = tool_name && *tool_name ? tool_name : "инструмент";
+    const char *tool = tool_name && *tool_name ? tool_name : "функция";
     CliToolOutputState *reusable = NULL;
     for (size_t i = 0; i < CLI_STREAM_STATE_CAPACITY; ++i) {
         CliToolOutputState *state = &cli_tool_outputs[i];
@@ -1912,16 +1912,16 @@ static bool cli_tui_render_event(json_object *event) {
                        exists && delta[0] != '\0', true, true);
         return false;
     }
-    if (strcmp(type, "tool_call_stream_delta") == 0) {
+    if (strcmp(type, "function_call_delta") == 0) {
         const char *call_key = str_get(payload, "call_key", str_get(payload, "stream_id", "active"));
-        const char *name = str_get(payload, "tool_name", "инструмент");
+        const char *name = str_get(payload, "function", "функция");
         const char *model = str_get(payload, "model_name", "Модель");
         const char *argument_delta = str_get(payload, "argument_delta", "");
         const char *phase = str_get(payload, "phase", "writing");
         char key[ASGEND_TUI_KEY_MAX], title[ASGEND_TUI_TITLE_MAX], body[256];
         cli_tui_stream_key(key, sizeof(key), "tool-form", model, call_key);
         (void)snprintf(title, sizeof(title), "%.82s • Tool call ↓ · %.42s", model, name);
-        (void)snprintf(body, sizeof(body), "Формирование вызова инструмента · %s", phase);
+        (void)snprintf(body, sizeof(body), "Формирование вызова функции · %s", phase);
         bool exists = cli_tui_tile_exists(key);
         /* Keep the live tile empty until its first argument fragment, so the
          * actual streamed JSON starts at byte zero rather than after a placeholder. */
@@ -1997,8 +1997,8 @@ static bool cli_tui_render_event(json_object *event) {
         cli_tui_upsert(key, ASGEND_TUI_TILE_CHAT, cli_tui_last_model, content, false, false, true);
         return content && *content;
     }
-    if (strcmp(type, "tool_started") == 0) {
-        const char *tool = str_get(payload, "tool", message[0] ? message : "инструмент");
+    if (strcmp(type, "function_call_started") == 0) {
+        const char *tool = str_get(payload, "function", message[0] ? message : "функция");
         const char *model = str_get(payload, "model_name", cli_tui_last_model);
         const char *call_key = str_get(payload, "call_key", str_get(payload, "stream_id", tool));
         char source_key[ASGEND_TUI_KEY_MAX], key[ASGEND_TUI_KEY_MAX], title[ASGEND_TUI_TITLE_MAX];
@@ -2012,7 +2012,7 @@ static bool cli_tui_render_event(json_object *event) {
             (void)snprintf(tile->key, sizeof(tile->key), "%s", key);
             (void)snprintf(tile->title, sizeof(tile->title), "%.72s • Tool call ↓ %.54s", model, tool);
             free(tile->body);
-            tile->body = strdup("Выполнение инструмента…");
+            tile->body = strdup("Выполнение вызова…");
             tile->streaming = true;
             tile->kind = ASGEND_TUI_TILE_TOOL;
             tile->expanded = true;
@@ -2021,12 +2021,12 @@ static bool cli_tui_render_event(json_object *event) {
         }
         if (!reused)
             cli_tui_upsert(key, ASGEND_TUI_TILE_TOOL, title,
-                           "Выполнение инструмента…", false, true, true);
+                           "Выполнение вызова…", false, true, true);
         else asgend_tui_render(&cli_tui);
         return false;
     }
-    if (strcmp(type, "tool_completed") == 0) {
-        const char *tool = str_get(payload, "tool", "инструмент");
+    if (strcmp(type, "function_call_completed") == 0) {
+        const char *tool = str_get(payload, "function", "функция");
         const char *error = str_get(payload, "error", "");
         const char *output = str_get(payload, "output", "");
         const char *model = str_get(payload, "model_name", cli_tui_last_model);
@@ -2164,10 +2164,10 @@ static bool print_event(json_object *event) {
         fflush(stdout);
         return false;
     }
-    if (strcmp(type, "tool_call_stream_delta") == 0) {
+    if (strcmp(type, "function_call_delta") == 0) {
         const char *key = str_get(payload, "call_key", "");
         const char *stream_id = str_get(payload, "stream_id", "");
-        const char *name = str_get(payload, "tool_name", "инструмент");
+        const char *name = str_get(payload, "function", "функция");
         const char *model = str_get(payload, "model_name", "Модель");
         const char *argument_delta = str_get(payload, "argument_delta", "");
         CliToolOutputState *state = cli_tool_state(key, stream_id, model, name, true);
@@ -2178,11 +2178,11 @@ static bool print_event(json_object *event) {
             !state->header_printed) {
             /* header_printed is stored on first sight of this call, not per delta. */
             state->header_printed = true;
-            printf("\n%s • Tool call ↓ · %s\n", model, name[0] ? name : "инструмент");
+            printf("\n%s • Вызов функции ↓ · %s\n", model, name[0] ? name : "функция");
         }
         if (argument_delta[0]) {
             /* Label each fragment so interleaved calls from parallel models remain distinct. */
-            printf("  [%s · %s] ", model, name[0] ? name : "инструмент");
+            printf("  [%s · %s] ", model, name[0] ? name : "функция");
             cli_stream_column = 0;
             cli_write_stream_delta(argument_delta);
             putchar('\n');
@@ -2253,12 +2253,12 @@ static bool print_event(json_object *event) {
         puts("\n  ? Уточнение от агента: оркестратор ждёт ответа на уточняющий вопрос.");
         return false;
     }
-    if (strcmp(type, "tool_started") == 0) {
-        printf("\n  ↳ Инструмент: %s\n", message[0] ? message : "выполняется вызов");
+    if (strcmp(type, "function_call_started") == 0) {
+        printf("\n  ↳ Функция: %s\n", message[0] ? message : "выполняется вызов");
         return false;
     }
-    if (strcmp(type, "tool_completed") == 0) {
-        const char *tool = str_get(payload, "tool", "инструмент");
+    if (strcmp(type, "function_call_completed") == 0) {
+        const char *tool = str_get(payload, "function", "функция");
         const char *error = str_get(payload, "error", "");
         const char *output = str_get(payload, "output", "");
         const char *call_key = str_get(payload, "call_key", "");
@@ -2268,11 +2268,11 @@ static bool print_event(json_object *event) {
         if (tool_state) cli_tool_finish_state(tool_state, error[0] != '\0');
         printf("  ✓ %s: %s\n", tool, error[0] ? error : "готово");
         if (error[0]) print_readable_text(error, NULL, 1);
-        else if (output[0]) print_readable_text(output, "Результат инструмента", 1);
+        else if (output[0]) print_readable_text(output, "Результат вызова", 1);
         return false;
     }
     if (strcmp(type, "resources_selected") == 0) {
-        printf("  ◦ %s · подобраны навыки, инструкции, инструменты и знания\n", event_title(type));
+        printf("  ◦ %s · собран профиль агента: навыки, промпты, MCP и знания\n", event_title(type));
         return false;
     }
     printf("  ◦ %s", event_title(type));
@@ -2622,7 +2622,7 @@ static int cli_tui_follow_task_async(const Client *client, const char *task_id) 
             const char *type = str_get(event, "type", "");
             json_object *payload = obj_get(event, "payload");
             if (strstr(type, "file") || strstr(type, "workspace") || strstr(type, "artifact") ||
-                strcmp(type, "tool_completed") == 0) refresh_files = true;
+                strcmp(type, "function_call_completed") == 0) refresh_files = true;
             if (!question.payload && (strcmp(type, "question") == 0 || strcmp(type, "agent_question") == 0 ||
                 strcmp(type, "orchestrator_waiting_input") == 0) && cli_tui_question_is_valid(payload))
                 cli_tui_question_set(&question, payload);
@@ -2796,7 +2796,7 @@ static int follow_task(const Client *client, const char *task_id) {
                     if (event_id > last_event_id) last_event_id = event_id;
                     if (print_event(event)) saw_assistant_message = true;
                     const char *type = str_get(event, "type", "");
-                    if (strstr(type, "file") || strstr(type, "workspace") || strstr(type, "artifact") || strcmp(type, "tool_completed") == 0)
+                    if (strstr(type, "file") || strstr(type, "workspace") || strstr(type, "artifact") || strcmp(type, "function_call_completed") == 0)
                         refresh_files = true;
                     if ((strcmp(type, "question") == 0 || strcmp(type, "agent_question") == 0 || strcmp(type, "orchestrator_waiting_input") == 0) && obj_get(event, "payload")) {
                         json_object *payload = obj_get(event, "payload");

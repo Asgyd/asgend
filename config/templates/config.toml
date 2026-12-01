@@ -23,12 +23,11 @@ priority_aging_seconds = 300
 
 [paths]
 models_config = "nodes/models.toml"
-agents_dir = "agents"
 skills_dir = "skills"
 system_prompts_dir = "system_prompts"
 knowledge_dir = "knowledge"
 instructions_dir = "instructions"
-tools_dir = "mcp"               # MCP server descriptions (D-009)
+mcp_dir = "mcp"                 # descriptions of MCP servers for select_mcp.md
 asgend_home = "state"
 
 [ui]
@@ -37,6 +36,11 @@ port = 8766
 auth_token = ""                 # separate admin secret: `openssl rand -hex 32`
 directory = "ui"
 mode = "normal"                 # "normal" | "debug" (orchestrator events visible)
+
+[orchestrator]                  # classification and flexible-agent profile (spec §4)
+selection_retries = 2           # extra decision-model attempts after an invalid JSON answer
+catalog_max_files = 48          # larger catalogs are preselected by BM25 for {{FILES}}
+preview_lines = 12              # lines of each file shown to the decision model
 
 [memory]                        # model memory planner; reloaded on SIGHUP
 reserve_mb = -1                 # OS reserve; -1 = automatic (12.5% of RAM, 768..4096 MB)

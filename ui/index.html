@@ -90,7 +90,6 @@
             <form id="quickTaskForm" class="composer">
               <textarea id="quickTaskText" rows="3" maxlength="100000" placeholder="Опишите задачу…" aria-label="Описание новой задачи"></textarea>
               <div class="composer-bar">
-                <select id="quickAgent" class="ghost-select" aria-label="Агент"><option value="">Автовыбор агента</option></select>
                 <button type="submit" id="quickTaskSubmit" class="send" aria-label="Отправить">
                   <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg></button>
               </div>
@@ -182,7 +181,6 @@
             <select id="priority" class="ghost-select" aria-label="Приоритет">
               <option value="0">Приоритет 0</option><option value="1">Приоритет 1</option><option value="2">Приоритет 2</option><option value="3">Приоритет 3</option><option value="4">Приоритет 4</option><option value="5" selected>Приоритет 5</option><option value="6">Приоритет 6</option><option value="7">Приоритет 7</option><option value="8">Приоритет 8</option><option value="9">Приоритет 9</option>
             </select>
-            <select id="agentSelect" class="ghost-select" aria-label="Агент"><option value="">Автовыбор агента</option></select>
             <span id="submitMessage" class="muted small" role="status"></span>
             <button id="submitButton" type="submit" class="send" aria-label="Отправить в очередь">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg></button>
@@ -277,7 +275,6 @@
           <nav class="settings-nav" aria-label="Разделы настроек">
             <button type="button" class="active" data-settings-target="models">Модели</button>
             <button type="button" data-settings-target="nodes">Узлы</button>
-            <button type="button" data-settings-target="agents">Агенты</button>
             <button type="button" data-settings-target="json">JSON</button>
             <button type="button" data-settings-target="resources">Ресурсы</button>
           </nav>
@@ -297,29 +294,9 @@
               <div id="nodesList" class="rows"></div>
             </div>
 
-            <div class="settings-view" id="settings-agents">
-              <div class="section-head"><p class="muted small">Профили хранятся в <code>config/agents/&lt;id&gt;.json</code>.</p><button type="button" id="addAgent" class="btn">Добавить профиль</button></div>
-              <div class="agents">
-                <div id="agentsList" class="list"></div>
-                <form id="agentForm" class="form hidden">
-                  <label>ID<input id="agentId" readonly></label>
-                  <label>Название<input id="agentName" maxlength="200"></label>
-                  <label>Описание<input id="agentDescription" maxlength="2000"></label>
-                  <label>Модель<select id="agentModel"></select></label>
-                  <label>System prompt<textarea id="agentPrompt" rows="8"></textarea></label>
-                  <div class="two">
-                    <label>Инструменты, по одному на строку<textarea id="agentTools" rows="5" spellcheck="false"></textarea></label>
-                    <label>Skills, по одному на строку<textarea id="agentSkills" rows="5" spellcheck="false"></textarea></label>
-                  </div>
-                  <div><button type="button" id="removeAgent" class="text-btn danger">Удалить профиль</button></div>
-                </form>
-              </div>
-            </div>
-
             <div class="settings-view" id="settings-json">
               <label class="code-label">config.json<textarea id="mainConfigEditor" class="code" spellcheck="false"></textarea></label>
               <label class="code-label">models.json<textarea id="modelsConfigEditor" class="code" spellcheck="false"></textarea></label>
-              <label class="code-label">agents/*.json<textarea id="agentsConfigEditor" class="code" spellcheck="false"></textarea></label>
             </div>
 
             <div class="settings-view" id="settings-resources">

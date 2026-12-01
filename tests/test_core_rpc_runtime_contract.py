@@ -123,10 +123,9 @@ def run_contracts(port: int) -> None:
     require(isinstance(health.get("draining"), bool), "health.draining must be boolean", health)
     require(isinstance(health.get("unix_socket_enabled"), bool) and isinstance(health.get("ui_enabled"), bool), "health listener flags must be boolean", health)
 
-    agents = rpc({"op": "list_agents"})
-    expect_ok(agents, "list_agents")
-    require(isinstance(agents.get("agents"), list), "list_agents.agents must be an array", agents)
-    require(all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in agents["agents"]), "agent rows must expose string IDs", agents)
+    # Agents are assembled per task (spec §6): the agent listing no longer exists.
+    gone = rpc({"op": "list_agents"})
+    require(gone.get("ok") is False and "unsupported op" in gone.get("error", ""), "list_agents must be rejected", gone)
 
     tasks = rpc({"op": "list_tasks", "limit": 10})
     expect_ok(tasks, "list_tasks")
@@ -140,7 +139,7 @@ def run_contracts(port: int) -> None:
     config = rpc({"op": "config_get"})
     expect_ok(config, "config_get")
     require(isinstance(config.get("main"), dict) and isinstance(config.get("models"), dict), "config_get.main/models must be objects", config)
-    require(isinstance(config.get("agents"), list) and isinstance(config.get("restart_required"), bool), "config_get agents/restart_required shape mismatch", config)
+    require("agents" not in config and isinstance(config.get("restart_required"), bool), "config_get shape mismatch", config)
 
     models = rpc({"op": "models"})
     expect_ok(models, "models")
@@ -149,7 +148,9 @@ def run_contracts(port: int) -> None:
     resources = rpc({"op": "resources"})
     expect_ok(resources, "resources")
     require(isinstance(resources.get("directories"), dict) and isinstance(resources.get("files"), dict), "resources directories/files must be objects", resources)
-    require(isinstance(resources.get("decision_model_id"), str) and isinstance(resources.get("classification_parallel"), bool), "resources metadata shape mismatch", resources)
+    require(isinstance(resources.get("decision_model_id"), str) and resources.get("selection") in ("decision_model_parallel", "local_bm25")
+            and isinstance(resources.get("decision_model_available"), bool), "resources metadata shape mismatch", resources)
+    require(set(resources["files"]) >= {"skills", "system_prompts", "mcp", "knowledge", "task_types"}, "resources catalogs", resources)
 
     mcp = rpc({"op": "mcp_status"})
     expect_ok(mcp, "mcp_status")

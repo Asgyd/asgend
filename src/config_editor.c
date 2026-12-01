@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CONFIG_STAGE_MAX (AO_MAX_AGENTS + 2)
+#define CONFIG_STAGE_MAX 2
 
 static pthread_mutex_t config_editor_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -35,23 +35,7 @@ static json_object *get_array(json_object *obj, const char *key) {
            json_object_get_type(value) == json_type_array ? value : NULL;
 }
 
-static const char *get_string(json_object *obj, const char *key) {
-    const char *value = NULL;
-    return json_get_string(obj, key, &value) == 0 ? value : NULL;
-}
 
-static bool legacy_fixed_role_id(const char *id) {
-    return id && (strcasecmp(id, "coder") == 0 || strcasecmp(id, "planner") == 0 ||
-                  strcasecmp(id, "reviewer") == 0);
-}
-
-static bool valid_id(const char *id) {
-    if (!id || !*id || strlen(id) >= AO_MAX_ID) return false;
-    for (const unsigned char *p = (const unsigned char *)id; *p; ++p)
-        if (!( (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-               (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) return false;
-    return true;
-}
 
 static int compare_paths(const void *a, const void *b) {
     const char *pa = (const char *)a;
@@ -61,19 +45,10 @@ static int compare_paths(const void *a, const void *b) {
 
 uint64_t config_editor_fingerprint(Runtime *rt) {
     if (!rt || !rt->config.main_config_path[0]) return 0;
-    char paths[AO_MAX_AGENTS + 2][AO_MAX_PATH];
+    char paths[2][AO_MAX_PATH];
     size_t count = 0;
     (void)snprintf(paths[count++], AO_MAX_PATH, "%s", rt->config.main_config_path);
     if (rt->config.models_config_path[0]) (void)snprintf(paths[count++], AO_MAX_PATH, "%s", rt->config.models_config_path);
-    DIR *dir = opendir(rt->config.agents_dir);
-    if (!dir) return 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        size_t n = strlen(entry->d_name);
-        if (n < 6 || strcmp(entry->d_name + n - 5, ".json") != 0 || count >= AO_MAX_AGENTS + 2) continue;
-        if (snprintf(paths[count], AO_MAX_PATH, "%s/%s", rt->config.agents_dir, entry->d_name) < (int)AO_MAX_PATH) count++;
-    }
-    closedir(dir);
     qsort(paths, count, sizeof(paths[0]), compare_paths);
     uint64_t hash = UINT64_C(1469598103934665603);
     for (size_t i = 0; i < count; ++i) {
@@ -147,41 +122,6 @@ static int commit_stages(StagedFile *stages, size_t count, char *err, size_t err
     return 0;
 }
 
-static json_object *agents_read_json(Runtime *rt, char *err, size_t err_size) {
-    json_object *array = json_object_new_array();
-    if (!array) { set_error(err, err_size, "out of memory reading agents"); return NULL; }
-    DIR *dir = opendir(rt->config.agents_dir);
-    if (!dir) {
-        if (err && err_size) snprintf(err, err_size, "cannot open agents directory: %s", strerror(errno));
-        json_object_put(array); return NULL;
-    }
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        size_t n = strlen(entry->d_name);
-        if (n < 6 || strcmp(entry->d_name + n - 5, ".json") != 0) continue;
-        char path[AO_MAX_PATH];
-        if (snprintf(path, sizeof(path), "%s/%s", rt->config.agents_dir, entry->d_name) >= (int)sizeof(path)) continue;
-        struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 128 * 1024) continue;
-        json_object *agent = json_object_from_file(path);
-        if (!agent || json_object_get_type(agent) != json_type_object) {
-            if (agent) json_object_put(agent);
-            closedir(dir); json_object_put(array);
-            if (err && err_size) snprintf(err, err_size, "invalid agent JSON on disk: %s", entry->d_name);
-            return NULL;
-        }
-        const char *agent_id = get_string(agent, "id");
-        if (legacy_fixed_role_id(agent_id)) {
-            /* Hide legacy fixed roles from clients; a subsequent save removes these files. */
-            json_object_put(agent);
-            continue;
-        }
-        json_object_array_add(array, agent);
-    }
-    closedir(dir);
-    return array;
-}
-
 static json_object *config_editor_get_unlocked(Runtime *rt, char *err, size_t err_size) {
     if (!rt) { set_error(err, err_size, "runtime is required"); return NULL; }
     json_object *main = config_document_read(rt->config.main_config_path, NULL, 0);
@@ -205,76 +145,19 @@ static json_object *config_editor_get_unlocked(Runtime *rt, char *err, size_t er
         json_object_object_add(models, "models", json_object_new_array());
         json_object_object_add(models, "decision_models", json_object_new_array());
     }
-    json_object *agents = agents_read_json(rt, err, err_size);
-    if (!agents) { json_object_put(main); json_object_put(models); return NULL; }
     json_object *result = json_object_new_object();
-    if (!result) { json_object_put(main); json_object_put(models); json_object_put(agents); set_error(err, err_size, "out of memory creating config response"); return NULL; }
+    if (!result) { json_object_put(main); json_object_put(models); set_error(err, err_size, "out of memory creating config response"); return NULL; }
     json_object_object_add(result, "ok", json_object_new_boolean(true));
     json_object_object_add(result, "main", main);
     json_object_object_add(result, "models", models);
-    json_object_object_add(result, "agents", agents);
     uint64_t current_fingerprint = config_editor_fingerprint(rt);
     bool restart_required = rt->active_config_fingerprint == 0 || current_fingerprint == 0 || current_fingerprint != rt->active_config_fingerprint;
     json_object_object_add(result, "restart_required", json_object_new_boolean(restart_required));
     return result;
 }
 
-static int validate_agents(json_object *agents, char *err, size_t err_size) {
-    if (!agents || json_object_get_type(agents) != json_type_array || json_object_array_length(agents) == 0 ||
-        json_object_array_length(agents) > AO_MAX_AGENTS) {
-        set_error(err, err_size, "agents must be an array with 1..64 entries"); return -1;
-    }
-    for (size_t i = 0; i < json_object_array_length(agents); ++i) {
-        json_object *a = json_object_array_get_idx(agents, i);
-        const char *id = get_string(a, "id");
-        const char *name = get_string(a, "name");
-        if (!a || json_object_get_type(a) != json_type_object || !valid_id(id) || !name || !*name) {
-            set_error(err, err_size, "each execution profile needs a valid id and a non-empty name"); return -1;
-        }
-        if (legacy_fixed_role_id(id)) {
-            set_error(err, err_size, "fixed-role profiles coder/planner/reviewer are obsolete; use a flexible execution profile"); return -1;
-        }
-        for (size_t j = 0; j < i; ++j) {
-            json_object *prev = json_object_array_get_idx(agents, j);
-            const char *prev_id = get_string(prev, "id");
-            if (prev_id && strcmp(id, prev_id) == 0) { if (err && err_size) snprintf(err, err_size, "duplicate agent id '%s'", id); return -1; }
-        }
-        const char *prompt = get_string(a, "system_prompt");
-        if (prompt && strlen(prompt) >= AO_MAX_TEXT) { if (err && err_size) snprintf(err, err_size, "system_prompt for agent '%s' exceeds %d bytes", id, AO_MAX_TEXT - 1); return -1; }
-        const char *array_keys[] = {"tools", "skills"};
-        const size_t limits[] = {AO_MAX_TOOLS, AO_MAX_SKILLS};
-        for (size_t k = 0; k < 2; ++k) {
-            json_object *array = NULL;
-            if (!json_object_object_get_ex(a, array_keys[k], &array)) continue;
-            if (!array || json_object_get_type(array) != json_type_array || json_object_array_length(array) > limits[k]) {
-                if (err && err_size) (void)snprintf(err, err_size, "%s for agent '%s' must be an array within size limits", array_keys[k], id);
-                return -1;
-            }
-            for (size_t j = 0; j < json_object_array_length(array); ++j) {
-                json_object *v = json_object_array_get_idx(array, j);
-                if (!v || json_object_get_type(v) != json_type_string || strlen(json_object_get_string(v)) >= AO_MAX_NAME) {
-                    if (err && err_size) (void)snprintf(err, err_size, "%s values for agent '%s' must be strings shorter than %d bytes", array_keys[k], id, AO_MAX_NAME);
-                    return -1;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-static void build_preview_agents(Runtime *preview, json_object *agents) {
-    preview->agent_count = 0;
-    for (size_t i = 0; i < json_object_array_length(agents) && i < AO_MAX_AGENTS; ++i) {
-        json_object *item = json_object_array_get_idx(agents, i);
-        Agent *a = &preview->agents[preview->agent_count++];
-        const char *id = get_string(item, "id"), *model_id = get_string(item, "model_id");
-        if (id) (void)snprintf(a->id, sizeof(a->id), "%s", id);
-        if (model_id && strlen(model_id) < sizeof(a->model_id)) (void)snprintf(a->model_id, sizeof(a->model_id), "%s", model_id);
-    }
-}
-
 static int validate_model_registry(Runtime *rt, Config *candidate_config, json_object *models,
-                                   json_object *agents, const char *models_stage,
+                                   const char *models_stage,
                                    char *err, size_t err_size) {
     if (!models || json_object_get_type(models) != json_type_object ||
         (get_array(models, "models") == NULL && get_array(models, "decision_models") == NULL)) {
@@ -294,28 +177,17 @@ static int validate_model_registry(Runtime *rt, Config *candidate_config, json_o
         return -1;
     }
     memcpy(preview->config.models_config_path, models_stage, strlen(models_stage) + 1);
-    build_preview_agents(preview, agents);
     int rc = models_load(preview, err, err_size);
     free(preview);
     (void)rt;
     return rc;
 }
 
-static bool id_in_agent_array(json_object *agents, const char *id) {
-    for (size_t i = 0; i < json_object_array_length(agents); ++i) {
-        const char *value = get_string(json_object_array_get_idx(agents, i), "id");
-        if (value && strcmp(value, id) == 0) return true;
-    }
-    return false;
-}
-
 static int config_editor_save_unlocked(Runtime *rt, json_object *body, char *err, size_t err_size) {
     if (!rt || !body || json_object_get_type(body) != json_type_object) { set_error(err, err_size, "request body must be a JSON object"); return -1; }
     if (!rt->config.models_config_path[0]) { set_error(err, err_size, "configuration editor requires paths.models_config to be configured"); return -1; }
     json_object *main = get_object(body, "main"), *models = get_object(body, "models");
-    json_object *agents = get_array(body, "agents");
-    if (!main || !models || !agents) { set_error(err, err_size, "request must contain main object, models object and agents array"); return -1; }
-    if (validate_agents(agents, err, err_size) != 0) return -1;
+    if (!main || !models) { set_error(err, err_size, "request must contain main object and models object"); return -1; }
 
     StagedFile stages[CONFIG_STAGE_MAX]; memset(stages, 0, sizeof(stages));
     size_t staged = 0;
@@ -324,44 +196,15 @@ static int config_editor_save_unlocked(Runtime *rt, json_object *body, char *err
     Config candidate_config;
     if (config_load(&candidate_config, stages[main_stage_i].temporary, err, err_size) != 0) goto fail;
     /* The web editor may change service settings, but configuration locations are pinned to the active config tree. */
-    if (strcmp(candidate_config.agents_dir, rt->config.agents_dir) != 0 ||
-        strcmp(candidate_config.models_config_path, rt->config.models_config_path) != 0) {
-        set_error(err, err_size, "paths.agents_dir and paths.models_config are fixed to keep the UI and on-disk configuration in sync"); goto fail;
+    if (strcmp(candidate_config.models_config_path, rt->config.models_config_path) != 0) {
+        set_error(err, err_size, "paths.models_config is fixed to keep the UI and on-disk configuration in sync"); goto fail;
     }
     if (stage_json(rt->config.models_config_path, models, &stages[staged], err, err_size) != 0) goto fail;
     size_t models_stage_i = staged++;
-    if (validate_model_registry(rt, &candidate_config, models, agents, stages[models_stage_i].temporary, err, err_size) != 0) goto fail;
+    if (validate_model_registry(rt, &candidate_config, models, stages[models_stage_i].temporary, err, err_size) != 0) goto fail;
 
-    for (size_t i = 0; i < json_object_array_length(agents); ++i) {
-        json_object *agent = json_object_array_get_idx(agents, i);
-        const char *id = get_string(agent, "id");
-        char destination[AO_MAX_PATH];
-        if (snprintf(destination, sizeof(destination), "%s/%s.json", rt->config.agents_dir, id) >= (int)sizeof(destination)) {
-            set_error(err, err_size, "agent config path too long"); goto fail;
-        }
-        if (stage_json(destination, agent, &stages[staged], err, err_size) != 0) goto fail;
-        staged++;
-    }
     if (commit_stages(stages, staged, err, err_size) != 0) goto fail;
 
-    DIR *dir = opendir(rt->config.agents_dir);
-    if (dir) {
-        struct dirent *entry;
-        while ((entry = readdir(dir)) != NULL) {
-            size_t n = strlen(entry->d_name);
-            if (n < 6 || strcmp(entry->d_name + n - 5, ".json") != 0) continue;
-            char id[AO_MAX_ID]; size_t id_len = n - 5;
-            if (id_len == 0 || id_len >= sizeof(id)) continue;
-            memcpy(id, entry->d_name, id_len); id[id_len] = '\0';
-            /* Legacy fixed-role profiles are intentionally hidden from config_get.
-               Never delete a file merely because it is omitted from that response. */
-            if (valid_id(id) && !legacy_fixed_role_id(id) && !id_in_agent_array(agents, id)) {
-                char remove_path[AO_MAX_PATH];
-                if (snprintf(remove_path, sizeof(remove_path), "%s/%s", rt->config.agents_dir, entry->d_name) < (int)sizeof(remove_path)) (void)unlink(remove_path);
-            }
-        }
-        closedir(dir);
-    }
     return 0;
 fail:
     cleanup_stages(stages, staged + 1 <= CONFIG_STAGE_MAX ? staged + 1 : staged);
@@ -541,8 +384,7 @@ static int config_editor_update_settings_unlocked(Runtime *rt, json_object *requ
 
     Config candidate_config;
     if (config_load(&candidate_config, candidate_stage.temporary, err, err_size) != 0) goto fail_stages;
-    if (strcmp(candidate_config.agents_dir, rt->config.agents_dir) != 0 ||
-        strcmp(candidate_config.models_config_path, rt->config.models_config_path) != 0 ||
+    if (strcmp(candidate_config.models_config_path, rt->config.models_config_path) != 0 ||
         strcmp(candidate_config.database_path, rt->config.database_path) != 0) {
         set_error(err, err_size, "paths and database location are fixed through the settings update endpoint");
         goto fail_stages;

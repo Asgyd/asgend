@@ -13,7 +13,7 @@
  *   6. Workspace files: browser and editor with unsaved-changes guard
  *   7. Plan: To-do and goals
  *   8. Cowork voice gateway
- *   9. Settings: models, nodes, agents, JSON, resources
+ *   9. Settings: models, nodes, JSON, resources
  *  10. Boot and polling
  */
 
@@ -120,8 +120,8 @@ function markdownHtml(raw) {
 const KEY_LABELS = {
   content: 'Сообщение', summary: 'Итог', answer: 'Ответ', question: 'Вопрос', status: 'Статус', reason: 'Причина',
   assumptions: 'Допущения', constraints: 'Ограничения', issues: 'Замечания', changes: 'Изменения', score: 'Оценка',
-  output: 'Результат', error: 'Ошибка', tool: 'Инструмент', skills: 'Навыки', system_prompts: 'Инструкции',
-  tools: 'Инструменты', knowledge: 'Знания', model: 'Модель', title: 'Этап', acceptance_criteria: 'Критерии готовности',
+  output: 'Результат', error: 'Ошибка', function: 'Функция', skills: 'Навыки', system_prompts: 'Системные промпты',
+  mcp: 'MCP', capabilities: 'Возможности', knowledge: 'Знания', model: 'Модель', title: 'Этап', acceptance_criteria: 'Критерии готовности',
   instruction: 'Инструкция', risk: 'Риск', category: 'Категория', likely_cause: 'Вероятная причина',
   recommended_action: 'Рекомендация', elapsed_ms: 'Время, мс'
 };
@@ -256,7 +256,6 @@ function setTheme(theme) {
 /* ===================================================================== */
 const state = {
   tasks: [],
-  agents: [],
   taskId: null,
   task: null,
   // chat stream
@@ -288,17 +287,6 @@ async function loadHealth() {
   $('m-completed').textContent = (counts.completed || 0) + (counts.completed_without_model || 0);
   $('m-failed').textContent = counts.failed || 0;
   $('m-workers').textContent = data.workers ?? '—';
-}
-
-async function loadAgents() {
-  const data = await api('/api/agents');
-  state.agents = Array.isArray(data.agents) ? data.agents : [];
-  for (const select of [$('agentSelect'), $('quickAgent')]) {
-    const current = select.value;
-    select.replaceChildren(new Option('Автовыбор агента', ''));
-    for (const a of state.agents) select.appendChild(new Option(a.name || a.id, a.id));
-    select.value = state.agents.some((a) => a.id === current) ? current : '';
-  }
 }
 
 async function loadTasks() {
@@ -351,10 +339,9 @@ async function loadDeadLetters() {
     : '<tr><td class="muted">Нет</td></tr>';
 }
 
-async function submitTask({ task, priority = 5, session, agent }) {
+async function submitTask({ task, priority = 5, session }) {
   const payload = { task, priority, idempotency_key: newId() };
   if (session) payload.session_id = session;
-  if (agent) payload.agent = agent;
   return postJson('/api/tasks', payload);
 }
 
@@ -370,11 +357,11 @@ async function retryTask(id) {
 /* 5. Task chat                                                          */
 /* ===================================================================== */
 const EVENT_TITLES = {
-  orchestration_started: 'Оркестратор запущен', agent_selected: 'Выбран профиль исполнения', analysis_started: 'Анализ задачи',
+  orchestration_started: 'Оркестратор запущен', task_classified: 'Классификация задачи', profile_selected: 'Профиль агента собран', analysis_started: 'Анализ задачи',
   orchestrator_waiting_input: 'Ожидание вашего ответа', decomposition_completed: 'План работ проверен', subtask_started: 'Этап работы',
-  resources_selected: 'Ресурсы подобраны', resource_snapshot: 'Снимок ресурсов', agent_started: 'Выполнение этапа',
+  resource_snapshot: 'Снимок ресурсов', agent_started: 'Выполнение этапа',
   agent_completed: 'Этап завершён', task_resumed: 'Продолжение после ответа', model_selected: 'Выбрана модель',
-  agent_llm_request: 'Запрос к модели', tool_started: 'Вызов инструмента', tool_completed: 'Инструмент завершён',
+  agent_llm_request: 'Запрос к модели', function_call_started: 'Вызов функции', function_call_completed: 'Вызов завершён',
   model_released: 'Модель выгружена', model_release_warning: 'Не удалось выгрузить модель', task_completed: 'Задача завершена',
   task_failed: 'Ошибка выполнения', task_cancel_requested: 'Запрошена отмена', task_cancelled: 'Задача отменена',
   task_title_updated: 'Название задачи', task_workspace_created: 'Рабочая папка создана', task_workspace_active: 'Рабочая папка подключена',
@@ -562,18 +549,18 @@ function renderEvent(event) {
       if (delta) { item.text = (item.text + delta).slice(-60000); item.body.textContent = item.text; }
       return;
     }
-    case 'tool_call_stream_delta': {
-      const name = String(payload.tool_name || '');
-      const item = liveActivity(`call:${streamId}:${payload.index || 0}`, 'Модель формирует вызов инструмента', time);
-      if (name) setLiveTitle(item, `Вызов инструмента: ${name}`);
+    case 'function_call_delta': {
+      const name = String(payload.function || '');
+      const item = liveActivity(`call:${streamId}:${payload.index || 0}`, 'Модель формирует вызов функции', time);
+      if (name) setLiveTitle(item, `Вызов функции: ${name}`);
       item.body.textContent = 'Формируются аргументы…';
       return;
     }
-    case 'tool_started':
-      addActivity(`Инструмент: ${payload.tool || '?'} · запуск`, readable(payload.arguments) || event.message || '', time); return;
-    case 'tool_completed': {
+    case 'function_call_started':
+      addActivity(`Функция: ${payload.function || '?'} · запуск`, readable(payload.arguments) || event.message || '', time); return;
+    case 'function_call_completed': {
       const output = payload.error ? `Ошибка: ${payload.error}` : readable(payload.output) || event.message || 'Готово';
-      addActivity(`Инструмент: ${payload.tool || '?'} · ${payload.error ? 'ошибка' : 'завершён'}`, output, time, payload.error ? 'error' : '');
+      addActivity(`Функция: ${payload.function || '?'} · ${payload.error ? 'ошибка' : 'завершён'}`, output, time, payload.error ? 'error' : '');
       return;
     }
     case 'task_title_updated':
@@ -583,9 +570,12 @@ function renderEvent(event) {
     case 'task_workspace_active':
       if (payload.workspace_path) $('workspacePath').textContent = payload.workspace_path;
       addActivity(EVENT_TITLES[type], String(payload.workspace_path || event.message || ''), time); return;
-    case 'resources_selected': {
-      const count = (k) => (Array.isArray(payload[k]) ? payload[k].length : 0);
-      const text = [['skills', 'навыков'], ['system_prompts', 'инструкций'], ['tools', 'инструментов'], ['knowledge', 'источников']]
+    case 'task_classified':
+      addActivity(EVENT_TITLES[type], [payload.class, payload.type, payload.tier && `тир ${payload.tier}`].filter(Boolean).join(' · ') || event.message || '', time); return;
+    case 'profile_selected': {
+      const sel = payload.selections || {};
+      const count = (k) => (Array.isArray(sel[k]?.selected) ? sel[k].selected.length : 0);
+      const text = [['skills', 'навыков'], ['system_prompts', 'промптов'], ['mcp', 'MCP'], ['knowledge', 'источников']]
         .filter(([k]) => count(k)).map(([k, n]) => `${count(k)} ${n}`).join(' · ');
       addActivity(EVENT_TITLES[type], text || event.message || '', time); return;
     }
@@ -1191,7 +1181,7 @@ async function saveCoworkFile() {
 /* ===================================================================== */
 /* 9. Settings                                                           */
 /* ===================================================================== */
-const settings = { draft: null, dirty: false, restartRequired: false, status: null, agentId: '', jsonError: '' };
+const settings = { draft: null, dirty: false, restartRequired: false, status: null, jsonError: '' };
 
 function setConfigMessage(message, kind = '') { const node = $('configMessage'); node.textContent = message; node.className = `config-message ${kind}`; }
 function updateConfigBadge() {
@@ -1205,7 +1195,7 @@ function markDirty(message) {
   settings.dirty = true;
   updateConfigBadge();
   setConfigMessage(message || 'Изменения пока только в браузере. Нажмите «Сохранить конфигурацию».');
-  renderModels(); renderNodes(); renderAgents(); renderJsonEditors();
+  renderModels(); renderNodes(); renderJsonEditors();
 }
 function draftModels() {
   const m = settings.draft.models;
@@ -1216,13 +1206,13 @@ function draftModels() {
 
 async function loadConfigs() {
   const data = await api('/api/configs');
-  settings.draft = { main: data.main || {}, models: data.models || {}, agents: Array.isArray(data.agents) ? data.agents : [] };
+  settings.draft = { main: data.main || {}, models: data.models || {} };
   settings.dirty = false;
   settings.restartRequired = !!data.restart_required;
   settings.jsonError = '';
   updateConfigBadge();
   setConfigMessage(settings.restartRequired ? 'Файлы на диске отличаются от активной конфигурации — перезапустите сервер.' : '');
-  renderModels(); renderNodes(); renderAgents(); renderJsonEditors();
+  renderModels(); renderNodes(); renderJsonEditors();
 }
 
 async function saveConfigs() {
@@ -1469,64 +1459,8 @@ function removeNode(id) {
   markDirty();
 }
 
-/* Agents */
-function renderAgents() {
-  const host = $('agentsList');
-  const agents = settings.draft ? settings.draft.agents : [];
-  if (!agents.some((a) => a.id === settings.agentId)) settings.agentId = agents[0]?.id || '';
-  host.innerHTML = agents.length ? agents.map((a) => `<button type="button" class="${a.id === settings.agentId ? 'active' : ''}" data-agent="${esc(a.id)}">${esc(a.name || a.id)}<small>${esc(a.id)}</small></button>`).join('') : '<p class="muted pad small">Нет профилей</p>';
-  const agent = agents.find((a) => a.id === settings.agentId);
-  $('agentForm').classList.toggle('hidden', !agent);
-  if (!agent) return;
-  if (document.activeElement && $('agentForm').contains(document.activeElement)) return; // do not clobber typing
-  $('agentId').value = agent.id;
-  $('agentName').value = agent.name || '';
-  $('agentDescription').value = agent.description || '';
-  $('agentPrompt').value = agent.system_prompt || '';
-  $('agentTools').value = (agent.tools || []).join('\n');
-  $('agentSkills').value = (agent.skills || []).join('\n');
-  const select = $('agentModel');
-  const models = settings.draft ? draftModels().models : [];
-  select.replaceChildren(new Option('Модель по умолчанию', ''), ...models.map((m) => new Option(`${m.name || m.id} (${m.id})`, m.id)));
-  if (agent.model_id && !models.some((m) => m.id === agent.model_id)) select.appendChild(new Option(`${agent.model_id} (нет в реестре)`, agent.model_id));
-  select.value = agent.model_id || '';
-}
-function agentFormChanged() {
-  const agent = settings.draft?.agents.find((a) => a.id === settings.agentId);
-  if (!agent) return;
-  agent.name = $('agentName').value;
-  agent.description = $('agentDescription').value;
-  agent.system_prompt = $('agentPrompt').value;
-  agent.tools = lines($('agentTools').value);
-  agent.skills = lines($('agentSkills').value);
-  agent.model_id = $('agentModel').value;
-  settings.dirty = true;
-  updateConfigBadge();
-  setConfigMessage('Профиль изменён в черновике. Нажмите «Сохранить конфигурацию».');
-  const button = $('agentsList').querySelector(`[data-agent="${CSS.escape(agent.id)}"]`);
-  if (button) button.firstChild.textContent = agent.name || agent.id;
-}
-function addAgent() {
-  if (!settings.draft) return;
-  $('formDialogSave').textContent = 'Создать';
-  openFormDialog('Новый профиль агента', [{ key: 'id', label: 'ID', required: true, pattern: '[A-Za-z0-9_-]+' }, { key: 'name', label: 'Название', required: true }], { id: 'new-agent', name: 'Новый агент' }, (v) => {
-    if (!/^[A-Za-z0-9_-]+$/.test(v.id) || settings.draft.agents.some((a) => a.id === v.id)) throw new Error('Недопустимый или занятый ID');
-    settings.draft.agents.push({ id: v.id, name: v.name, description: '', system_prompt: 'You are a helpful task execution agent. Follow the task instruction and return a concise, verifiable result.', model_id: '', skills: [], tools: [] });
-    settings.agentId = v.id;
-    markDirty(`Профиль ${v.id} добавлен в черновик.`);
-  });
-}
-function removeAgent() {
-  const agents = settings.draft?.agents || [];
-  if (agents.length <= 1) { toast('Нельзя удалить последний профиль', true); return; }
-  if (!window.confirm(`Удалить профиль ${settings.agentId}?`)) return;
-  settings.draft.agents = agents.filter((a) => a.id !== settings.agentId);
-  settings.agentId = '';
-  markDirty();
-}
-
 /* Raw JSON */
-const JSON_EDITORS = [['mainConfigEditor', 'main', 'config.json'], ['modelsConfigEditor', 'models', 'models.json'], ['agentsConfigEditor', 'agents', 'agents']];
+const JSON_EDITORS = [['mainConfigEditor', 'main', 'config.json'], ['modelsConfigEditor', 'models', 'models.json']];
 function renderJsonEditors() {
   if (!settings.draft || settings.jsonError) return;
   for (const [id, key] of JSON_EDITORS) if (document.activeElement !== $(id)) $(id).value = JSON.stringify(settings.draft[key], null, 2);
@@ -1534,8 +1468,7 @@ function renderJsonEditors() {
 function jsonEditorChanged(id, key, label) {
   try {
     const value = JSON.parse($(id).value);
-    if (key === 'agents' && !Array.isArray(value)) throw new Error('ожидается массив профилей');
-    if (key !== 'agents' && (typeof value !== 'object' || Array.isArray(value) || value === null)) throw new Error('ожидается объект');
+    if (typeof value !== 'object' || Array.isArray(value) || value === null) throw new Error('ожидается объект');
     settings.draft[key] = value;
     settings.jsonError = '';
     settings.dirty = true;
@@ -1550,11 +1483,13 @@ function jsonEditorChanged(id, key, label) {
 /* Resources */
 async function loadResources() {
   const data = await api('/api/resources');
-  $('resourceMode').textContent = data.selection_mode === 'local_bm25' ? 'Выбор ресурсов: локальный BM25 с автоиндексацией' : `Выбор ресурсов: ${data.selection_mode || 'decision-модель'}`;
-  const paths = [['Индекс ресурсов', data.resource_index_path], ['Корень памяти проекта', data.project_memory_root], ['Индекс памяти', data.project_memory_index_path], ...Object.entries(data.directories || {})].filter(([, p]) => p);
+  $('resourceMode').textContent = data.selection === 'local_bm25'
+    ? 'Профиль агента: локальный BM25 (decision-модель не настроена)'
+    : 'Профиль агента: четыре параллельные выборки decision-модели, фолбэк BM25';
+  const paths = [['Корень памяти проекта', data.project_memory_root], ...Object.entries(data.directories || {})].filter(([, p]) => p);
   $('resourceDirectories').innerHTML = paths.map(([name, p]) => `<div><strong>${esc(name)}</strong><code>${esc(p)}</code></div>`).join('');
   const files = data.files || {};
-  const labels = { skills: 'Skills', system_prompts: 'System prompts', tools: 'Tools / MCP', knowledge: 'Knowledge', instructions: 'Инструкции классификатора' };
+  const labels = { skills: 'Skills', system_prompts: 'System prompts', mcp: 'MCP', knowledge: 'Knowledge', task_types: 'Типы задач' };
   $('resourceGroups').innerHTML = Object.entries(labels).map(([key, label]) => {
     const items = files[key] || [];
     return `<article class="item-card"><h3>${esc(label)} · ${items.length}</h3>${items.length ? `<ul>${items.map((f) => `<li><code>${esc(f)}</code></li>`).join('')}</ul>` : '<p class="small">Нет файлов</p>'}</article>`;
@@ -1613,7 +1548,7 @@ function bind() {
     button.disabled = true;
     $('submitMessage').textContent = 'Сохраняем…';
     try {
-      const data = await submitTask({ task, priority: Number($('priority').value), session: $('session').value.trim(), agent: $('agentSelect').value });
+      const data = await submitTask({ task, priority: Number($('priority').value), session: $('session').value.trim() });
       $('submitMessage').textContent = `Принята: ${data.task_id}`;
       $('task').value = '';
       clearEditor();
@@ -1628,7 +1563,7 @@ function bind() {
     const button = $('quickTaskSubmit');
     button.disabled = true;
     try {
-      const data = await submitTask({ task, agent: $('quickAgent').value });
+      const data = await submitTask({ task });
       $('quickTaskText').value = '';
       await refresh();
       await showDetails(data.task_id);
@@ -1720,11 +1655,6 @@ function bind() {
     const t = e.target.closest('[data-node-toggle]'), r = e.target.closest('[data-node-remove]');
     if (t) toggleNode(t.dataset.nodeToggle); else if (r) removeNode(r.dataset.nodeRemove);
   });
-  $('addAgent').addEventListener('click', addAgent);
-  $('removeAgent').addEventListener('click', removeAgent);
-  $('agentsList').addEventListener('click', (e) => { const b = e.target.closest('[data-agent]'); if (b) { settings.agentId = b.dataset.agent; document.activeElement?.blur(); renderAgents(); } });
-  for (const id of ['agentName', 'agentDescription', 'agentPrompt', 'agentTools', 'agentSkills']) $(id).addEventListener('input', agentFormChanged);
-  $('agentModel').addEventListener('change', agentFormChanged);
   for (const [id, key, label] of JSON_EDITORS) $(id).addEventListener('input', () => jsonEditorChanged(id, key, label));
   $('refreshResources').addEventListener('click', () => loadResources().catch(fail));
   $('formDialogCancel').addEventListener('click', () => $('formDialog').close());
@@ -1748,7 +1678,7 @@ async function boot() {
     const savedTask = store.get('sessionStorage', 'ao_current_task');
     activateView(store.get('sessionStorage', 'ao_active_view') || 'chat', false);
     if (savedTask && !state.taskId && state.tasks.some((t) => t.task_id === savedTask)) await showDetails(savedTask);
-    await Promise.allSettled([loadPlan(), loadAgents(), loadModels(), loadConfigs(), loadResources()]);
+    await Promise.allSettled([loadPlan(), loadModels(), loadConfigs(), loadResources()]);
   } catch (e) {
     fail(e);
   }

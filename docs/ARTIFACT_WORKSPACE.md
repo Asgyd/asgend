@@ -39,7 +39,7 @@ Call `render_and_inspect` after document creation and after each substantial rev
 Install Python document libraries (these are **not** model inference libraries):
 
 ```bash
-python3 -m pip install -r tools/artifact_workspace/requirements.txt
+python3 -m pip install -r mcp/artifact_workspace/requirements.txt
 ```
 
 Renderer dependencies:
@@ -60,7 +60,7 @@ Run ASGEND Core as its dedicated non-root service account so task workspace owne
 ## Verification
 
 ```bash
-python3 -m py_compile tools/artifact_workspace/server.py
+python3 -m py_compile mcp/artifact_workspace/server.py
 python3 -m unittest discover -s tests/artifact_workspace -v
 ```
 

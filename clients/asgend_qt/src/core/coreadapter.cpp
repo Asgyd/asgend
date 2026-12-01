@@ -354,11 +354,9 @@ void CoreAdapter::deadLetters(int limit, Callback<QList<Task>> cb)
 
 void CoreAdapter::listAgents(Callback<QList<Agent>> cb)
 {
-    call({{QStringLiteral("op"), QStringLiteral("list_agents")}}, [cb](const ApiError &e, const QJsonObject &o) {
-        QList<Agent> agents;
-        for (const QJsonValue &v : o.value(QLatin1String("agents")).toArray()) agents << mapping::agentFromCore(v.toObject());
-        deliver(cb, e, agents);
-    });
+    // The core no longer has pre-created agents: the orchestrator assembles a
+    // flexible agent per task (spec §6). Kept for the adapter interface.
+    deliver(cb, ApiError{}, QList<Agent>{});
 }
 
 void CoreAdapter::listModels(Callback<QList<ModelInfo>> cb)

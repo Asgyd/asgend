@@ -306,7 +306,6 @@ td.actions { text-align: right; white-space: nowrap; }
 .item-card .line.error { color: var(--bad); }
 .item-card .row { margin-top: 6px; gap: 2px; margin-left: -9px; }
 .item-card ul { margin: 4px 0 0; padding-left: 18px; font-size: 13px; color: var(--text-2); max-height: 200px; overflow: auto; }
-.agents { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 26px; }
 .list { display: flex; flex-direction: column; gap: 1px; }
 .list button { text-align: left; padding: 7px 10px; border-radius: var(--r); color: var(--text-2); }
 .list button:hover { background: var(--hover); }
@@ -357,7 +356,7 @@ dialog h2 { font-family: var(--serif); font-size: 22px; font-weight: 400; }
   .greeting { font-size: 30px; }
   .log { padding: 8px 14px 18px; }
   .composer.docked { width: calc(100% - 24px); margin-bottom: 12px; }
-  .settings-layout, .agents, .cowork-files { grid-template-columns: 1fr; gap: 16px; }
+  .settings-layout, .cowork-files { grid-template-columns: 1fr; gap: 16px; }
   .settings-nav { flex-direction: row; overflow-x: auto; position: static; }
   .form .two, .form-grid { grid-template-columns: 1fr; }
   .bubble.user { max-width: 90%; }

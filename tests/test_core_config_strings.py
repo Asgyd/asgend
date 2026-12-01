@@ -17,13 +17,12 @@ def make_config(root: Path) -> dict:
     # Resolve source-tree references so the temporary config can run --check-config.
     paths = config.setdefault("paths", {})
     paths.update({
-        "agents_dir": str(PROJECT / "config/agents"),
         "models_config": str(PROJECT / "config/models.json"),
         "asgend_home": str(root / "asgend-home"),
         "skills_dir": str(PROJECT / "skills"),
         "knowledge_dir": str(PROJECT / "knowledge"),
         "system_prompts_dir": str(PROJECT / "system_prompts"),
-        "tools_dir": str(PROJECT / "tools"),
+        "mcp_dir": str(PROJECT / "mcp"),
         "instructions_dir": str(root / "instructions"),
         "project_root": str(PROJECT),
     })
@@ -55,8 +54,14 @@ def main() -> None:
             ("server.auth_token", lambda cfg: cfg["server"].update({"auth_token": 37})),
             ("ui.auth_token", lambda cfg: cfg["ui"].update({"auth_token": ["bad-type"]})),
             ("local_llm.base_url", lambda cfg: cfg["local_llm"].update({"base_url": "https://example.invalid/" + "a" * 600})),
-            ("paths.agents_dir", lambda cfg: cfg["paths"].update({"agents_dir": "a" * 1400})),
+            ("paths.mcp_dir", lambda cfg: cfg["paths"].update({"mcp_dir": "a" * 1400})),
+            ("paths.tools_dir", lambda cfg: cfg["paths"].update({"tools_dir": "a" * 1400})),
         ]
+        # The obsolete paths.agents_dir is accepted with a warning (agents are assembled per task).
+        legacy = make_config(root)
+        legacy["paths"]["agents_dir"] = "config/agents"
+        outcome = run_check(legacy, root)
+        assert outcome.returncode == 0 and "agents_dir is ignored" in outcome.stderr, outcome.stderr
         for label, mutate in bad_cases:
             candidate = copy.deepcopy(make_config(root))
             mutate(candidate)

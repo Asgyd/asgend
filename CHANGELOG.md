@@ -1,5 +1,24 @@
 # Журнал изменений
 
+## Фаза 3 спецификации v4 — оркестратор и гибкий агент (2026-12-01)
+
+### Добавлено
+- Классификация задачи: класс `low`/`medium`/`high`, тип из `instructions/task_types/`, тир — по `classify_task.md` с проверкой JSON и эвристикой; событие `task_classified`.
+- Гибкий агент: четыре параллельные выборки decision-модели (`select_skills`, `select_system_prompt`, `select_mcp`, `select_knowledge`) с `{{FILES}}` из живых каталогов, JSON Schema в `{{OUTPUT_SCHEMA}}`, повторами и откатом на BM25; событие `profile_selected`, поля `classification` и `profile` в результате.
+- Встроенные шаблоны инструкций (раскладываются в `instructions/` без перезаписи), `agent_base.md`, `check_downscale.md`, `route_agent.md`; секция `[orchestrator]`.
+- Описания MCP-серверов `mcp/<server>.md`; MCP-функции выдаются агенту только для серверов, выбранных `select_mcp`.
+- Тесты `orchestration_unit` (с бенчмарком каталога) и `flexible_profile_acceptance`.
+
+### Изменено
+- Каталог `tools/` → `mcp/` (`mcp/artifact_workspace`), `paths.tools_dir` → `paths.mcp_dir` (старое имя принимается).
+- События `tool_started`/`tool_completed`/`tool_call_stream_delta` → `function_call_started`/`function_call_completed`/`function_call_delta` (ключ `function`).
+- Модель исполнителя выбирается по тиру классификации; декомпозиция `medium`/`high` — на тире `high`; decision-модель получает 4 параллельных слота.
+- История сессии хранит компактную запись результата.
+
+### Удалено (в `legacy/`)
+- Заранее созданные агенты: `config/agents`, `src/agents.c`, RPC `list_agents`/`agents.list`, `GET /api/agents`, редактор агентов веб-панели; `paths.agents_dir` игнорируется.
+- Встроенные функции `echo`, `current_time`, `knowledge_search`; постоянный индекс ресурсов `.asgend_mem/resources.sqlite3`.
+
 ## Фаза 2 спецификации v4 — ноды, рантайм, планировщик памяти (2026-12-01)
 
 ### Добавлено

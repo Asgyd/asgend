@@ -6,7 +6,6 @@ import importlib.util
 import json
 import sys
 import tempfile
-import shutil
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -45,20 +44,11 @@ def main() -> int:
         server_thread.start()
         core = None
         try:
-            agents_dir = root / "agents"
-            shutil.copytree(project / "config" / "agents", agents_dir)
-            generalist_path = agents_dir / "generalist.json"
-            generalist = json.loads(generalist_path.read_text(encoding="utf-8"))
-            generalist["tools"].extend([
-                "mcp__testserver__resources_list", "mcp__testserver__resource_read",
-                "mcp__testserver__prompts_list", "mcp__testserver__prompt_get",
-            ])
-            generalist_path.write_text(json.dumps(generalist, ensure_ascii=False), encoding="utf-8")
+            # MCP access comes from the select_mcp decision (the mock grants every server).
             helpers.MockLLMHandler.reasoning_first_token_remaining = 1
             core = helpers.start_server(
                 helpers.free_port(), root / "stream.sqlite3", llm_enabled=True,
                 llm_base_url=f"http://127.0.0.1:{model_port}/v1", llm_timeout_seconds=3,
-                agents_dir=agents_dir,
                 mcp_servers=[{
                     "name": "testserver", "command": sys.executable,
                     "args": [str(project / "tests" / "mock_mcp_server.py")],
@@ -110,7 +100,7 @@ def main() -> int:
                 timeout=25, label="streamed tool-call completion",
             )
             tool_events = helpers.rpc(core_port, {"op": "events", "task_id": tool_task["task_id"], "limit": 1000})["events"]
-            tool_deltas = [event for event in tool_events if event.get("type") == "tool_call_stream_delta"]
+            tool_deltas = [event for event in tool_events if event.get("type") == "function_call_delta"]
             assert tool_final.get("status") == "completed", tool_final
             assert tool_deltas, tool_events
             assert any(isinstance(event.get("payload", {}).get("argument_delta"), str) and

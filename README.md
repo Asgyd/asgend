@@ -1,6 +1,6 @@
 # ASGEND — оркестратор агентов на C
 
-ASGEND — локальный сервер-оркестратор LLM-агентов. Ядро на C принимает задачи по TCP/Unix-сокету, хранит их в устойчивой SQLite-очереди, разбивает работу на этапы, выбирает агента, ресурсы и модель, вызывает инструменты (включая MCP в песочнице) и показывает весь ход выполнения в веб-панели, консольном TUI и мобильных/десктопных клиентах. Для удалённой работы есть Control Plane и Execution Node.
+ASGEND — локальный сервер-оркестратор LLM-агентов. Ядро на C принимает задачи по TCP/Unix-сокету, хранит их в устойчивой SQLite-очереди, классифицирует задачу, собирает под неё гибкого агента (skills, system prompts, MCP, знания) и модель по тиру, разбивает работу на этапы, вызывает функции MCP в песочнице и показывает весь ход выполнения в веб-панели, консольном TUI и мобильных/десктопных клиентах. Для удалённой работы есть Control Plane и Execution Node.
 
 **Версия:** 1.0.0. Полный перечень функций — [FEATURES.md](FEATURES.md).
 
@@ -12,9 +12,11 @@ ASGEND — локальный сервер-оркестратор LLM-агент
 | `clients/asgend_cli.c` | Консольный клиент `asgend-cli` (полноэкранный TUI и строковый режим) |
 | `clients/asgend-memory.c` | CLI индекса памяти проекта `asgend-memory` |
 | `ui/` | Веб-панель (GUI агента), PWA |
-| `config/` | `config.json`, реестр моделей `models.json`, профили агентов `agents/*.json` |
-| `skills/`, `system_prompts/`, `tools/`, `knowledge/`, `instructions/` | Ресурсы, которые ядро подбирает агентам |
-| `tools/artifact_workspace/` | MCP-сервер работы с файлами задачи, Office/PDF и визуальной проверкой |
+| `config/` | `config.json`, реестр моделей `models.json`, шаблоны `--init-config` |
+| `skills/`, `system_prompts/`, `mcp/`, `knowledge/` | Ресурсы, из которых оркестратор собирает гибкого агента под задачу |
+| `instructions/` | Инструкции decision-модели: классификация, четыре выборки профиля, справочник типов задач |
+| `mcp/artifact_workspace/` | MCP-сервер работы с файлами задачи, Office/PDF и визуальной проверкой |
+| `legacy/` | Код и файлы, выведенные из сборки (не компилируются) |
 | `server/` | Control Plane (Python, PostgreSQL/SQLite, Docker Compose) |
 | `node_agent/` | Execution Node — мост между Control Plane и локальным ядром |
 | `voice_gateway/` | Голосовой шлюз режима Cowork |
@@ -84,7 +86,7 @@ ASGEND_TOKEN=... ./build/asgend-cli --host 127.0.0.1 --port 8765
 
 - `config/config.json` — сервер, очередь (`runtime.workers`, `max_retries`, `priority_aging_seconds`), пути ресурсов, MCP-серверы, веб-панель, песочница.
 - `config/models.json` — LLM, decision-модели, узлы и значения по умолчанию. Ключи удалённых API задавайте через `api_key_env`, а не в JSON.
-- `config/agents/*.json` — профили агентов: system prompt, модель, allow-list инструментов, skills.
+- Агенты заранее не создаются: под каждую задачу оркестратор классифицирует её (класс, тип, тир) и собирает гибкого агента из четырёх параллельных выборок — skills, system prompts, MCP и knowledge ([архитектура](docs/ARCHITECTURE.md#динамический-выбор-ресурсов)). Параметры — секция `[orchestrator]`.
 
 Конфигурацию можно править в веб-панели или через RPC `config_save` / `config_update_settings`; изменения применяются после перезапуска (панель показывает «Нужен перезапуск»). Модели — [docs/MODELS.md](docs/MODELS.md).
 

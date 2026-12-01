@@ -254,16 +254,10 @@ with tempfile.TemporaryDirectory(prefix="ao-core-mcp-launcher-") as td:
     llm_server = module.ThreadingHTTPServer(("127.0.0.1", llm_port), module.MockLLMHandler)
     llm_thread = module.threading.Thread(target=llm_server.serve_forever, daemon=True)
     llm_thread.start()
-    race_agents = root / "restart-race-agents"
-    module.shutil.copytree(PROJECT / "config" / "agents", race_agents)
-    generalist_path = race_agents / "generalist.json"
-    generalist_cfg = json.loads(generalist_path.read_text(encoding="utf-8"))
-    generalist_cfg.setdefault("tools", []).append("mcp__racerestart__echo")
-    generalist_path.write_text(json.dumps(generalist_cfg, ensure_ascii=False), encoding="utf-8")
     race_proc = None
     try:
         race_proc = module.start_server(
-            race_port, root / "restart-tool-race.sqlite3", agents_dir=race_agents,
+            race_port, root / "restart-tool-race.sqlite3",
             llm_enabled=True, llm_base_url=f"http://127.0.0.1:{llm_port}/v1",
             mcp_servers=[{
                 "name": "racerestart", "command": sys.executable,

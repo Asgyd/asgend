@@ -357,6 +357,18 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
         json_object_put(root_json); set_error(err, err_size, "UI directory path is too long"); return -1;
     }
 
+    json_object *orchestrator = get_object(root_json, "orchestrator");
+    cfg->orchestrator_selection_retries = (int)get_long(orchestrator, "selection_retries", 2);
+    cfg->orchestrator_catalog_max_files = (int)get_long(orchestrator, "catalog_max_files", 48);
+    cfg->orchestrator_preview_lines = (int)get_long(orchestrator, "preview_lines", 12);
+    if (cfg->orchestrator_selection_retries < 0 || cfg->orchestrator_selection_retries > 5 ||
+        cfg->orchestrator_catalog_max_files < 4 || cfg->orchestrator_catalog_max_files > 512 ||
+        cfg->orchestrator_preview_lines < 1 || cfg->orchestrator_preview_lines > 200) {
+        json_object_put(root_json);
+        set_error(err, err_size, "orchestrator: selection_retries must be 0..5, catalog_max_files 4..512, preview_lines 1..200");
+        return -1;
+    }
+
     json_object *memory = get_object(root_json, "memory");
     cfg->memory_reserve_mb = get_long(memory, "reserve_mb", -1);
     get_string_or(memory, "gpu_mode", "memory.gpu_mode", cfg->memory_gpu_mode, sizeof(cfg->memory_gpu_mode), "auto");
@@ -396,11 +408,10 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     char db_path[AO_MAX_PATH];
     char asgend_home_path[AO_MAX_PATH];
     char models_cfg_path[AO_MAX_PATH];
-    char agents_path[AO_MAX_PATH];
     char skills_path[AO_MAX_PATH];
     char knowledge_path[AO_MAX_PATH];
     char system_prompts_path[AO_MAX_PATH];
-    char tools_path[AO_MAX_PATH];
+    char mcp_path[AO_MAX_PATH], legacy_mcp_path[AO_MAX_PATH];
     char instructions_path[AO_MAX_PATH];
     char project_root_path[AO_MAX_PATH];
     get_string_or(runtime, "database_path", "runtime.database_path", db_path, sizeof(db_path), "data/tasks.sqlite3");
@@ -418,7 +429,9 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
         }
     }
     get_string_or(paths, "asgend_home", "paths.asgend_home", asgend_home_path, sizeof(asgend_home_path), home_default);
-    get_string_or(paths, "agents_dir", "paths.agents_dir", agents_path, sizeof(agents_path), "config/agents");
+    /* paths.agents_dir is obsolete: agents are assembled per task (spec §6). */
+    if (paths && json_object_object_get_ex(paths, "agents_dir", NULL))
+        fprintf(stderr, "config: paths.agents_dir is ignored; agents are no longer created in advance\n");
     get_string_or(paths, "models_config", "paths.models_config", models_cfg_path, sizeof(models_cfg_path), "");
     get_string_or(defaults, "model_id", "defaults.model_id", cfg->default_model_id, sizeof(cfg->default_model_id), "");
     get_string_or(defaults, "decision_model_id", "defaults.decision_model_id", cfg->decision_model_id, sizeof(cfg->decision_model_id), "");
@@ -426,17 +439,18 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     get_string_or(paths, "skills_dir", "paths.skills_dir", skills_path, sizeof(skills_path), "skills");
     get_string_or(paths, "knowledge_dir", "paths.knowledge_dir", knowledge_path, sizeof(knowledge_path), "knowledge");
     get_string_or(paths, "system_prompts_dir", "paths.system_prompts_dir", system_prompts_path, sizeof(system_prompts_path), "system_prompts");
-    get_string_or(paths, "tools_dir", "paths.tools_dir", tools_path, sizeof(tools_path), "tools");
+    /* paths.tools_dir is the former name of paths.mcp_dir. */
+    get_string_or(paths, "tools_dir", "paths.tools_dir", legacy_mcp_path, sizeof(legacy_mcp_path), "mcp");
+    get_string_or(paths, "mcp_dir", "paths.mcp_dir", mcp_path, sizeof(mcp_path), legacy_mcp_path);
     get_string_or(paths, "instructions_dir", "paths.instructions_dir", instructions_path, sizeof(instructions_path), "~/.config/asgend/instructions");
     get_string_or(paths, "project_root", "paths.project_root", project_root_path, sizeof(project_root_path), cfg->root_dir);
     if (resolve_path(cfg->database_path, sizeof(cfg->database_path), cfg->root_dir, db_path) != 0 ||
         resolve_path(cfg->asgend_home, sizeof(cfg->asgend_home), cfg->root_dir, asgend_home_path) != 0 ||
-        resolve_path(cfg->agents_dir, sizeof(cfg->agents_dir), cfg->root_dir, agents_path) != 0 ||
         (models_cfg_path[0] && resolve_path(cfg->models_config_path, sizeof(cfg->models_config_path), cfg->root_dir, models_cfg_path) != 0) ||
         resolve_path(cfg->skills_dir, sizeof(cfg->skills_dir), cfg->root_dir, skills_path) != 0 ||
         resolve_path(cfg->knowledge_dir, sizeof(cfg->knowledge_dir), cfg->root_dir, knowledge_path) != 0 ||
         resolve_path(cfg->system_prompts_dir, sizeof(cfg->system_prompts_dir), cfg->root_dir, system_prompts_path) != 0 ||
-        resolve_path(cfg->tools_dir, sizeof(cfg->tools_dir), cfg->root_dir, tools_path) != 0 ||
+        resolve_path(cfg->mcp_dir, sizeof(cfg->mcp_dir), cfg->root_dir, mcp_path) != 0 ||
         resolve_path(cfg->instructions_dir, sizeof(cfg->instructions_dir), cfg->root_dir, instructions_path) != 0 ||
         resolve_path(cfg->project_root, sizeof(cfg->project_root), cfg->root_dir, project_root_path) != 0) {
         json_object_put(root_json); set_error(err, err_size, "configured path is too long"); return -1;

@@ -42,7 +42,7 @@ typedef struct {
     long weights_mb;              /* size of weights on disk */
     uint64_t kv_bytes_per_token;  /* 0 = unknown -> conservative default */
     bool gpu_offload;             /* layers are offloaded to the GPU */
-    const char *tier;             /* ultra-fast | fast | medium | high | decision */
+    const char *tier;             /* ultra-fast | fast | medium | high | decision (4 slots: parallel selections) */
     int max_context_tokens;       /* model/config upper bound; 0 = 131072 */
 } MemplanModel;
 

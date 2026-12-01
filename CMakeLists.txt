@@ -20,11 +20,10 @@ pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
-set(ASGEND_TEMPLATE_NAMES TEMPLATE_CONFIG_TOML TEMPLATE_MODELS_TOML TEMPLATE_AGENT_GENERALIST)
+set(ASGEND_TEMPLATE_NAMES TEMPLATE_CONFIG_TOML TEMPLATE_MODELS_TOML)
 set(ASGEND_TEMPLATE_FILES
     ${CMAKE_SOURCE_DIR}/config/templates/config.toml
-    ${CMAKE_SOURCE_DIR}/config/templates/nodes/models.toml
-    ${CMAKE_SOURCE_DIR}/config/agents/generalist.json)
+    ${CMAKE_SOURCE_DIR}/config/templates/nodes/models.toml)
 string(REPLACE ";" "|" ASGEND_TEMPLATE_NAMES_ARG "${ASGEND_TEMPLATE_NAMES}")
 string(REPLACE ";" "|" ASGEND_TEMPLATE_FILES_ARG "${ASGEND_TEMPLATE_FILES}")
 add_custom_command(
@@ -35,11 +34,36 @@ add_custom_command(
     DEPENDS ${ASGEND_TEMPLATE_FILES} ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
     COMMENT "Embedding configuration templates" VERBATIM)
 add_custom_target(asgend-config-templates DEPENDS ${CMAKE_BINARY_DIR}/generated/config_templates.h)
+# Orchestrator instruction templates (instructions/**.md) are embedded and
+# seeded into the user's instructions directory without overwriting edits.
+file(GLOB_RECURSE ASGEND_INSTRUCTION_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/instructions/*.md)
+list(SORT ASGEND_INSTRUCTION_FILES)
+set(ASGEND_INSTRUCTION_NAMES)
+set(ASGEND_INSTRUCTION_PATHS)
+set(instruction_index 0)
+foreach(instruction_file ${ASGEND_INSTRUCTION_FILES})
+  file(RELATIVE_PATH instruction_rel ${CMAKE_SOURCE_DIR}/instructions ${instruction_file})
+  list(APPEND ASGEND_INSTRUCTION_NAMES INSTRUCTION_${instruction_index})
+  list(APPEND ASGEND_INSTRUCTION_PATHS ${instruction_rel})
+  math(EXPR instruction_index "${instruction_index} + 1")
+endforeach()
+string(REPLACE ";" "|" ASGEND_INSTRUCTION_NAMES_ARG "${ASGEND_INSTRUCTION_NAMES}")
+string(REPLACE ";" "|" ASGEND_INSTRUCTION_FILES_ARG "${ASGEND_INSTRUCTION_FILES}")
+string(REPLACE ";" "|" ASGEND_INSTRUCTION_PATHS_ARG "${ASGEND_INSTRUCTION_PATHS}")
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/generated/instruction_templates.h
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${CMAKE_BINARY_DIR}/generated/instruction_templates.h
+            "-DNAMES=${ASGEND_INSTRUCTION_NAMES_ARG}" "-DFILES=${ASGEND_INSTRUCTION_FILES_ARG}"
+            "-DPATHS=${ASGEND_INSTRUCTION_PATHS_ARG}" -DTABLE=EMBEDDED_INSTRUCTIONS
+            -P ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    DEPENDS ${ASGEND_INSTRUCTION_FILES} ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    COMMENT "Embedding orchestrator instructions" VERBATIM)
+add_custom_target(asgend-instruction-templates DEPENDS ${CMAKE_BINARY_DIR}/generated/instruction_templates.h)
 add_executable(agent-orchestrator
-    src/main.c src/config.c src/agents.c src/db.c src/server.c
-    src/orchestrator.c src/agent.c src/llm.c src/llm_mock.c src/toml.c src/memplan.c src/net.c src/models.c src/config_editor.c src/tools.c src/mcp.c src/resources.c src/lsp.c src/artifacts.c)
+    src/main.c src/config.c src/db.c src/server.c
+    src/orchestrator.c src/agent.c src/llm.c src/llm_mock.c src/toml.c src/memplan.c src/net.c src/models.c src/config_editor.c src/mcp.c src/resources.c src/instructions.c src/classify.c src/profile.c src/lsp.c src/artifacts.c)
 target_include_directories(agent-orchestrator PRIVATE include ${CMAKE_BINARY_DIR}/generated)
-add_dependencies(agent-orchestrator asgend-config-templates)
+add_dependencies(agent-orchestrator asgend-config-templates asgend-instruction-templates)
 target_link_libraries(agent-orchestrator PRIVATE PkgConfig::JSONC PkgConfig::CURL PkgConfig::SQLITE OpenSSL::Crypto Threads::Threads)
 target_compile_definitions(agent-orchestrator PRIVATE _GNU_SOURCE AGEND_VERSION="${PROJECT_VERSION}")
 target_compile_options(agent-orchestrator PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
@@ -225,6 +249,16 @@ target_compile_options(test-toml PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wfor
 add_test(NAME toml_config_unit COMMAND $<TARGET_FILE:test-toml>)
 add_test(NAME jsonrpc_protocol_mock_acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_jsonrpc_protocol.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(jsonrpc_protocol_mock_acceptance PROPERTIES TIMEOUT 90)
+add_executable(test-orchestration tests/test_orchestration.c src/instructions.c src/classify.c src/resources.c)
+target_include_directories(test-orchestration PRIVATE include ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(test-orchestration asgend-instruction-templates)
+target_link_libraries(test-orchestration PRIVATE PkgConfig::JSONC PkgConfig::SQLITE Threads::Threads)
+target_compile_definitions(test-orchestration PRIVATE _GNU_SOURCE)
+target_compile_options(test-orchestration PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -UNDEBUG)
+add_test(NAME orchestration_unit COMMAND $<TARGET_FILE:test-orchestration>)
+set_tests_properties(orchestration_unit PROPERTIES TIMEOUT 20)
+add_test(NAME flexible_profile_acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_flexible_profile.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
+set_tests_properties(flexible_profile_acceptance PROPERTIES TIMEOUT 240)
 add_test(NAME memory_eviction_e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_eviction.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(memory_eviction_e2e PROPERTIES TIMEOUT 90)
 set_tests_properties(toml_config_unit PROPERTIES TIMEOUT 10)

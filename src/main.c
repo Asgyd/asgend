@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include "config_templates.h"
+#include "orchestration.h"
 
 static Runtime *signal_runtime = NULL;
 
@@ -74,7 +75,7 @@ static int init_config(const char *requested_dir) {
     if (requested_dir) (void)snprintf(dir, sizeof(dir), "%s", requested_dir);
     else if (user_config_dir(dir, sizeof(dir)) != 0) { fprintf(stderr, "cannot determine the configuration directory\n"); return 1; }
     static const char *const subdirs[] = {"", "nodes", "system_prompts", "skills", "mcp", "connectors",
-                                          "knowledge", "instructions", "state", "agents"};
+                                          "knowledge", "instructions", "state"};
     for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); ++i) {
         char path[AO_MAX_PATH];
         int n = snprintf(path, sizeof(path), "%s/%s", dir, subdirs[i]);
@@ -84,8 +85,14 @@ static int init_config(const char *requested_dir) {
         }
     }
     if (write_new_file(dir, "config.toml", TEMPLATE_CONFIG_TOML) != 0 ||
-        write_new_file(dir, "nodes/models.toml", TEMPLATE_MODELS_TOML) != 0 ||
-        write_new_file(dir, "agents/generalist.json", TEMPLATE_AGENT_GENERALIST) != 0) return 1;
+        write_new_file(dir, "nodes/models.toml", TEMPLATE_MODELS_TOML) != 0) return 1;
+    char instructions[AO_MAX_PATH], seed_err[512] = {0};
+    if (snprintf(instructions, sizeof(instructions), "%s/instructions", dir) >= (int)sizeof(instructions) ||
+        instructions_seed_dir(instructions, seed_err, sizeof(seed_err)) != 0) {
+        fprintf(stderr, "cannot seed instructions: %s\n", seed_err);
+        return 1;
+    }
+    printf("seeded   %s (existing files kept)\n", instructions);
     printf("Configuration ready: %s/config.toml\n", dir);
     return 0;
 }
@@ -152,23 +159,18 @@ int main(int argc, char **argv) {
             fprintf(stderr, "warning: cannot recover from unavailable working directory: %s\n", strerror(errno));
         }
     }
-    if (agents_load(rt, err, sizeof(err)) != 0) {
-        fprintf(stderr, "agent configuration error: %s\n", err);
-        goto fail;
-    }
     if (models_load(rt, err, sizeof(err)) != 0) {
         fprintf(stderr, "model configuration error: %s\n", err);
         goto fail;
     }
     rt->active_config_fingerprint = config_editor_fingerprint(rt);
     if (check_only) {
-        printf("Configuration OK. Agents loaded: %zu\n", rt->agent_count);
-        for (size_t i = 0; i < rt->agent_count; ++i) printf("- %s (%s)\n", rt->agents[i].id, rt->agents[i].name);
+        printf("Configuration OK. Models: %zu, decision models: %zu\n", rt->model_count, rt->decision_model_count);
         goto success;
     }
     /* Initialize libcurl before creating worker/listener threads. Managed model
        processes may be started lazily later from worker threads. */
-    if (resources_init_instructions(rt, err, sizeof(err)) != 0) {
+    if (instructions_seed(rt, err, sizeof(err)) != 0) {
         fprintf(stderr, "warning: could not initialize user instructions directory: %s\n", err);
     }
     if (curl_runtime_init() != 0) {

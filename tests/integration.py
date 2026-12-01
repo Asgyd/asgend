@@ -559,7 +559,7 @@ def wait_for(predicate, timeout=8, label="condition"):
 def start_server(port, db_path, token="integration-secret", mcp_servers=None, llm_enabled=False, llm_base_url=None,
                  agents_dir=None, ui_enabled=False, model_registry=None, agent_model_id=None, resource_dirs=None,
                  removed_cwd=False, lsp_servers=None, mcp_modern=False, llm_timeout_seconds=5, sandbox_enabled=True,
-                 project_root=None, sandbox_require_landlock=False, runtime_workers=1, memory=None):
+                 project_root=None, sandbox_require_landlock=False, runtime_workers=1, memory=None, orchestrator=None):
     config_path = db_path.parent / "config.json"
     effective_mcp_servers = copy.deepcopy(mcp_servers or [])
     if mcp_modern:
@@ -570,17 +570,8 @@ def start_server(port, db_path, token="integration-secret", mcp_servers=None, ll
                 if not isinstance(explicit_env, dict):
                     raise AssertionError("test MCP env must be an object")
                 explicit_env["ASGEND_MCP_MODERN_MOCK"] = "1"
-    if agents_dir is None:
-        effective_agents_dir = db_path.parent / "agents"
-        if effective_agents_dir.exists(): shutil.rmtree(effective_agents_dir)
-        shutil.copytree(PROJECT / "config" / "agents", effective_agents_dir)
-    else:
-        effective_agents_dir = Path(agents_dir)
-    if agent_model_id:
-        generalist_path = Path(effective_agents_dir) / "generalist.json"
-        generalist_data = json.loads(generalist_path.read_text(encoding="utf-8"))
-        generalist_data["model_id"] = agent_model_id
-        generalist_path.write_text(json.dumps(generalist_data, ensure_ascii=False), encoding="utf-8")
+    # Agents are assembled per task (spec §6); there is no agents directory.
+    # agent_model_id is kept as a convenience: it becomes the default model.
     models_path = db_path.parent / "models.json"
     if model_registry is None:
         if llm_enabled:
@@ -603,12 +594,11 @@ def start_server(port, db_path, token="integration-secret", mcp_servers=None, ll
                       "model": "mock-model", "api_key": "", "timeout_seconds": llm_timeout_seconds,
                       "temperature": 0.0},
         "paths": {"asgend_home": str(db_path.parent / "asgend-home"),
-                  "agents_dir": str(effective_agents_dir),
                   "models_config": str(models_path),
                   "skills_dir": str((resource_dirs or {}).get("skills", PROJECT / "skills")),
                   "knowledge_dir": str((resource_dirs or {}).get("knowledge", PROJECT / "knowledge")),
                   "system_prompts_dir": str((resource_dirs or {}).get("system_prompts", PROJECT / "system_prompts")),
-                  "tools_dir": str((resource_dirs or {}).get("tools", PROJECT / "tools")),
+                  "mcp_dir": str((resource_dirs or {}).get("mcp", PROJECT / "mcp")),
                   "instructions_dir": str((resource_dirs or {}).get("instructions", PROJECT / "instructions"))},
         "mcp": {"servers": effective_mcp_servers},
         "lsp": {"servers": lsp_servers or []},
@@ -623,6 +613,8 @@ def start_server(port, db_path, token="integration-secret", mcp_servers=None, ll
         config["paths"]["project_root"] = str(Path(project_root))
     if memory is not None:
         config["memory"] = memory
+    if orchestrator is not None:
+        config["orchestrator"] = orchestrator
     config_path.write_text(json.dumps(config), encoding="utf-8")
     launch = [str(BINARY), "-c", str(config_path)]
     launch_cwd = None
@@ -807,10 +799,9 @@ def make_inline_browser_test_document(project, token, task_one_id, task_two_id):
     const path=String(input).split('?')[0], method=options.method||'GET';
     let body={}; try{body=options.body?JSON.parse(options.body):{}}catch{}
     if(path==='/api/health')return response({ok:true,workers:1,tasks_by_status:{completed_without_model:2,queued:0,running:0,failed:0}});
-    if(path==='/api/agents')return response({ok:true,agents:[{id:'generalist',name:'Generalist',description:'test',model_id:'',skills:[],tools:[]} ]});
     if(path==='/api/models')return response({ok:true,models:[],decision_models:[],nodes:[],default_model_id:'',decision_model_id:''});
-    if(path==='/api/configs')return response({ok:true,main:{},models:{models:[],decision_models:[],nodes:[],defaults:{}},agents:[{id:'generalist',name:'Generalist',system_prompt:'',skills:[],tools:[]}],restart_required:false});
-    if(path==='/api/resources')return response({ok:true,directories:{},files:{skills:[],system_prompts:[],tools:[],knowledge:[],instructions:[]},decision_model_id:'',classification_parallel:false,selection_mode:'local_bm25',resource_index_auto_sync:true});
+    if(path==='/api/configs')return response({ok:true,main:{},models:{models:[],decision_models:[],nodes:[],defaults:{}},restart_required:false});
+    if(path==='/api/resources')return response({ok:true,directories:{},files:{skills:[],system_prompts:[],mcp:[],knowledge:[],task_types:[]},decision_model_id:'',decision_model_available:false,selection:'local_bm25'});
     if(path==='/api/tasks'&&method==='GET')return response({ok:true,tasks:state.tasks});
     if(path==='/api/tasks'&&method==='POST'){
       const id='mock-new-task'; const row={task_id:id,title:body.task||id,task:body.task||id,status:'queued',priority:body.priority||5,effective_priority:body.priority||5,attempts:0,max_attempts:3,created_at:now,updated_at:now,result:{}};
@@ -1047,17 +1038,19 @@ async def run_browser_editor_regression(ui_port, token, task_one_id, task_two_id
         assert 'PRIVATE_REASONING_SHOULD_NOT_RENDER' not in await page.locator('#taskChatEvents').inner_text()
         thinking_detail = await thinking_process.inner_text()
         assert 'байт' in thinking_detail and 'скрыто' in thinking_detail.lower(), thinking_detail
-        await page.evaluate("""() => renderEvent({event_id:987656,type:'tool_call_stream_delta',created_at:new Date().toISOString(),payload:{stream_id:'browser-tool-stream',call_key:'browser-tool-stream-0',index:0,tool_name:'files.read',phase:'arguments',argument_bytes:28}})""")
+        await page.evaluate("""() => renderEvent({event_id:987656,type:'function_call_delta',created_at:new Date().toISOString(),payload:{stream_id:'browser-tool-stream',call_key:'browser-tool-stream-0',index:0,function:'files.read',phase:'arguments',argument_bytes:28}})""")
         tool_process = page.locator('#taskChatEvents .activity').filter(has_text='files.read').last
         await tool_process.wait_for(timeout=3000)
         tool_text = await tool_process.inner_text()
         assert 'Формируются аргументы' in tool_text and '{' not in tool_text, tool_text
 
-        # Node/resource/agent administration is grouped beneath Settings, and the
+        # Node/resource administration is grouped beneath Settings (there is no
+        # agent editor: agents are assembled per task), and the
         # Add LLM dialog exposes the full profile schema rather than a prompt().
         await page.locator('button[data-view-target="settings"]').click()
-        for element_id in ('settings-models','settings-nodes','settings-agents','settings-json','settings-resources'):
+        for element_id in ('settings-models','settings-nodes','settings-json','settings-resources'):
             assert await page.locator(f'#{element_id}').evaluate("el => !!el.closest('#view-settings')"), element_id
+        assert await page.locator('#settings-agents').count() == 0 and await page.locator('#agentSelect').count() == 0
         await page.locator('#addModel').click()
         await page.wait_for_function("() => document.querySelector('#formDialog')?.open", timeout=3000)
         for field in ('id','name','model_name','base_url','api_type','args','first_token_timeout_seconds',
@@ -1223,7 +1216,11 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(length).decode())
         messages = request.get("messages", [])
         combined_text = "\n".join(str(m.get("content") or "") for m in messages if isinstance(m, dict))
-        if request.get("stream") is True:
+        system_text = next(((m.get("content") or "") for m in messages if m.get("role") == "system"), "")
+        # Classification and profile selection are decision-model calls; fault
+        # markers in the task text target the agent and decomposition calls.
+        decision_instruction = "You are the ASGEND decision model. Instruction:" in system_text
+        if request.get("stream") is True and not decision_instruction:
             for marker, mode in (("__SSE_HTTP_404__", "http_404"), ("__SSE_HTTP_500__", "http_500"),
                                  ("__SSE_HTTP_500_SECRET_BODY__", "http_500_secret_body"),
                                  ("__SSE_MALFORMED_JSON__", "malformed_json"), ("__SSE_MISSING_DONE__", "missing_done"),
@@ -1243,12 +1240,23 @@ class MockLLMHandler(BaseHTTPRequestHandler):
                             continue
                     self._send_fault_stream(mode)
                     return
-        system_text = next(((m.get("content") or "") for m in messages if m.get("role") == "system"), "")
         available = [x.get("function", {}).get("name") for x in request.get("tools", [])]
         tool_messages = [m for m in messages if m.get("role") == "tool"]
-        context_seen = any(m.get("role") == "assistant" and '"selected_agent"' in (m.get("content") or "") for m in messages)
-        if "decision model routing" in system_text:
-            message = {"role": "assistant", "content": json.dumps({"agent_id": "generalist", "rationale": "Use the configured flexible agent for this request."})}
+        context_seen = any(m.get("role") == "assistant" and '"agent_results"' in (m.get("content") or "") for m in messages)
+        if "Instruction: classify_task" in system_text:
+            message = {"role": "assistant", "content": json.dumps({"class": "medium", "type": "code_writing", "tier": "medium",
+                                                                   "rationale": "mock classification"})}
+        elif "Instruction: select_" in system_text:
+            prompt = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+            paths = re.findall(r"^### FILE: (.+)$", prompt, flags=re.MULTILINE)
+            limit = int((re.search(r'"maxItems":(\d+)', prompt) or [0, 8])[1])
+            # Least privilege: MCP servers are granted only to tasks that mention MCP
+            # (then every listed server); other kinds keep only files named in the task.
+            task_section = prompt.split("## Task", 1)[-1].split("## Classification", 1)[0]
+            chosen = (paths if "mcp" in task_section.lower() else []) if "Instruction: select_mcp" in system_text else [
+                p for p in paths if any(part and len(part) >= 3 and part.lower() in task_section.lower()
+                                        for part in re.split(r"[/.]", p) if part not in ("md", "SKILL", "README"))]
+            message = {"role": "assistant", "content": json.dumps({"selected": chosen[:limit], "reason": "mock selection"})}
         elif "clarification stage of a task decomposition loop" in system_text:
             user_text = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
             multi_question = "NEEDS_MULTIPLE_CLARIFICATIONS" in user_text and "User clarifications:" not in user_text
@@ -1559,13 +1567,6 @@ def run_systemone_case(binary, project, *, via_lan=False, error_mode=None, cance
     try:
         with tempfile.TemporaryDirectory(prefix="ao-systemone-") as tmp:
             root = Path(tmp)
-            agents_dir = root / "agents"
-            shutil.copytree(project / "config" / "agents", agents_dir)
-            generalist = json.loads((agents_dir / "generalist.json").read_text(encoding="utf-8"))
-            for agent_id in ("agent-alpha", "agent-beta"):
-                profile = dict(generalist, id=agent_id, name=f"Agent {agent_id}",
-                               description=f"Flexible agent profile {agent_id} for System One contract checks.", model_id="")
-                (agents_dir / f"{agent_id}.json").write_text(json.dumps(profile), encoding="utf-8")
             endpoint = f"http://127.0.0.1:{api_port}/v1"
             nodes = []
             model_url = endpoint
@@ -1586,10 +1587,10 @@ def run_systemone_case(binary, project, *, via_lan=False, error_mode=None, cance
                           "api_type": "systemone", "api_key": "", "api_key_env": ""}]
             registry = {"defaults": {"model_id": "", "analysis_model_id": "", "decision_model_id": "strict-systemone"},
                         "models": [], "decision_models": [decision], "nodes": nodes}
-            proc = start_server(free_port(), root / "tasks.sqlite3", agents_dir=agents_dir, model_registry=registry)
+            proc = start_server(free_port(), root / "tasks.sqlite3", model_registry=registry)
             try:
                 port = int(json.loads((root / "config.json").read_text(encoding="utf-8"))["server"]["port"])
-                accepted = rpc(port, {"op": "submit", "task": "Check System One typed routing and task decision"})
+                accepted = rpc(port, {"op": "submit", "task": "Check System One typed classification and profile selection"})
                 assert accepted["ok"], accepted
                 if cancel_during_request:
                     wait_for(lambda: True if "slow_cancel" in StrictSystemOneHandler.observed_modes else None,
@@ -1748,7 +1749,11 @@ def run_openai_sse_fault_cases(binary, project):
             assert task.get("ok"), task
             def has_started_stream():
                 rows = rpc(port, {"op": "events", "task_id": task["task_id"], "limit": 500})["events"]
-                return rows if any(row.get("type") == "llm_status" and row.get("payload", {}).get("status") == "streaming" for row in rows) else None
+                # Skip the quick classification/profile streams; wait for the stalled one.
+                profile_at = next((row["event_id"] for row in rows if row.get("type") == "profile_selected"), None)
+                return rows if profile_at is not None and any(
+                    row.get("type") == "llm_status" and row["event_id"] > profile_at and
+                    row.get("payload", {}).get("status") == "streaming" for row in rows) else None
             rows = wait_for(has_started_stream, timeout=8, label="SSE stream starts before cancellation")
             cancel_at = time.monotonic()
             cancelled = rpc(port, {"op": "cancel", "task_id": task["task_id"]})
@@ -1807,8 +1812,8 @@ def main():
     checked = subprocess.run([str(BINARY), "--check-config", "-c", str(PROJECT / "config" / "config.json")],
                             text=True, capture_output=True, check=False)
     assert checked.returncode == 0, checked.stderr
-    active_agents = [line[2:].split(" (", 1)[0] for line in checked.stdout.splitlines() if line.startswith("- ")]
-    assert active_agents == ["generalist"], f"unexpected active agent IDs: {active_agents!r}; stdout={checked.stdout!r}"
+    # Agents are assembled per task (spec §6): the check lists models, not agent profiles.
+    assert checked.stdout.startswith("Configuration OK. Models:"), checked.stdout
 
     run_openai_sse_fault_cases(BINARY, PROJECT)
 
@@ -1905,15 +1910,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ao-c-test-") as tmp:
         tmpdir = Path(tmp)
         db_path = tmpdir / "tasks.sqlite3"
-        # Simulate an upgraded user config that still contains obsolete fixed-role profiles.
-        legacy_agents = tmpdir / "agents-with-legacy-roles"
-        shutil.copytree(PROJECT / "config" / "agents", legacy_agents)
-        generalist_profile = json.loads((legacy_agents / "generalist.json").read_text(encoding="utf-8"))
-        for legacy_id in ("coder", "planner", "reviewer"):
-            legacy_profile = dict(generalist_profile, id=legacy_id, name=legacy_id.title())
-            (legacy_agents / f"{legacy_id}.json").write_text(json.dumps(legacy_profile), encoding="utf-8")
         port = free_port()
-        proc = start_server(port, db_path, agents_dir=legacy_agents)
+        proc = start_server(port, db_path)
         try:
             cli_binary = BINARY.parent / "asgend-cli"
             cli_env = dict(os.environ, ASGEND_TOKEN="integration-secret", ASGEND_PORT=str(port))
@@ -1936,13 +1934,10 @@ def main():
             models_reply = rpc(port, {"op": "models"})
             assert models_reply["ok"] and "model_status" in models_reply and "resources" in models_reply
             config_reply = rpc(port, {"op": "config_get"})
-            assert config_reply["ok"] and "main" in config_reply and "models" in config_reply and "agents" in config_reply
-            assert any(agent.get("id") == "generalist" for agent in config_reply["agents"])
-            assert not any(agent.get("id") in {"coder", "planner", "reviewer"} for agent in config_reply["agents"]), config_reply["agents"]
+            assert config_reply["ok"] and "main" in config_reply and "models" in config_reply and "agents" not in config_reply
             resource_reply = rpc(port, {"op": "resources"})
-            assert resource_reply["ok"] and resource_reply["classification_parallel"] is False
-            assert resource_reply["selection_mode"] == "local_bm25" and resource_reply["resource_index_auto_sync"] is True
-            assert len(resource_reply["files"]["instructions"]) == 4, resource_reply.get("files")
+            assert resource_reply["ok"] and resource_reply["selection"] == "local_bm25", resource_reply
+            assert len(resource_reply["files"]["task_types"]) >= 10, resource_reply.get("files")
             run_plan_crud_smoke(port)
             tui_todo_title = "TUI_SMOKE_TODO"
             tui_goal_title = "TUI_SMOKE_GOAL"
@@ -2011,12 +2006,10 @@ def main():
                         parsed_raw_nul = {"ok": False}
                     assert parsed_raw_nul.get("ok") is not True, parsed_raw_nul
 
-            agents = rpc(port, {"op": "list_agents"})
-            assert agents["ok"] is True
-            assert {a["id"] for a in agents["agents"]} >= {"generalist"}
-
-            bad_agent = rpc(port, {"op": "submit", "task": "demo", "agent": "does-not-exist"})
-            assert bad_agent["ok"] is False and "unknown agent" in bad_agent["error"]
+            # Agents are assembled per task: no listing, and a legacy "agent" field is ignored.
+            assert rpc(port, {"op": "list_agents"})["ok"] is False
+            legacy_agent = rpc(port, {"op": "submit", "task": "demo", "agent": "does-not-exist"})
+            assert legacy_agent["ok"] is True, legacy_agent
 
             invalid_priority = rpc(port, {"op": "submit", "task": "invalid priority", "priority": 10})
             assert invalid_priority["ok"] is False and "priority" in invalid_priority["error"]
@@ -2158,13 +2151,7 @@ def main():
         mcp_port = free_port()
         llm_port = free_port()
         mcp_db = tmpdir / "mcp-tasks.sqlite3"
-        test_agents = tmpdir / "mcp-agents"
-        shutil.copytree(PROJECT / "config" / "agents", test_agents)
-        generalist_cfg = json.loads((test_agents / "generalist.json").read_text(encoding="utf-8"))
-        generalist_cfg["tools"].extend(["mcp__testserver__echo", "mcp__httpserver__echo", "mcp__testserver__resources_list",
-                                         "mcp__testserver__resource_read", "mcp__testserver__prompts_list",
-                                         "mcp__testserver__prompt_get"])
-        (test_agents / "generalist.json").write_text(json.dumps(generalist_cfg), encoding="utf-8")
+        # MCP access comes from select_mcp (the mock grants every live server).
         MockLLMHandler.delay_seconds = 0.35
         httpd = ThreadingHTTPServer(("127.0.0.1", llm_port), MockLLMHandler)
         http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -2185,7 +2172,7 @@ def main():
                 "name": "httpserver", "transport": "streamable_http",
                 "url": f"http://127.0.0.1:{http_mcp_port}/mcp",
                 "bearer_token_env": "ASGEND_TEST_MCP_TOKEN", "timeout_seconds": 8
-            }], llm_enabled=True, llm_base_url=f"http://127.0.0.1:{llm_port}/v1", agents_dir=test_agents,
+            }], llm_enabled=True, llm_base_url=f"http://127.0.0.1:{llm_port}/v1",
                 mcp_modern=True)
         finally:
             if prior_mcp_token is None: os.environ.pop("ASGEND_TEST_MCP_TOKEN", None)
@@ -2236,11 +2223,12 @@ def main():
                 return current if current.get("status") in ("completed", "completed_without_model", "failed", "cancelled") else None
             mcp_result = wait_for(mcp_done, timeout=15, label="MCP tool call")
             assert mcp_result["status"] == "completed", mcp_result
-            assert mcp_result["result"]["selected_agent"] == "generalist", mcp_result
+            assert mcp_result["result"]["profile"]["agent"] == "flexible", mcp_result
+            assert {"mcp__testserver__echo", "mcp__httpserver__echo"} <= set(mcp_result["result"]["profile"]["capabilities"]), mcp_result
             middle_output = mcp_result["result"]["agent_results"][1]["output"]
             assert "MOCK_MCP_EXECUTED:hello-from-agent" in middle_output, middle_output
 
-            protocol_task = rpc(mcp_port, {"op": "submit", "task": "MCP_PROTOCOL_TOOL_TEST: list and read resources, then enumerate and fetch a prompt", "agent": "generalist"})
+            protocol_task = rpc(mcp_port, {"op": "submit", "task": "MCP_PROTOCOL_TOOL_TEST: list and read resources, then enumerate and fetch a prompt"})
             assert protocol_task["ok"], protocol_task
             protocol_result = wait_for(lambda: (lambda current: current if current.get("status") in ("completed", "failed", "cancelled", "completed_without_model") else None)(
                                         rpc(mcp_port, {"op": "status", "task_id": protocol_task["task_id"]})),
@@ -2268,7 +2256,7 @@ def main():
                 reconstructed_stream_text[stream_key] = reconstructed_stream_text.get(stream_key, "") + delta
             assert all(seq == sorted(seq) for seq in delta_sequences.values()), delta_sequences
             assert all(text for text in reconstructed_stream_text.values()), reconstructed_stream_text
-            tool_text_deltas = [event for event in stream_events if event.get("type") == "tool_call_stream_delta"]
+            tool_text_deltas = [event for event in stream_events if event.get("type") == "function_call_delta"]
             if tool_text_deltas:
                 assert any(isinstance(event.get("payload", {}).get("argument_delta"), str) and
                            event["payload"]["argument_delta"] for event in tool_text_deltas), tool_text_deltas
@@ -2282,7 +2270,7 @@ def main():
             protocol_output = protocol_result["result"]["agent_results"][1]["output"]
             for expected_fragment in ("usage.md", "MOCK_RESOURCE_CONTENT", "summarize", "verify", "MOCK_PROMPT_CONTENT:summarize"):
                 assert expected_fragment in protocol_output, (expected_fragment, protocol_output)
-            http_task = rpc(mcp_port, {"op": "submit", "task": "MCP_HTTP_TEST: invoke the HTTP MCP echo tool", "agent": "generalist"})
+            http_task = rpc(mcp_port, {"op": "submit", "task": "MCP_HTTP_TEST: invoke the HTTP MCP echo tool"})
             assert http_task["ok"], http_task
             http_result = wait_for(lambda: (lambda current: current if current.get("status") in ("completed", "failed", "cancelled", "completed_without_model") else None)(
                                    rpc(mcp_port, {"op": "status", "task_id": http_task["task_id"]})),
@@ -2305,8 +2293,7 @@ def main():
             assert decomposition["stage_3_quality_review"]["review"]["score"] == 8, decomposition
             assert decomposition["steps"][0]["title"] == "Inspect inputs and constraints", decomposition
 
-            followup = rpc(mcp_port, {"op": "submit", "task": "Continue this work and use the MCP echo tool",
-                                      "agent": "generalist", "session_id": "mcp-session"})
+            followup = rpc(mcp_port, {"op": "submit", "task": "Continue this work and use the MCP echo tool", "session_id": "mcp-session"})
             assert followup["ok"]
             followup_result = wait_for(lambda: (lambda current: current if current.get("status") in ("completed", "failed", "cancelled", "completed_without_model") else None)(
                                        rpc(mcp_port, {"op": "status", "task_id": followup["task_id"]})),
@@ -2323,8 +2310,7 @@ def main():
             # Streamable HTTP: cancel only after the mock endpoint has received
             # the active tool call, and require completion well before its 8s timeout.
             MockMCPHTTPHandler.cancel_tool_started.clear()
-            cancel_http = rpc(mcp_port, {"op": "submit", "task": "MCP_CANCEL_HTTP_TEST: cancel the active HTTP MCP tool call",
-                                          "agent": "generalist"})
+            cancel_http = rpc(mcp_port, {"op": "submit", "task": "MCP_CANCEL_HTTP_TEST: cancel the active HTTP MCP tool call"})
             assert cancel_http["ok"], cancel_http
             wait_for(lambda: True if MockMCPHTTPHandler.cancel_tool_started.is_set() else None,
                      timeout=25, label="HTTP MCP mock receives the slow cancellable tool call")
@@ -2341,8 +2327,7 @@ def main():
             for marker_file in Path("/tmp").glob("ao-mcp-sandbox-*/.mcp-cancel-started"):
                 try: marker_file.unlink()
                 except OSError: pass
-            cancel_stdio = rpc(mcp_port, {"op": "submit", "task": "MCP_CANCEL_STDIO_TEST: cancel the active stdio MCP tool call",
-                                           "agent": "generalist"})
+            cancel_stdio = rpc(mcp_port, {"op": "submit", "task": "MCP_CANCEL_STDIO_TEST: cancel the active stdio MCP tool call"})
             assert cancel_stdio["ok"], cancel_stdio
             wait_for(lambda: next(Path("/tmp").glob("ao-mcp-sandbox-*/.mcp-cancel-started"), None),
                      timeout=25, label="stdio MCP mock receives the slow cancellable tool call")
@@ -2355,8 +2340,7 @@ def main():
             assert time.monotonic() - cancel_stdio_at < 2.5, cancel_stdio_final
 
             # Cancel a task while it is running through model-assisted decomposition.
-            running_cancel = rpc(mcp_port, {"op": "submit", "task": "Cancel cooperatively while running",
-                                           "agent": "generalist"})
+            running_cancel = rpc(mcp_port, {"op": "submit", "task": "Cancel cooperatively while running"})
             assert running_cancel["ok"]
             wait_for(lambda: rpc(mcp_port, {"op": "status", "task_id": running_cancel["task_id"]}).get("status") == "running",
                      timeout=5, label="cancellable task enters running state")
@@ -2470,20 +2454,13 @@ def main():
         restart_port = free_port()
         restart_db = restart_dir / "restart.sqlite3"
         restart_state = restart_dir / "mcp-state.txt"
-        restart_agents = restart_dir / "agents"
-        shutil.copytree(PROJECT / "config" / "agents", restart_agents)
-        restart_agent_path = restart_agents / "generalist.json"
-        restart_agent_cfg = json.loads(restart_agent_path.read_text(encoding="utf-8"))
-        restart_agent_cfg.setdefault("tools", []).append("mcp__restartserver__echo")
-        restart_agent_path.write_text(json.dumps(restart_agent_cfg, ensure_ascii=False), encoding="utf-8")
-
         restart_llm_port = free_port()
         restart_llm = ThreadingHTTPServer(("127.0.0.1", restart_llm_port), MockLLMHandler)
         restart_llm_thread = threading.Thread(target=restart_llm.serve_forever, daemon=True)
         restart_llm_thread.start()
         restart_proc = None
         try:
-            restart_proc = start_server(restart_port, restart_db, agents_dir=restart_agents,
+            restart_proc = start_server(restart_port, restart_db,
                 llm_enabled=True, llm_base_url=f"http://127.0.0.1:{restart_llm_port}/v1",
                 mcp_servers=[{"name": "restartserver", "command": sys.executable,
                               "args": [str(PROJECT / "tests" / "mock_mcp_restart_server.py"), str(restart_state)],
@@ -2492,8 +2469,7 @@ def main():
                      if restart_state.exists() else None,
                      timeout=10, label="MCP process restarts and completes a fresh handshake")
             assert rpc(restart_port, {"op": "ping"}).get("ok") is True
-            restart_task = rpc(restart_port, {"op": "submit", "task": "Verify MCP tool call after supervised restart",
-                                               "agent": "generalist"})
+            restart_task = rpc(restart_port, {"op": "submit", "task": "Verify MCP tool call after supervised restart"})
             assert restart_task.get("ok") is True, restart_task
             restart_result = wait_for(lambda: (lambda current: current if current.get("status") in
                 ("completed", "failed", "cancelled", "completed_without_model") else None)(
@@ -2532,26 +2508,11 @@ def main():
     # Managed local LLM starts lazily on demand; a decision model can be pre-launched at server boot.
     with tempfile.TemporaryDirectory(prefix="ao-c-models-") as model_tmp:
         model_dir = Path(model_tmp)
-        model_agents = model_dir / "agents"
-        shutil.copytree(PROJECT / "config" / "agents", model_agents)
-        base_profile = json.loads((model_agents / "generalist.json").read_text(encoding="utf-8"))
-        flexible_profiles = [
-            ("agent-alpha", ["planning"], ["knowledge_search"]),
-            ("agent-beta", ["coding"], ["echo"]),
-            ("agent-gamma", ["review"], ["knowledge_search"]),
-        ]
-        base_profile["model_id"] = "managed-agent"
-        (model_agents / "generalist.json").write_text(json.dumps(base_profile), encoding="utf-8")
-        for profile_id, skills, tools in flexible_profiles:
-            profile = dict(base_profile, id=profile_id, name=f"Flexible profile {profile_id}",
-                           description="Flexible multi-purpose agent selected according to the current subtask.",
-                           skills=skills, tools=tools)
-            (model_agents / f"{profile_id}.json").write_text(json.dumps(profile), encoding="utf-8")
         # Give the selector more than the historical 128-file threshold and isolated live directories.
         resource_dirs = {}
-        for dirname in ("skills", "system_prompts", "tools", "knowledge", "instructions"):
+        for dirname in ("skills", "system_prompts", "mcp", "knowledge", "instructions"):
             target = model_dir / dirname
-            shutil.copytree(PROJECT / dirname, target)
+            shutil.copytree(PROJECT / dirname, target, ignore=shutil.ignore_patterns("__pycache__", "artifact_workspace"))
             resource_dirs[dirname] = target
         for index in range(140):
             (resource_dirs["skills"] / f"extra-{index:03d}.md").write_text(
@@ -2598,7 +2559,7 @@ def main():
             "# Persistent project memory probe\n\nASGEND_MEMORY_CONTEXT_INTEGRATION_PROBE "
             "A verified local reference for task architecture and implementation trade-offs.\n", encoding="utf-8")
         managed_proc = start_server(free_port(), models_db, model_registry=registry,
-                                    agents_dir=model_agents, agent_model_id="managed-agent", ui_enabled=True,
+                                    ui_enabled=True,
                                     resource_dirs=resource_dirs, project_root=project_root)
         try:
             # This file is created after startup; the next classifier request must discover it without restart.
@@ -2613,7 +2574,7 @@ def main():
             assert len(initial_decisions) == 1 and initial_decisions[0]["running"] is True, initial_decisions
             assert next(row for row in initial_models if row["id"] == "managed-agent")["parallel_cap_by_tier"] == 2, initial_models
             assert next(row for row in initial_models if row["id"] == "managed-analysis")["parallel_cap_by_tier"] == 1, initial_models
-            assert initial_decisions[0]["parallel_cap_by_tier"] == 1, initial_decisions
+            assert initial_decisions[0]["parallel_cap_by_tier"] == 4, initial_decisions
             gguf_model = next(row for row in initial_models if row["id"] == "managed-agent")
             assert gguf_model["disk_size_mb"] == 1, gguf_model
             assert gguf_model["kv_bytes_per_token_estimate"] == 512, gguf_model
@@ -2644,21 +2605,17 @@ def main():
             assert 0 <= running_agent_model["loaded_parallel"] <= running_agent_model["parallel_cap_by_tier"], running_agent_model
             formalized = final["result"].get("formalization", [])
             assert len(formalized) == 3, formalized
-            # One flexible profile is selected once and reused for every step; each step uses
-            # local BM25 against an independently synced resource index, not per-category model calls.
-            assigned_profiles = {item.get("agent_id") for item in formalized}
-            assert len(assigned_profiles) == 1, formalized
-            assert not assigned_profiles.intersection({"coder", "planner", "reviewer"}), formalized
-            for item in formalized:
-                selected = item.get("resource_selection", {})
-                assert selected.get("model_assisted") is False and selected.get("fallback") is False, selected
-                assert selected.get("selection_mode") == "local_bm25" and selected.get("decision_model_calls") == 0, selected
-                assert selected.get("resource_index_auto_sync") is True, selected
-                assert "coding/SKILL.md" in selected.get("skills", []), selected
-                assert (resource_dirs or {}).get("skills", PROJECT / "skills").joinpath("coding", "SKILL.md").is_file(), selected
-                assert "coding_style.md" in selected.get("system_prompts", []), selected
-                assert "echo.md" in selected.get("tools", []), selected
-                assert "project-principles.md" in selected.get("knowledge", []), selected
+            # One flexible agent is assembled per task from four parallel decision-model
+            # selections and reused for every step (per-subtask profiles: phase 4).
+            assert {item.get("agent_id") for item in formalized} == {"flexible"}, formalized
+            profile = final["result"]["profile"]
+            for kind in ("skills", "system_prompts", "mcp", "knowledge"):
+                assert profile["selections"][kind]["mode"] in ("model", "empty_catalog"), profile["selections"][kind]
+            knowledge = profile["selections"]["knowledge"]["selected"]
+            assert {"project-principles.md", "late-added-after-boot.md"} <= set(knowledge), knowledge
+            # 140 extra skills exceed catalog_max_files: BM25 preselects the shown candidates.
+            skills = profile["selections"]["skills"]
+            assert skills["catalog_size"] > 140 and skills["candidates"] == 48, skills
             model_health = rpc(managed_port, {"op": "health"})["model_status"]
             running_rows = model_health["models"] + model_health["decision_models"]
             assert len(running_rows) == 3 and [row for row in running_rows if row["kind"] == "decision" and row["running"]], running_rows
@@ -2674,24 +2631,22 @@ def main():
             assert any(item["tag"] == "analysis" and item["model"] == "analysis-profile-name" for item in logged), logged
             assert any(item["tag"] == "agent" and item["model"] == "agent-profile-name" for item in logged), logged
             assert any(item.get("purpose") == "decomposition" and item["tag"] == "analysis" for item in logged), logged
-            assert any(item.get("purpose") == "router" and item["tag"] == "decision" for item in logged), logged
-            selectors = [item for item in logged if item.get("purpose") == "resource_classifier"]
-            assert selectors == [], "normal resource selection must not call the decision model per category: " + repr(selectors)
+            assert any(item.get("purpose") == "classifier" and item["tag"] == "decision" for item in logged), logged
+            selectors = {item["instruction"] for item in logged if item.get("purpose") == "resource_selector"}
+            # No MCP server is configured here: the empty MCP catalog needs no model call.
+            assert selectors == {"select_skills", "select_system_prompt", "select_knowledge"}, selectors
+            assert final["result"]["profile"]["selections"]["mcp"]["mode"] == "empty_catalog", final["result"]["profile"]
             assert any(item.get("tag") == "agent" and item.get("memory_probe_in_context") is True and
                        item.get("memory_document_in_context") is True for item in logged), logged
             assert any(item.get("tag") == "agent" and item.get("auto_resource_v1_in_context") is True for item in logged), logged
-            resource_db = model_dir / ".asgend_mem" / "resources.sqlite3"
+            # Catalogs are read from the live directories; only project memory keeps an index.
             project_db = project_root / ".asgend_mem" / "index.sqlite3"
-            assert resource_db.is_file() and project_db.is_file(), (resource_db, project_db)
-            assert resource_db.parent != project_db.parent, (resource_db, project_db)
-            with sqlite3.connect(resource_db) as connection:
-                resource_rows = connection.execute("SELECT category,relative_path FROM resources").fetchall()
-            assert any(category == "knowledge" and path == "late-added-after-boot.md" for category, path in resource_rows), resource_rows
+            assert project_db.is_file() and not (model_dir / ".asgend_mem" / "resources.sqlite3").exists(), project_db
             with sqlite3.connect(project_db) as connection:
                 project_rows = connection.execute("SELECT relative_path FROM files").fetchall()
             project_paths = {row[0] for row in project_rows}
             assert "memory-docs/project-memory-proof.md" in project_paths, sorted(project_paths)[:30]
-            assert not any(path.startswith(("skills/", "knowledge/", "tools/", "system_prompts/")) for path in project_paths), project_paths
+            assert not any(path.startswith(("skills/", "knowledge/", "mcp/", "system_prompts/")) for path in project_paths), project_paths
             first_task_events = rpc(managed_port, {"op": "events", "task_id": task["task_id"], "limit": 500})["events"]
             tier_event = next((event for event in first_task_events if event["type"] == "task_tier_selected"), None)
             assert tier_event and tier_event.get("payload", {}).get("tier") == "high", tier_event
@@ -2720,10 +2675,6 @@ def main():
             refreshed_log = [json.loads(line) for line in request_log.read_text(encoding="utf-8").splitlines()]
             assert any(item.get("tag") == "agent" and item.get("auto_resource_refresh_v2_in_context") is True and
                        item.get("auto_project_refresh_v2_in_context") is True for item in refreshed_log), refreshed_log[-12:]
-            with sqlite3.connect(resource_db) as connection:
-                refreshed_content = connection.execute(
-                    "SELECT content FROM resources WHERE category='knowledge' AND relative_path='late-added-after-boot.md'").fetchone()
-            assert refreshed_content and resource_refresh_marker in refreshed_content[0], refreshed_content
             with sqlite3.connect(project_db) as connection:
                 refreshed_project_content = connection.execute(
                     "SELECT content_text FROM file_contents WHERE file_id=(SELECT file_id FROM files WHERE relative_path='memory-docs/project-memory-proof.md')").fetchone()
@@ -2883,25 +2834,22 @@ def main():
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/configs", headers={"X-AO-Token": token})
             with urllib.request.urlopen(request, timeout=3) as response:
                 configs = json.loads(response.read())
-            assert configs["ok"] and len(configs["agents"]) >= 1
+            assert configs["ok"] and "agents" not in configs, configs.keys()
             assert configs["restart_required"] is False, configs
             assert len(configs["models"]["models"]) >= 2 and len(configs["models"]["decision_models"]) >= 1
-            updated = {"main": configs["main"], "models": configs["models"], "agents": configs["agents"]}
-            updated["agents"].append({"id":"ui-created-agent", "name":"UI created agent", "description":"created by integration test",
-                                       "system_prompt":"You are an integration-test agent.", "model_id":"ollama-general",
-                                       "skills":[], "tools":[]})
+            updated = {"main": configs["main"], "models": configs["models"]}
+            next(m for m in updated["models"]["models"] if m["id"] == "ollama-general")["name"] = "UI renamed general model"
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/configs", data=json.dumps(updated).encode(),
                                              headers=headers, method="PUT")
             with urllib.request.urlopen(request, timeout=5) as response:
                 save_result = json.loads(response.read())
             assert save_result["ok"] and save_result["restart_required"] is True
-            assert (ui_db.parent / "agents" / "ui-created-agent.json").exists()
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/configs", headers={"X-AO-Token": token})
             with urllib.request.urlopen(request, timeout=3) as response:
                 persisted = json.loads(response.read())
-            assert any(agent["id"] == "ui-created-agent" and agent["model_id"] == "ollama-general" for agent in persisted["agents"])
+            assert next(m for m in persisted["models"]["models"] if m["id"] == "ollama-general")["name"] == "UI renamed general model"
             assert persisted["restart_required"] is True, persisted
-            invalid = copy.deepcopy({"main": persisted["main"], "models": persisted["models"], "agents": persisted["agents"]})
+            invalid = copy.deepcopy({"main": persisted["main"], "models": persisted["models"]})
             invalid["models"]["defaults"]["model_id"] = "model-does-not-exist"
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/configs", data=json.dumps(invalid).encode(),
                                              headers=headers, method="PUT")
@@ -2911,7 +2859,7 @@ def main():
             except urllib.error.HTTPError as exc:
                 assert exc.code == 400
             # Internet nodes must use HTTPS; reject an insecure endpoint before it reaches disk.
-            bad_transport = copy.deepcopy({"main": persisted["main"], "models": persisted["models"], "agents": persisted["agents"]})
+            bad_transport = copy.deepcopy({"main": persisted["main"], "models": persisted["models"]})
             internet_node = next(node for node in bad_transport["models"]["nodes"] if node["id"] == "internet-node")
             internet_node["endpoint"] = "http://llm.example.com/v1"
             internet_node["health_url"] = "http://llm.example.com/v1/models"
@@ -2923,7 +2871,7 @@ def main():
             except urllib.error.HTTPError as exc:
                 assert exc.code == 400
             # A model profile cannot be enabled when its configured Node is disabled.
-            blocked_node = copy.deepcopy({"main": persisted["main"], "models": persisted["models"], "agents": persisted["agents"]})
+            blocked_node = copy.deepcopy({"main": persisted["main"], "models": persisted["models"]})
             qwen_profile = next(model for model in blocked_node["models"]["models"] if model["id"] == "qwen-coder")
             qwen_profile["node_id"] = "lan-node"
             qwen_profile["enabled"] = False
@@ -2950,13 +2898,11 @@ def main():
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/resources", headers={"X-AO-Token": token})
             with urllib.request.urlopen(request, timeout=3) as response:
                 resource_status = json.loads(response.read())
-            assert resource_status["ok"] and resource_status["classification_parallel"] is False
-            assert resource_status["selection_mode"] == "local_bm25" and resource_status["resource_index_auto_sync"] is True
+            assert resource_status["ok"] and resource_status["selection"] in ("local_bm25", "decision_model_parallel"), resource_status
             assert resource_status["decision_model_id"] == "liquid-d1-3b", resource_status
             assert "coding/SKILL.md" in resource_status["files"]["skills"]
             assert "coding_style.md" in resource_status["files"]["system_prompts"]
-            assert "echo.md" in resource_status["files"]["tools"]
-            assert len(resource_status["files"]["instructions"]) == 4, resource_status["files"].get("instructions")
+            assert len(resource_status["files"]["task_types"]) >= 10, resource_status["files"].get("task_types")
             payload = json.dumps({"task":"Submitted from browser UI", "priority":8, "idempotency_key":"ui-task-1"}).encode()
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/tasks", data=payload, headers=headers, method="POST")
             with urllib.request.urlopen(request, timeout=3) as response:
@@ -3030,11 +2976,14 @@ def main():
             with urllib.request.urlopen(request, timeout=3) as response:
                 after_restart = json.loads(response.read())
             assert after_restart["restart_required"] is False, after_restart
-            assert any(agent["id"] == "ui-created-agent" for agent in after_restart["agents"]), after_restart["agents"]
+            assert next(m for m in after_restart["models"]["models"] if m["id"] == "ollama-general")["name"] == "UI renamed general model"
+            # The agent listing endpoint is gone: agents are assembled per task (spec §6).
             request = urllib.request.Request(f"http://127.0.0.1:{ui_proc.ui_port}/api/agents", headers={"X-AO-Token": token})
-            with urllib.request.urlopen(request, timeout=3) as response:
-                active_agents = json.loads(response.read())
-            assert any(agent["id"] == "ui-created-agent" for agent in active_agents["agents"]), active_agents
+            try:
+                urllib.request.urlopen(request, timeout=3)
+                raise AssertionError("/api/agents must not exist")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404, exc.code
         finally:
             stop_server(ui_proc)
 

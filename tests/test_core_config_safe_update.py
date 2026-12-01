@@ -64,16 +64,15 @@ def main() -> None:
         port = free_port()
         config_path = root / "config.json"
         models_path = root / "models.json"
-        agents_dir = root / "agents"
-        shutil.copytree(PROJECT / "config" / "agents", agents_dir)
         shutil.copyfile(PROJECT / "config" / "models.json", models_path)
 
-        # Model hidden legacy fixed-role profiles that config_get intentionally omits.
-        generalist = json.loads((agents_dir / "generalist.json").read_text(encoding="utf-8"))
-        for legacy_id in ("coder", "planner", "reviewer"):
-            profile = dict(generalist, id=legacy_id, name=legacy_id.title())
-            (agents_dir / f"{legacy_id}.json").write_text(json.dumps(profile), encoding="utf-8")
-        legacy_before = {name: (agents_dir / f"{name}.json").read_bytes() for name in ("coder", "planner", "reviewer")}
+        # Profiles left by an older install: agents are now assembled per task,
+        # so the daemon must ignore these files and never modify or delete them.
+        agents_dir = root / "agents"
+        agents_dir.mkdir()
+        for legacy_id in ("generalist", "coder", "planner", "reviewer"):
+            (agents_dir / f"{legacy_id}.json").write_text(json.dumps({"id": legacy_id, "tools": ["echo"]}), encoding="utf-8")
+        legacy_before = {p.stem: p.read_bytes() for p in agents_dir.glob("*.json")}
 
         config = json.loads((PROJECT / "config" / "config.json").read_text(encoding="utf-8"))
         config["server"].update({
@@ -94,7 +93,7 @@ def main() -> None:
             "skills_dir": str(PROJECT / "skills"),
             "knowledge_dir": str(PROJECT / "knowledge"),
             "system_prompts_dir": str(PROJECT / "system_prompts"),
-            "tools_dir": str(PROJECT / "tools"),
+            "mcp_dir": str(PROJECT / "mcp"),
             "instructions_dir": str(PROJECT / "instructions"),
             "project_root": str(PROJECT),
         })
@@ -184,17 +183,15 @@ def main() -> None:
                 for name, content in legacy_before.items():
                     assert (agents_dir / f"{name}.json").read_bytes() == content
 
-            # Legacy full-bundle editor remains compatible but must not delete profiles hidden by config_get.
+            # The full-bundle editor saves main + models; there are no agent profiles any more.
             bundle = rpc(port, {"op": "config_get"})
-            assert bundle.get("ok") is True and all(name not in {a.get("id") for a in bundle.get("agents", [])}
-                                                     for name in legacy_before), bundle
-            saved = rpc(port, {
-                "op": "config_save",
-                "main": bundle["main"], "models": bundle["models"], "agents": bundle["agents"],
-            })
+            assert bundle.get("ok") is True and "agents" not in bundle, bundle
+            saved = rpc(port, {"op": "config_save", "main": bundle["main"], "models": bundle["models"],
+                               "agents": [{"id": "ignored"}]})
             assert saved.get("ok") is True, saved
+            assert sorted(p.stem for p in agents_dir.glob("*.json")) == sorted(legacy_before), "old profiles changed"
             for name, content in legacy_before.items():
-                assert (agents_dir / f"{name}.json").read_bytes() == content, f"legacy profile {name} deleted by full save"
+                assert (agents_dir / f"{name}.json").read_bytes() == content, f"legacy profile {name} touched by full save"
 
             print("core safe config update runtime tests passed")
         finally:

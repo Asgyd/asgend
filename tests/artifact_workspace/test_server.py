@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULE_PATH = ROOT / "tools" / "artifact_workspace" / "server.py"
+MODULE_PATH = ROOT / "mcp" / "artifact_workspace" / "server.py"
 spec = importlib.util.spec_from_file_location("asgend_artifact_workspace", MODULE_PATH)
 server = importlib.util.module_from_spec(spec)
 assert spec and spec.loader

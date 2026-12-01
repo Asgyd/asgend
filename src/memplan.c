@@ -61,8 +61,9 @@ long memplan_reserve_mb(const MemplanProfile *profile) {
 
 int memplan_tier_parallel_cap(const char *tier, int cpus) {
     if (!tier || !*tier) return 2;
-    if (!strcasecmp(tier, "high") || !strcasecmp(tier, "large") || !strcasecmp(tier, "analysis") ||
-        !strcasecmp(tier, "decision")) return 1;
+    /* The decision model serves the four parallel profile selections (spec §4.3). */
+    if (!strcasecmp(tier, "decision")) return 4;
+    if (!strcasecmp(tier, "high") || !strcasecmp(tier, "large") || !strcasecmp(tier, "analysis")) return 1;
     if (!strcasecmp(tier, "medium")) return 2;
     if (!strcasecmp(tier, "fast")) return 3;
     if (!strcasecmp(tier, "ultra-fast") || !strcasecmp(tier, "ultrafast") || !strcasecmp(tier, "ultra_fast")) {

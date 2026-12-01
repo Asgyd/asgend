@@ -78,8 +78,6 @@ def wait_for(predicate, timeout=8, label="condition"):
 
 
 def start_server(root: Path, port: int):
-    agents_dir = root / "agents"
-    shutil.copytree(PROJECT / "config" / "agents", agents_dir)
     models_path = root / "models.json"
     shutil.copyfile(PROJECT / "config" / "models.json", models_path)
     config = {
@@ -91,12 +89,11 @@ def start_server(root: Path, port: int):
         "local_llm": {"enabled": False, "base_url": "http://127.0.0.1:11434/v1", "model": "mock-model",
                       "api_key": "", "timeout_seconds": 5, "temperature": 0.0},
         "paths": {"asgend_home": str(root / "asgend-home"),
-                  "agents_dir": str(agents_dir),
                   "models_config": str(models_path),
                   "skills_dir": str(PROJECT / "skills"),
                   "knowledge_dir": str(PROJECT / "knowledge"),
                   "system_prompts_dir": str(PROJECT / "system_prompts"),
-                  "tools_dir": str(PROJECT / "tools"),
+                  "mcp_dir": str(PROJECT / "mcp"),
                   "instructions_dir": str(PROJECT / "instructions")},
         "mcp": {"servers": []},
         "lsp": {"servers": []},

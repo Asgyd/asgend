@@ -90,8 +90,6 @@ class CompiledCCoreNodeAgentE2E(CPTestCase):
         self.core_proc = None
         self.agent = None
 
-        agents_dir = config_dir / "agents"
-        shutil.copytree(PROJECT / "config" / "agents", agents_dir)
         models_path = config_dir / "models.json"
         shutil.copyfile(PROJECT / "config" / "models.json", models_path)
         (self.core_root / "instructions").mkdir()
@@ -118,12 +116,11 @@ class CompiledCCoreNodeAgentE2E(CPTestCase):
             },
             "paths": {
                 "asgend_home": str(self.core_home),
-                "agents_dir": str(agents_dir),
                 "models_config": str(models_path),
                 "skills_dir": str(PROJECT / "skills"),
                 "knowledge_dir": str(PROJECT / "knowledge"),
                 "system_prompts_dir": str(PROJECT / "system_prompts"),
-                "tools_dir": str(PROJECT / "tools"),
+                "mcp_dir": str(PROJECT / "mcp"),
                 "instructions_dir": str(self.core_root / "instructions"),
                 "project_root": str(PROJECT),
             },

@@ -52,7 +52,7 @@ jobs:
       - name: Install shared API and artifact-workspace test dependencies
         working-directory: ${{ github.workspace }}
         run: |
-          python -m pip install --disable-pip-version-check -r tests/contracts/requirements.txt -r tools/artifact_workspace/requirements.txt
+          python -m pip install --disable-pip-version-check -r tests/contracts/requirements.txt -r mcp/artifact_workspace/requirements.txt
           sudo apt-get update
           sudo apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress poppler-utils
       - name: Run MCP artifact workspace and Office visual-preview tests

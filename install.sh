@@ -18,8 +18,8 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_DIR" --parallel
 ctest --test-dir "$BUILD_DIR" --output-on-failure
 
-install -d -m 700 "$CONFIG_HOME" "$CONFIG_HOME/data" "$CONFIG_HOME/orchestrator/agents" "$CONFIG_HOME/instructions"
-install -d -m 755 "$CONFIG_HOME/skills" "$CONFIG_HOME/knowledge" "$CONFIG_HOME/prompts" "$CONFIG_HOME/tools" "$CONFIG_HOME/ui" "$DATA_HOME" "$BIN_HOME" "$LIB_HOME" "$INCLUDE_HOME"
+install -d -m 700 "$CONFIG_HOME" "$CONFIG_HOME/data" "$CONFIG_HOME/instructions"
+install -d -m 755 "$CONFIG_HOME/skills" "$CONFIG_HOME/knowledge" "$CONFIG_HOME/prompts" "$CONFIG_HOME/mcp" "$CONFIG_HOME/ui" "$DATA_HOME" "$BIN_HOME" "$LIB_HOME" "$INCLUDE_HOME"
 install -m 755 "$BUILD_DIR/agent-orchestrator" "$BIN_HOME/asgend-orchestrator"
 install -m 755 "$BUILD_DIR/asgend-cli" "$BIN_HOME/asgend-cli"
 install -m 755 "$BUILD_DIR/asgend-memory" "$BIN_HOME/asgend-memory"
@@ -36,17 +36,14 @@ fi
 if [[ ! -e "$CONFIG_HOME/models.json" ]]; then
   install -m 600 "$ROOT_DIR/config/models.json" "$CONFIG_HOME/models.json"
 fi
-for src in "$ROOT_DIR/config/agents/"*.json; do
-  [[ -f "$src" ]] || continue
-  dst="$CONFIG_HOME/orchestrator/agents/$(basename "$src")"
-  [[ -e "$dst" ]] || install -m 600 "$src" "$dst"
-done
-for item in skills knowledge tools; do
+for item in skills knowledge; do
   if [[ -d "$ROOT_DIR/$item" ]]; then
     cp -an "$ROOT_DIR/$item/." "$CONFIG_HOME/$item/"
   fi
 done
 cp -an "$ROOT_DIR/system_prompts/." "$CONFIG_HOME/prompts/"
+# MCP server descriptions only; the bundled server itself stays in the source tree.
+find "$ROOT_DIR/mcp" -maxdepth 1 -name '*.md' -exec cp -n {} "$CONFIG_HOME/mcp/" \;
 cp -an "$ROOT_DIR/instructions/." "$CONFIG_HOME/instructions/"
 # Always refresh the application-owned frontend assets on upgrade. cp -an would
 # leave old versions in place forever when the target already exists.
@@ -54,7 +51,8 @@ cp -an "$ROOT_DIR/instructions/." "$CONFIG_HOME/instructions/"
 cp -an "$ROOT_DIR/clients/asgend_flutter" "$DATA_HOME/"
 
 # Align relative paths in old and fresh configurations with the canonical installed layout.
-# This also repairs the prior config/agents vs orchestrator/agents mismatch without deleting data.
+# Pre-created agent profiles are obsolete (agents are assembled per task); old
+# directories are left untouched and paths.agents_dir is dropped.
 python3 - "$CONFIG_HOME" <<'PY'
 import json
 import secrets
@@ -81,11 +79,13 @@ def choose_dir(key, candidates, default):
             return
     paths[key] = default
 
-choose_dir("agents_dir", ["orchestrator/agents", "agents", "config/agents"], "orchestrator/agents")
+paths.pop("agents_dir", None)
 choose_dir("skills_dir", ["skills"], "skills")
 choose_dir("knowledge_dir", ["knowledge"], "knowledge")
 choose_dir("system_prompts_dir", ["prompts", "system_prompts"], "prompts")
-choose_dir("tools_dir", ["tools"], "tools")
+if "mcp_dir" not in paths:
+    paths.pop("tools_dir", None)
+choose_dir("mcp_dir", ["mcp"], "mcp")
 
 models_path = paths.get("models_config", "")
 mp = Path(models_path) if models_path else Path("nonexistent")
@@ -111,7 +111,7 @@ models_file = root / paths.get("models_config", "models.json")
 if models_file.exists():
     models_file.chmod(0o600)
 print("Configuration paths aligned:")
-for key in ("agents_dir", "models_config", "skills_dir", "knowledge_dir", "system_prompts_dir", "tools_dir", "instructions_dir"):
+for key in ("models_config", "skills_dir", "knowledge_dir", "system_prompts_dir", "mcp_dir", "instructions_dir"):
     print(f"  {key}: {paths[key]}")
 print("UI remains disabled by default.")
 print("ASGEND_CORE_TOKEN=" + server["auth_token"])

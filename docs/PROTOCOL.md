@@ -25,7 +25,7 @@
 | `task.answer` | `answer` | `resources.list` | `resources` |
 | `task.cancel` | `cancel` | `mcp.status` | `mcp_status` |
 | `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
-| `queue.dead_letters` | `dead_letters` | `agents.list` | `list_agents` (устаревает, D-009) |
+| `queue.dead_letters` | `dead_letters` | | |
 
 Параметры методов совпадают с полями операций, описанными ниже. Результат — объект ответа операции без поля `ok`.
 
@@ -78,7 +78,6 @@ config_update_settings
 dead_letters
 events
 health
-list_agents
 list_tasks
 lsp_diagnostics
 mcp_status
@@ -114,13 +113,12 @@ workspace_write
 | `answer` | `task_id`, non-empty `answer` | `task_id`, `status` |
 | `artifact_list` | `task_id` | `artifacts` array, `truncated`, `count`, skip counters |
 | `cancel` | `task_id` | `task_id`, `status` |
-| `config_get` | none | `main` object, `models` object, `agents` array, `restart_required` boolean |
-| `config_save` | `main` object, `models` object, `agents` array | `restart_required` boolean, `message` string |
+| `config_get` | none | `main` object, `models` object, `restart_required` boolean |
+| `config_save` | `main` object, `models` object | `restart_required` boolean, `message` string |
 | `config_update_settings` | non-empty `settings` object using the allow-listed keys | `restart_required` boolean, `message` string |
 | `dead_letters` | none; optional integer `limit` | `dead_letters` array |
 | `events` | `task_id`; optional integer `after_id` and `limit` | `events` array |
 | `health` | none | `tasks_by_status` object, integer counters, boolean flags |
-| `list_agents` | none | `agents` array; each row has string `id` |
 | `list_tasks` | none; optional integer `limit` and string `status` | `tasks` array |
 | `lsp_diagnostics` | non-empty `file_path` | `diagnostics` string |
 | `mcp_status` | none | `servers` array |
@@ -149,21 +147,20 @@ A required task ID is resolved before any follow-on field validation for task-sc
 
 Additional operations not expanded in the examples below:
 
-- `config_get`: returns the legacy administrative config bundle (`main`, `models`, `agents`) and `restart_required`. Treat it as privileged because configuration can contain executable model/agent commands and credentials.
-- `config_save`: legacy full-bundle write of `main`, `models`, and `agents`. It is not the safe guided-settings API; clients editing a small set of runtime settings should prefer `config_update_settings`, which has an allow-list and does not replace model registries or agent profiles.
+- `config_get`: returns the administrative config bundle (`main`, `models`) and `restart_required`. Treat it as privileged because configuration can contain executable model commands and credentials.
+- `config_save`: full-bundle write of `main` and `models`; an `agents` field from older clients is ignored (agents are assembled per task, spec §6). It is not the safe guided-settings API; clients editing a small set of runtime settings should prefer `config_update_settings`, which has an allow-list and does not replace model registries.
 - `models`: returns the model runtime snapshot, including ordinary LLMs, decision models, and nodes. `model_enable`, `model_disable`, `model_start`, and `model_stop` act on a `model_id` and a `kind` of `llm` or `decision`; start/stop can take substantially longer than a normal RPC.
 - `resources`: returns the core's discovered resource catalog grouped by category.
 - `mcp_status`: returns the current MCP server status records.
 - `lsp_diagnostics`: runs host-side LSP diagnostics for a `file_path` under the configured project root. Diagnostics run on the machine hosting the core, not on the client device; the client path is validated by the core.
 
 - `{"op":"ping"}`: liveness and version.
-- `{"op":"list_agents"}`: configured agent IDs, names and descriptions.
 - `{"op":"health"}`: counts of jobs by state plus worker/scheduling information.
 - `{"op":"list_tasks","limit":100,"status":"queued"}`: up to 200 tasks with priority, retry schedule and timestamps; `status` is optional and validated.
 - `{"op":"dead_letters","limit":50}`: inspect terminal `failed` tasks, including the last error, attempts and task title.
 - `{"op":"retry_task","task_id":"task-..."}`: manually redrive a failed task. One additional attempt is granted, while the historical attempt count and event history are preserved.
-- `{"op":"config_update_settings","settings":{"runtime":{"workers":4}}}`: schema-validated, allow-listed partial update of only `server.max_connections`, `server.request_timeout_seconds`, `runtime.workers`, `runtime.queue_max_pending`, `runtime.max_retries`, `runtime.priority_aging_seconds`, and the documented `sandbox` boolean/resource-limit fields. Unknown sections/keys and type/range mismatches are rejected before a write. The operation merges into the existing main config, validates the complete candidate with `config_load`, writes a private temporary file, retains a temporary rollback copy until the atomic replacement is durable, then cleans up the rollback file. It never writes `models.json` or agent profiles and returns `restart_required: true`; the active process continues using its in-memory settings until restart. Use this operation for guided client settings; `config_save` remains the legacy full-bundle administrative editor contract.
-- `{"op":"submit","task":"...","session_id":"optional","agent":"generalist","idempotency_key":"optional-stable-key","priority":5}`: persist and enqueue; returns a `task_id`. Priority is an integer `0..9` (9 is highest, default 5). Queue scheduling uses priority aging so long-waiting low-priority tasks eventually catch up.
+- `{"op":"config_update_settings","settings":{"runtime":{"workers":4}}}`: schema-validated, allow-listed partial update of only `server.max_connections`, `server.request_timeout_seconds`, `runtime.workers`, `runtime.queue_max_pending`, `runtime.max_retries`, `runtime.priority_aging_seconds`, and the documented `sandbox` boolean/resource-limit fields. Unknown sections/keys and type/range mismatches are rejected before a write. The operation merges into the existing main config, validates the complete candidate with `config_load`, writes a private temporary file, retains a temporary rollback copy until the atomic replacement is durable, then cleans up the rollback file. It never writes `models.json` and returns `restart_required: true`; the active process continues using its in-memory settings until restart. Use this operation for guided client settings; `config_save` remains the legacy full-bundle administrative editor contract.
+- `{"op":"submit","task":"...","session_id":"optional","idempotency_key":"optional-stable-key","priority":5}`: persist and enqueue; returns a `task_id`. The orchestrator classifies the task and assembles a flexible agent for it; a legacy `agent` field is ignored. Priority is an integer `0..9` (9 is highest, default 5). Queue scheduling uses priority aging so long-waiting low-priority tasks eventually catch up.
 - `{"op":"status","task_id":"task-..."}`: lifecycle state, attempts, timestamps (including `next_attempt_at` when delayed) and result, if available.
 - `{"op":"cancel","task_id":"task-..."}`: cancels queued work or requests cooperative cancellation for a running task.
 - `{"op":"events","task_id":"task-...","after_id":0,"limit":100}`: returns ordered persisted events after the supplied event ID, bounded by `limit`; clients should advance their cursor only after accepting events and should deduplicate by event ID across reconnects.
@@ -195,7 +192,6 @@ When `ui.enabled` is true, open `http://127.0.0.1:<ui.port>/` and enter `ui.auth
 | HTTP | RPC |
 |---|---|
 | `GET /api/health` | `health` |
-| `GET /api/agents` | `list_agents` |
 | `GET /api/tasks?status=<status>` | `list_tasks` (limit 100) |
 | `POST /api/tasks` | `submit` (body is the submit object without `op`) |
 | `GET /api/tasks/<id>` | `status` |
@@ -212,13 +208,13 @@ Malformed JSON bodies and unknown `action` values on known endpoints return HTTP
 
 Administrative model/config endpoints (same `X-AO-Token`):
 
-- `GET /api/configs`: read the current `config/config.json`, `config/models.json`, and `config/agents/*.json` from disk plus `restart_required`.
-- `PUT /api/configs`: validate and save `{ "main": object, "models": object, "agents": array }`. The configured agent/model paths are pinned to the active config tree. Invalid IDs, duplicate IDs or references to nonexistent model IDs are rejected.
+- `GET /api/configs`: read the current main config and model registry from disk plus `restart_required`.
+- `PUT /api/configs`: validate and save `{ "main": object, "models": object }`. The model registry path is pinned to the active config tree. Invalid IDs, duplicate IDs or references to nonexistent model IDs are rejected.
 - `GET /api/models`: runtime status of ordinary LLMs, decision models and Nodes.
 - `POST /api/models/llm/<id>/start`, `POST /api/models/llm/<id>/stop`: manage a local LLM process.
 - `POST /api/models/decision/<id>/start`, `POST /api/models/decision/<id>/stop`: manage a decision-model process.
 - `POST /api/models/{llm|decision}/<id>/enable`, `POST /api/models/{llm|decision}/<id>/disable`: change the persisted enabled flag; enabling a model attached to a disabled/missing node is rejected.
-- `GET /api/resources`: dynamically scanned `.md` file names grouped by `skills`, `system_prompts`, `tools`, `knowledge`, and `instructions`, plus the active decision-model ID and parallel-classification flag.
+- `GET /api/resources`: dynamically scanned `.md` file names grouped by `skills`, `system_prompts`, `mcp`, `knowledge` and `task_types`, plus the decision-model ID, its availability, the selection mode and the `[orchestrator]` parameters.
 
 The configuration editor is privileged because model profiles contain executable commands. Keep UI on loopback and protect the token like an administrator credential. Saving writes the real JSON files; a running process continues to use its in-memory snapshot until restarted, and `restart_required` makes that difference visible.
 

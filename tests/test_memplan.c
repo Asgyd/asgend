@@ -41,7 +41,7 @@ static void test_reserve_and_tiers(void) {
     p.reserve_mb = 1500;
     assert(memplan_reserve_mb(&p) == 1500);   /* configured reserve wins */
     assert(memplan_tier_parallel_cap("high", 16) == 1);
-    assert(memplan_tier_parallel_cap("decision", 16) == 1);
+    assert(memplan_tier_parallel_cap("decision", 16) == 4);
     assert(memplan_tier_parallel_cap("medium", 16) == 2);
     assert(memplan_tier_parallel_cap("fast", 16) == 3);
     assert(memplan_tier_parallel_cap("ultra-fast", 16) == 8);

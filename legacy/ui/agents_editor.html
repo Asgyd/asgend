@@ -1,0 +1,20 @@
+<!-- Removed in phase 3 (spec §6): agent selector and settings view. Originally in ui/index.html. -->
+            <div class="settings-view" id="settings-agents">
+              <div class="section-head"><p class="muted small">Профили хранятся в <code>config/agents/&lt;id&gt;.json</code>.</p><button type="button" id="addAgent" class="btn">Добавить профиль</button></div>
+              <div class="agents">
+                <div id="agentsList" class="list"></div>
+                <form id="agentForm" class="form hidden">
+                  <label>ID<input id="agentId" readonly></label>
+                  <label>Название<input id="agentName" maxlength="200"></label>
+                  <label>Описание<input id="agentDescription" maxlength="2000"></label>
+                  <label>Модель<select id="agentModel"></select></label>
+                  <label>System prompt<textarea id="agentPrompt" rows="8"></textarea></label>
+                  <div class="two">
+                    <label>Инструменты, по одному на строку<textarea id="agentTools" rows="5" spellcheck="false"></textarea></label>
+                    <label>Skills, по одному на строку<textarea id="agentSkills" rows="5" spellcheck="false"></textarea></label>
+                  </div>
+                  <div><button type="button" id="removeAgent" class="text-btn danger">Удалить профиль</button></div>
+                </form>
+              </div>
+            </div>
+

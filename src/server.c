@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "orchestration.h"
 #include "artifacts.h"
 
 #include <errno.h>
@@ -692,20 +693,6 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         if (models) json_object_object_add(out, "model_status", models);
         return out;
     }
-    if (strcmp(op, "list_agents") == 0) {
-        json_object *out = make_reply(true, NULL);
-        json_object *arr = json_object_new_array();
-        for (size_t i = 0; i < rt->agent_count; ++i) {
-            json_object *a = json_object_new_object();
-            json_add_string(a, "id", rt->agents[i].id);
-            json_add_string(a, "name", rt->agents[i].name);
-            json_add_string(a, "description", rt->agents[i].description);
-            json_add_string(a, "model_id", rt->agents[i].model_id);
-            json_object_array_add(arr, a);
-        }
-        json_object_object_add(out, "agents", arr);
-        return out;
-    }
     if (strcmp(op, "health") == 0) {
         char db_err[512] = {0};
         json_object *queue = db_queue_health(rt, db_err, sizeof(db_err));
@@ -871,7 +858,7 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         return workspace_write_reply(rt, task_id, path, content, content_size);
     }
     if (strcmp(op, "submit") == 0) {
-        const char *task = NULL, *session_id = NULL, *idem = NULL, *agent_id = NULL;
+        const char *task = NULL, *session_id = NULL, *idem = NULL;
         int priority = 5;
         if (json_get_string(request, "task", &task) != 0 && json_get_string(request, "prompt", &task) != 0)
             return make_reply(false, "task is required and must be a string");
@@ -879,10 +866,8 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         if (strlen(task) > 100000) return make_reply(false, "task exceeds 100000 bytes");
         (void)json_get_string(request, "session_id", &session_id);
         (void)json_get_string(request, "idempotency_key", &idem);
-        (void)json_get_string(request, "agent", &agent_id);
         if (session_id && strlen(session_id) > 128) return make_reply(false, "session_id exceeds 128 bytes");
         if (idem && strlen(idem) > 128) return make_reply(false, "idempotency_key exceeds 128 bytes");
-        if (agent_id && !agent_find(rt, agent_id)) return make_reply(false, "unknown agent id");
         json_object *priority_obj = NULL;
         if (json_object_object_get_ex(request, "priority", &priority_obj)) {
             if (!priority_obj || json_object_get_type(priority_obj) != json_type_int) return make_reply(false, "priority must be an integer in 0..9");
@@ -1022,7 +1007,7 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         json_add_string(out, "status", "queued");
         return out;
     }
-    return make_reply(false, "unsupported op; use ping, health, list_agents, submit, status, list_tasks, events, answer, cancel, workspace operations, plan_list/plan_add/plan_update/plan_delete/plan_wait, config, models, resources and mcp_status");
+    return make_reply(false, "unsupported op; use ping, health, submit, status, list_tasks, events, answer, cancel, workspace operations, plan_list/plan_add/plan_update/plan_delete/plan_wait, config, models, resources and mcp_status");
 }
 
 static void connection_release(Runtime *rt, int fd) {
@@ -1277,7 +1262,7 @@ static int http_status_for_rpc_result(json_object *result) {
         {"queue is full", 429}, {"queue capacity reached", 429},
         {"not found", 404}, {"does not exist", 404}, {"no task matches", 404},
         {"required", 400}, {"invalid", 400}, {"must be", 400}, {"must not", 400},
-        {"exceeds ", 400}, {"too long", 400}, {"unsupported op", 400}, {"unknown agent", 400},
+        {"exceeds ", 400}, {"too long", 400}, {"unsupported op", 400},
         {"unknown plan scope", 400}, {"path is unsafe", 400}, {"limit must", 400},
         {"offset must", 400}, {"priority must", 400},
     };
@@ -1433,7 +1418,6 @@ static json_object *http_build_rpc_command(const HttpRequest *req, const char *p
     *status = 404;
 
     if (get && strcmp(path, "/api/health") == 0) return rpc_command("health");
-    if (get && strcmp(path, "/api/agents") == 0) return rpc_command("list_agents");
     if (get && strcmp(path, "/api/dead_letters") == 0) {
         command = rpc_command("dead_letters");
         json_object_object_add(command, "limit", json_object_new_int(100));
@@ -1881,7 +1865,7 @@ static const char *const RPC_METHODS[][2] = {
     {"models.list", "models"}, {"model.enable", "model_enable"}, {"model.disable", "model_disable"},
     {"model.start", "model_start"}, {"model.stop", "model_stop"},
     {"resources.list", "resources"}, {"mcp.status", "mcp_status"}, {"lsp.diagnostics", "lsp_diagnostics"},
-    {"agents.list", "list_agents"},
+
 };
 
 enum {

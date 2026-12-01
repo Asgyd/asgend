@@ -138,8 +138,12 @@ def run(root: Path) -> None:
             reply = integration.rpc(port, {"op": "events", "task_id": cancel_id, "limit": 500}, token=TOKEN, timeout=4)
             require(reply.get("ok") is True, "events lookup for cancellation fixture should succeed", reply)
             rows = reply.get("events", [])
-            return rows if any(row.get("type") == "llm_status" and
-                               row.get("payload", {}).get("status") == "streaming" for row in rows) else None
+            # Classification and profile selection stream first and finish quickly;
+            # wait for the deliberately stalled stream that follows the profile.
+            profile_at = next((row["event_id"] for row in rows if row.get("type") == "profile_selected"), None)
+            return rows if profile_at is not None and any(
+                row.get("type") == "llm_status" and row["event_id"] > profile_at and
+                row.get("payload", {}).get("status") == "streaming" for row in rows) else None
 
         integration.wait_for(stream_started, timeout=8, label="model stream begins before RPC cancel")
         cancel_reply = integration.rpc(port, {"op": "cancel", "task_id": cancel_id}, token=TOKEN, timeout=4)
