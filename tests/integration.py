@@ -2214,7 +2214,7 @@ def main():
                                label="task pauses for user clarification")
             question = waiting["result"]["question"]
             assert "Where should this be deployed?" in question["question"] and len(question["options"]) == 3, waiting
-            event_rows = rpc(mcp_port, {"op": "events", "task_id": task["task_id"]})
+            event_rows = rpc(mcp_port, {"op": "events", "task_id": task["task_id"], "limit": 2000})
             assert event_rows["ok"] and any(row["type"] == "question" for row in event_rows["events"]), event_rows
             answer = rpc(mcp_port, {"op": "answer", "task_id": task["task_id"], "option_id": "local", "answer": "Locally on this device"})
             assert answer["ok"] and answer["status"] == "queued", answer
@@ -2733,7 +2733,7 @@ def main():
                                      label="agent requests user input")
             agent_question = waiting_agent["result"]["question"]
             assert "implementation strategy" in agent_question["question"].lower(), waiting_agent
-            before_answer_events = rpc(managed_port, {"op": "events", "task_id": asked["task_id"]})["events"]
+            before_answer_events = rpc(managed_port, {"op": "events", "task_id": asked["task_id"], "limit": 2000})["events"]
             assert any(event["type"] == "agent_question" for event in before_answer_events), before_answer_events
             answer_reply = rpc(managed_port, {"op": "answer", "task_id": asked["task_id"],
                                                 "option_id": "minimal", "answer": "Smallest safe change"})
@@ -2745,7 +2745,7 @@ def main():
             print("[integration] managed clarification completed", flush=True)
             assert len(agent_resumed["result"]["formalization"]) == 3, agent_resumed["result"].get("formalization")
             assert len(agent_resumed["result"]["agent_results"]) == 3, agent_resumed["result"].get("agent_results")
-            completed_events = rpc(managed_port, {"op": "events", "task_id": asked["task_id"]})["events"]
+            completed_events = rpc(managed_port, {"op": "events", "task_id": asked["task_id"], "limit": 2000})["events"]
             step_one_starts = [event for event in completed_events if event["type"] == "subtask_started" and "1/3" in event["message"]]
             assert len(step_one_starts) == 1, step_one_starts
 
