@@ -2334,6 +2334,12 @@ static int serve_until_stopped(Runtime *rt, char *err, size_t err_size) {
         owner[count++] = i;
     }
     while (!rt->stopping) {
+        if (rt->reload_requested) {
+            rt->reload_requested = 0;
+            char reload_err[512] = {0};
+            if (models_reload_planner(rt, reload_err, sizeof(reload_err)) != 0)
+                fprintf(stderr, "config reload failed, keeping previous settings: %s\n", reload_err);
+        }
         int ready = poll(fds, count, 250);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return listener_error(err, err_size, "poll listeners: %s", strerror(errno));

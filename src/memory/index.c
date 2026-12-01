@@ -760,6 +760,7 @@ static int stage_file(ScanContext *ctx, const char *relative_path, const char *e
     const char *status = "indexed";
     const char *error_text = NULL;
     char hash[65] = {0};
+    char hash_error[ASGEND_MEMORY_ERROR_MAX] = {0};  /* error_text may point here until the bind below */
     bool hash_ready = false;
 
     if (st->st_size < 0 || (uint64_t)st->st_size > ctx->max_file_size) {
@@ -772,7 +773,6 @@ static int stage_file(ScanContext *ctx, const char *relative_path, const char *e
         hash_ready = true;
         if (!strcmp(old_status, "too_large")) status = "too_large";
     } else {
-        char hash_error[ASGEND_MEMORY_ERROR_MAX] = {0};
         int rc = hash_open_file(dirfd, name, st, ctx->max_file_size, hash, hash_error, sizeof(hash_error));
         if (rc == 0) hash_ready = true;
         else if (rc == -2) { status = "too_large"; error_text = hash_error[0] ? hash_error : "file exceeds configured size limit"; }

@@ -742,7 +742,8 @@ static json_object *run_decomposition(Runtime *rt, const char *task, const char 
 static void stop_task_model_if_managed(Runtime *rt, const char *model_id, bool decision,
                                         const char *task_id, const char *reason) {
     const LocalModel *profile = model_find(rt, model_id, decision);
-    if (!profile || !profile->executable[0]) return;
+    /* By default models stay warm and are evicted by LRU only under memory pressure (§7.3). */
+    if (!profile || !profile->executable[0] || rt->config.memory_keep_loaded) return;
     char stop_err[512] = {0};
     if (model_stop(rt, model_id, decision, stop_err, sizeof(stop_err)) == 0) {
         char message[512];

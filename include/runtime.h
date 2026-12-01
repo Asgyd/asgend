@@ -74,6 +74,8 @@ typedef struct {
     char node_id[AO_MAX_ID];
     char location_type[32];
     char tier[24];
+    char capabilities[128];   /* text,vision,audio,any-to-any,embedding,stt */
+    int max_context_tokens;   /* upper bound for automatic context; 0 = planner default */
     int ram_estimate_mb;
     int vram_estimate_mb;
     /* Runtime-only measurements/caches: never written back into model configuration. */
@@ -87,6 +89,9 @@ typedef struct {
     int planned_parallel;
     int loaded_parallel;
     int active_requests;
+    uint64_t last_used_tick;  /* LRU order for eviction */
+    long loaded_ram_mb;       /* planned footprint of the running process */
+    long loaded_vram_mb;
     size_t cached_prompt_buckets[8];
     int cached_context_per_request[8];
     unsigned int context_cache_next;
@@ -223,7 +228,14 @@ typedef struct {
     int ui_port;
     char ui_auth_token[256];
     char ui_dir[AO_MAX_PATH];
-    char ui_mode[16];            /* "normal" | "debug": orchestrator events visible in clients */
+    char ui_mode[16];                /* "normal" | "debug": orchestrator events visible in clients */
+    /* [memory]: model memory planner (spec §7). */
+    long memory_reserve_mb;          /* OS reserve; -1 = automatic */
+    char memory_gpu_mode[16];        /* auto | uma | discrete | none */
+    bool memory_keep_loaded;         /* keep models warm; evict by LRU only under pressure */
+    int memory_max_context_tokens;   /* upper bound for automatic context; 0 = 131072 */
+    long memory_simulate_ram_mb;     /* [memory.simulate] ram_mb; 0 = use the real machine */
+    long memory_simulate_vram_mb;    /* [memory.simulate] vram_mb (carve-out on UMA, device memory on discrete) */
     bool sandbox_enabled;
     bool sandbox_require_landlock;
     bool sandbox_allow_network;
@@ -302,6 +314,7 @@ struct Runtime {
     LSPServer lsp_servers[AO_MAX_LSP_SERVERS];
     size_t lsp_server_count;
     volatile sig_atomic_t stopping;
+    volatile sig_atomic_t reload_requested;  /* SIGHUP: re-read hot-reloadable settings */
     pthread_t *workers;
     int worker_count;
     int listen_fd;
@@ -323,6 +336,8 @@ json_object *config_editor_get(Runtime *rt, char *err, size_t err_size);
 int config_editor_save(Runtime *rt, json_object *body, char *err, size_t err_size);
 int config_editor_update_settings(Runtime *rt, json_object *request, char *err, size_t err_size);
 int models_start_autostart(Runtime *rt, char *err, size_t err_size);
+/* Re-read config and apply hot-reloadable sections ([memory]); others need a restart. */
+int models_reload_planner(Runtime *rt, char *err, size_t err_size);
 void models_stop_all(Runtime *rt);
 int curl_runtime_init(void);
 int model_start(Runtime *rt, const char *id, bool decision, char *err, size_t err_size);

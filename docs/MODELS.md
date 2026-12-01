@@ -127,8 +127,30 @@ config/
 
 ## Динамический планировщик памяти
 
-Для каждой управляемой модели ядро измеряет размер весов на диске и кэширует результат; GGUF metadata (когда читается) используется для оценки KV-cache на токен. Контекст запрашивается автоматически по текущему prompt и tool schemas: целевой размер кэшируется по prompt bucket, а минимальный размер включает расчётный вход плюс запас на ответ. В конфигурации не нужно вручную задавать контекст модели.
+Политика вынесена в чистый модуль `src/memplan.c` (`include/memplan.h`), который работает над явным профилем машины и потому тестируется на симулированных UMA- и дискретных конфигурациях (`tests/test_memplan.c`). `src/models.c` собирает профиль (`/proc/meminfo`, cgroup, sysfs DRM, `nvidia-smi`, Tegra) и применяет решения планировщика.
 
-Ресурсный план берёт `MemAvailable` и ограничения cgroup, реальный PSS/RSS процессов, свободную/общую VRAM и per-process GPU usage, если драйвер это сообщает. Для shared/UMA модельные веса и KV-cache учитываются в общем пуле RAM, без повторного вычитания как отдельной VRAM. Около 12.5% RAM (с нижней/верхней границей и ограничением относительно размера системы) резервируется для ОС, аллокатора и файлового кэша. Планировщик сначала пытается сохранить максимальный parallel cap по tier и постепенно уменьшает контекст до prompt-safe минимума. Если минимальный план невозможен даже при потенциальном освобождении остальных моделей, запуск отклоняется сразу; если он физически помещается, но сейчас RAM/VRAM заняты, планировщик ждёт освобождения ресурсов до timeout.
+**KV-cache.** `2 · n_layers · n_kv_heads · head_dim · bytes(kv)` на токен; K и V считаются отдельно (`--cache-type-k/-v`, `-ctk/-ctv`: f32, f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0 с учётом блочных масштабов). Форма берётся из метаданных GGUF (`*.block_count`, `*.attention.head_count_kv`, `*.attention.key_length/value_length` или `embedding_length / head_count`). Без метаданных используется консервативная оценка.
 
-Снимок `/api/resources`/`models` показывает `ram_available_mb`, `ram_without_models_estimated_mb`, `running_model_pss_total_mb`, данные по каждому обнаруженному процессу, `disk_size_bytes`, `kv_bytes_per_token_estimate`, `estimated_context_tokens`, `estimated_kv_cache_mb`, `loaded_parallel` и `actual_gpu_memory_mb` (либо `-1`, если per-process GPU usage недоступен). `ram_without_models_estimated_mb` является оценкой (`MemAvailable` плюс PSS известных inference-процессов, с ограничением total/cgroup), а не способом восстановить точно доступную память, которая была бы до запуска моделей. Память удалённого endpoint провайдер должен измерять сам.
+**Пул памяти.** Режим определяется автоматически: дискретная GPU (`nvidia-smi`, sysfs `mem_info_vram_*`), UMA (AMD APU с малым carve-out, Intel iGPU, Tegra/Jetson — `/etc/nv_tegra_release`) или только CPU; `[memory].gpu_mode` переопределяет результат. На UMA веса и KV-cache учитываются **один раз** в общем пуле: свободная часть firmware carve-out добавляется к `MemAvailable` один раз, апертура GTT — это та же системная RAM и не добавляется никогда. На дискретной GPU ~80% весов и ~75% KV относятся к VRAM, остальное и runtime-буферы — к RAM. Из пула вычитается резерв ОС (`reserve_mb`, по умолчанию 12.5% RAM в пределах 768–4096 МБ и не более трети RAM).
+
+**Контекст и parallel.** Контекст на запрос = вход + ожидаемый ответ + запас, округление до 512, в пределах `[2048, max_context_tokens]`; минимум — вход + 512 токенов ответа. Потолок parallel по тиру: high/decision — 1, medium — 2, fast — 3, ultra-fast — `max(4, min(cpus, 8))`. Сначала сохраняется наибольший parallel, затем наибольший контекст, уменьшаемый шагом 512 до минимума.
+
+**Тёплые модели и LRU.** При `keep_loaded = true` (по умолчанию) модель после задачи остаётся загруженной. Если новой модели не хватает памяти даже на минимальный контекст, планировщик останавливает простаивающие модели в порядке давности использования, пока требование не поместится; модели с активными запросами и закреплённые (`start_at_boot`) не вытесняются. Если план невозможен даже на пустой машине, запуск отклоняется сразу; если он помещается, но память занята, планировщик ждёт до таймаута запуска.
+
+**Конфигурация** (`config.toml`, перечитывается по `SIGHUP` без перезапуска):
+
+```toml
+[memory]
+reserve_mb = -1          # -1 = автоматически
+gpu_mode = "auto"        # auto | uma | discrete | none
+keep_loaded = true
+max_context_tokens = 0   # 0 = 131072
+
+[memory.simulate]        # необязательно: фиксированный профиль для «сухого» расчёта и тестов
+ram_mb = 65536
+vram_mb = 4096           # UMA: carve-out; discrete: память устройства
+```
+
+С `[memory.simulate]` доступная память = `ram_mb` минус память, начисленная загруженным моделям; e2e-проверка вытеснения — `tests/test_memory_eviction.py`.
+
+Снимок `/api/resources`/`models` показывает объект `planner` (`gpu_mode`, `gpu_mode_setting`, `simulated`, `reserve_mb`, бюджеты RAM/VRAM сейчас и на пустой машине, `keep_loaded`), а также `ram_available_mb`, `ram_without_models_estimated_mb`, `running_model_pss_total_mb`, данные по процессам и по каждой модели (`capabilities`, `loaded_ram_mb`, `loaded_vram_mb`, `last_used_tick`, `kv_bytes_per_token_estimate`, `estimated_context_tokens`, `estimated_kv_cache_mb`, `loaded_parallel`, `actual_gpu_memory_mb` или `-1`). `ram_without_models_estimated_mb` — оценка (`MemAvailable` плюс PSS известных inference-процессов). Память удалённого endpoint провайдер измеряет сам.

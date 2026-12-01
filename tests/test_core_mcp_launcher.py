@@ -103,7 +103,9 @@ with tempfile.TemporaryDirectory(prefix="ao-core-mcp-launcher-") as td:
             assert env_data["euid"] == 65534 and env_data["egid"] == 65534, env_data
             assert env_data["groups"] == [], env_data
         assert env_data["limits"]["cpu"] == [120, 121], env_data
-        assert env_data["limits"]["address_space"] == [512 * 1024 * 1024] * 2, env_data
+        # ASan builds cannot run under RLIMIT_AS (shadow memory); the core skips only that limit.
+        expected_as = [-1, -1] if os.environ.get("ASGEND_SANITIZED") == "1" else [512 * 1024 * 1024] * 2
+        assert env_data["limits"]["address_space"] == expected_as, env_data
         assert env_data["limits"]["file_size"] == [64 * 1024 * 1024] * 2, env_data
         assert env_data["limits"]["open_files"] == [64, 64], env_data
         assert env_data["limits"]["core"] == [0, 0], env_data

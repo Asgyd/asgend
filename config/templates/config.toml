@@ -38,6 +38,16 @@ auth_token = ""                 # separate admin secret: `openssl rand -hex 32`
 directory = "ui"
 mode = "normal"                 # "normal" | "debug" (orchestrator events visible)
 
+[memory]                        # model memory planner; reloaded on SIGHUP
+reserve_mb = -1                 # OS reserve; -1 = automatic (12.5% of RAM, 768..4096 MB)
+gpu_mode = "auto"               # auto | uma | discrete | none (override detection)
+keep_loaded = true              # keep models warm; evict least recently used only under pressure
+max_context_tokens = 0          # upper bound for automatic context; 0 = 131072
+
+# [memory.simulate]             # fixed machine profile for capacity dry runs and tests
+# ram_mb = 65536
+# vram_mb = 4096                # UMA: firmware carve-out; discrete: device memory
+
 [sandbox]
 enabled = true
 require_landlock = true

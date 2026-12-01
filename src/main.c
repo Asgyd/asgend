@@ -16,8 +16,9 @@
 static Runtime *signal_runtime = NULL;
 
 static void handle_signal(int signo) {
-    (void)signo;
-    if (signal_runtime) signal_runtime->stopping = 1;
+    if (!signal_runtime) return;
+    if (signo == SIGHUP) signal_runtime->reload_requested = 1;
+    else signal_runtime->stopping = 1;
 }
 
 static void usage(const char *program) {
@@ -184,6 +185,7 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
     signal_runtime = rt;
     if (models_start_autostart(rt, err, sizeof(err)) != 0) {

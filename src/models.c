@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "memplan.h"
 
 #include <curl/curl.h>
 #include <ctype.h>
@@ -20,6 +21,19 @@
 
 #define MODEL_MAX_ARGV (AO_MAX_MODEL_ARGS + 2)
 #define MODEL_ARG_EXPANSION_MAX (AO_MAX_PATH * 2)
+
+/* Planner settings from [memory]; set by models_load (one runtime per process). */
+static long planner_reserve_mb = -1;
+static char planner_gpu_mode[16] = "auto";
+static int planner_max_context = 0;
+static uint64_t planner_tick = 0;
+/* [memory.simulate]: fixed machine profile for capacity dry runs and tests.
+   Available memory = simulated total - memory charged to loaded models. */
+static long planner_sim_ram_mb = 0;
+static long planner_sim_vram_mb = 0;
+static long planner_sim_used_mb = 0;  /* atomic */
+
+static uint64_t next_use_tick(void) { return __atomic_add_fetch(&planner_tick, 1, __ATOMIC_RELAXED); }
 
 static void set_error(char *dst, size_t cap, const char *message) {
     if (dst && cap) (void)snprintf(dst, cap, "%s", message ? message : "model error");
@@ -191,6 +205,8 @@ static int parse_model(Runtime *rt, json_object *item, bool decision,
     str_get(item, "node_id", out->node_id, sizeof(out->node_id), "");
     str_get(item, "location_type", out->location_type, sizeof(out->location_type), out->executable[0] ? "local" : "remote");
     str_get(item, "tier", out->tier, sizeof(out->tier), decision ? "decision" : "medium");
+    str_get(item, "capabilities", out->capabilities, sizeof(out->capabilities), "");
+    out->max_context_tokens = (int)int_get(item, "max_context_tokens", 0);
     out->ram_estimate_mb = (int)int_get(item, "ram_estimate_mb", 0);
     out->vram_estimate_mb = (int)int_get(item, "vram_estimate_mb", 0);
     out->port = (int)int_get(item, "port", 0);
@@ -217,6 +233,20 @@ static int parse_model(Runtime *rt, json_object *item, bool decision,
     if (strcmp(out->runtime_adapter, "openai_compatible") != 0 &&
         strcmp(out->runtime_adapter, "llama_server_openai_compatible") != 0) {
         set_error(err, err_size, "runtime_adapter must be openai_compatible or llama_server_openai_compatible"); return -1;
+    }
+    if (!out->capabilities[0]) {
+        /* Derive capabilities from modalities when not configured explicitly. */
+        bool audio_in = strstr(out->input_modalities, "audio") != NULL, image_in = strstr(out->input_modalities, "image") != NULL;
+        bool audio_out = strstr(out->output_modalities, "audio") != NULL;
+        (void)snprintf(out->capabilities, sizeof(out->capabilities), "%s",
+                       audio_in && audio_out ? "any-to-any" : image_in ? "text,vision" : audio_in ? "text,audio" : "text");
+    }
+    static const char *const capability_names[] = {"text", "vision", "audio", "any-to-any", "embedding", "stt"};
+    if (!valid_modality_csv(out->capabilities, capability_names, sizeof(capability_names) / sizeof(capability_names[0]))) {
+        set_error(err, err_size, "model capabilities must be a comma-separated subset of text,vision,audio,any-to-any,embedding,stt"); return -1;
+    }
+    if (out->max_context_tokens < 0 || out->max_context_tokens > 1048576) {
+        set_error(err, err_size, "model max_context_tokens must be 0..1048576"); return -1;
     }
     static const char *const input_modalities[] = {"text", "audio", "image", "video"};
     static const char *const output_modalities[] = {"text", "audio"};
@@ -303,6 +333,11 @@ static int parse_model(Runtime *rt, json_object *item, bool decision,
 }
 
 int models_load(Runtime *rt, char *err, size_t err_size) {
+    planner_reserve_mb = rt->config.memory_reserve_mb;
+    (void)snprintf(planner_gpu_mode, sizeof(planner_gpu_mode), "%s", rt->config.memory_gpu_mode[0] ? rt->config.memory_gpu_mode : "auto");
+    planner_max_context = rt->config.memory_max_context_tokens;
+    planner_sim_ram_mb = rt->config.memory_simulate_ram_mb;
+    planner_sim_vram_mb = rt->config.memory_simulate_vram_mb;
     if (!rt) { set_error(err, err_size, "runtime is required"); return -1; }
     if (!rt->config.models_config_path[0]) return 0; /* Backward-compatible legacy configuration. */
     json_object *root = config_document_read(rt->config.models_config_path, NULL, 0);
@@ -518,10 +553,6 @@ static HostMemoryStats system_memory_stats(void) {
     return stats;
 }
 
-static long system_mem_available_mb(void) {
-    return system_memory_stats().available_mb;
-}
-
 typedef struct {
     long free_mb;
     long total_mb;
@@ -532,6 +563,13 @@ typedef struct {
 
 static GPUStats system_gpu_stats(void) {
     GPUStats stats = {.free_mb = -1, .total_mb = -1, .used_mb = -1, .shared_system_ram = false, .source = "unavailable"};
+    /* NVIDIA Jetson/Tegra: the integrated GPU allocates from system RAM even
+       though nvidia-smi may report memory; never count it as a second pool. */
+    if (access("/etc/nv_tegra_release", F_OK) == 0) {
+        stats.shared_system_ram = true;
+        stats.source = "tegra-uma";
+        return stats;
+    }
     /* NVIDIA reports separately addressable device memory; query free and total in one call. */
     FILE *pipe = popen("nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null", "r");
     if (pipe) {
@@ -590,10 +628,6 @@ static GPUStats system_gpu_stats(void) {
         stats.source = "drm-shared-system-ram";
     }
     return stats;
-}
-
-static long system_vram_free_mb(void) {
-    return system_gpu_stats().free_mb;
 }
 
 static const char *memory_gpu_mode(GPUStats stats) {
@@ -879,7 +913,7 @@ static bool key_ends_with(const char *key, const char *suffix) {
            strcmp(key + key_len - suffix_len, suffix) == 0;
 }
 
-static bool gguf_read_kv_bytes_per_token(FILE *f, uint64_t *bytes_per_token) {
+static bool gguf_read_kv_shape(FILE *f, MemplanKvShape *shape) {
     char magic[4];
     uint32_t version = 0;
     uint64_t tensors = 0, kv_count = 0;
@@ -940,14 +974,9 @@ static bool gguf_read_kv_bytes_per_token(FILE *f, uint64_t *bytes_per_token) {
     uint64_t key_dim = key_length ? key_length : embedding / heads;
     uint64_t value_dim = value_length ? value_length : key_dim;
     if (key_dim == 0 || value_dim == 0 || key_dim > 65536 || value_dim > 65536) return false;
-    /* Default llama.cpp K/V cache type is F16: two bytes for K and two for V. */
-    if (layers > UINT64_MAX / kv_heads || layers * kv_heads > UINT64_MAX / key_dim / 4U) return false;
-    uint64_t key_bytes = layers * kv_heads * key_dim * 2U;
-    if (layers > UINT64_MAX / kv_heads || layers * kv_heads > UINT64_MAX / value_dim / 2U) return false;
-    uint64_t value_bytes = layers * kv_heads * value_dim * 2U;
-    if (UINT64_MAX - key_bytes < value_bytes) return false;
-    *bytes_per_token = key_bytes + value_bytes;
-    return *bytes_per_token > 0 && *bytes_per_token <= UINT64_C(64) * 1024 * 1024;
+    *shape = (MemplanKvShape){.layers = layers, .kv_heads = kv_heads, .head_dim_k = key_dim, .head_dim_v = value_dim,
+                              .type_k = MEMPLAN_KV_F16, .type_v = MEMPLAN_KV_F16};
+    return true;
 }
 
 static bool find_gguf_path(const char *path, unsigned depth, char *found, size_t found_cap) {
@@ -975,6 +1004,14 @@ static bool find_gguf_path(const char *path, unsigned depth, char *found, size_t
     return ok;
 }
 
+static void model_kv_types(const LocalModel *model, MemplanKvShape *shape) {
+    for (size_t i = 0; i + 1 < model->arg_count; ++i) {
+        const char *arg = model->args[i], *value = model->args[i + 1];
+        if (!strcmp(arg, "--cache-type-k") || !strcmp(arg, "-ctk")) (void)memplan_kv_type_parse(value, &shape->type_k);
+        else if (!strcmp(arg, "--cache-type-v") || !strcmp(arg, "-ctv")) (void)memplan_kv_type_parse(value, &shape->type_v);
+    }
+}
+
 static uint64_t model_kv_bytes_per_token(LocalModel *model) {
     if (!model) return UINT64_C(16384);
     int64_t now = (int64_t)time(NULL);
@@ -985,7 +1022,11 @@ static uint64_t model_kv_bytes_per_token(LocalModel *model) {
     if (find_gguf_path(model->model_path, 0, gguf_path, sizeof(gguf_path))) {
         FILE *f = fopen(gguf_path, "rb");
         if (f) {
-            (void)gguf_read_kv_bytes_per_token(f, &bytes);
+            MemplanKvShape shape;
+            if (gguf_read_kv_shape(f, &shape)) {
+                model_kv_types(model, &shape);
+                bytes = memplan_kv_bytes_per_token(&shape);
+            }
             fclose(f);
         }
     }
@@ -1003,28 +1044,39 @@ static uint64_t model_kv_bytes_per_token(LocalModel *model) {
 }
 
 static long memory_reserve_mb(long total_mb) {
-    if (total_mb <= 0) return 768;
-    long reserve = total_mb / 8; /* Keep approximately 12.5% for the OS and filesystem cache. */
-    if (reserve < 768) reserve = 768;
-    if (reserve > 4096) reserve = 4096;
-    if (reserve > total_mb / 3) reserve = total_mb / 3;
-    return reserve;
+    MemplanProfile profile = {.ram_total_mb = total_mb, .reserve_mb = planner_reserve_mb};
+    return memplan_reserve_mb(&profile);
 }
 
 static int tier_parallel_cap(const LocalModel *m) {
-    const char *tier = m ? m->tier : "medium";
-    if (strcasecmp(tier, "high") == 0 || strcasecmp(tier, "large") == 0 ||
-        strcasecmp(tier, "analysis") == 0 || strcasecmp(tier, "decision") == 0) return 1;
-    if (strcasecmp(tier, "medium") == 0) return 2;
-    if (strcasecmp(tier, "fast") == 0) return 3;
-    if (strcasecmp(tier, "ultra-fast") == 0 || strcasecmp(tier, "ultrafast") == 0 ||
-        strcasecmp(tier, "ultra_fast") == 0) {
-        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-        if (cpus < 4) return 4;
-        if (cpus > 8) cpus = 8;
-        return (int)cpus;
+    return memplan_tier_parallel_cap(m ? m->tier : "medium", (int)sysconf(_SC_NPROCESSORS_ONLN));
+}
+
+/* Current machine profile; [memory].gpu_mode overrides the detected GPU kind. */
+static MemplanProfile current_memory_profile(void) {
+    if (planner_sim_ram_mb > 0) {
+        long used = __atomic_load_n(&planner_sim_used_mb, __ATOMIC_RELAXED);
+        MemplanProfile sim = {.ram_total_mb = planner_sim_ram_mb, .ram_available_mb = planner_sim_ram_mb - used,
+                              .vram_total_mb = planner_sim_vram_mb, .vram_free_mb = planner_sim_vram_mb,
+                              .reserve_mb = planner_reserve_mb, .cpus = (int)sysconf(_SC_NPROCESSORS_ONLN)};
+        if (sim.ram_available_mb < 0) sim.ram_available_mb = 0;
+        sim.gpu_mode = !strcmp(planner_gpu_mode, "uma") ? MEMPLAN_GPU_UMA
+                     : !strcmp(planner_gpu_mode, "discrete") ? MEMPLAN_GPU_DISCRETE : MEMPLAN_GPU_NONE;
+        if (sim.gpu_mode == MEMPLAN_GPU_DISCRETE) sim.vram_free_mb = planner_sim_vram_mb;
+        return sim;
     }
-    return 2;
+    HostMemoryStats memory = system_memory_stats();
+    GPUStats gpu = system_gpu_stats();
+    MemplanProfile profile = {.ram_total_mb = memory.total_mb, .ram_available_mb = memory.available_mb,
+                              .vram_total_mb = gpu.total_mb > 0 ? gpu.total_mb : 0, .vram_free_mb = gpu.free_mb,
+                              .reserve_mb = planner_reserve_mb, .cpus = (int)sysconf(_SC_NPROCESSORS_ONLN)};
+    profile.gpu_mode = gpu.shared_system_ram ? MEMPLAN_GPU_UMA : gpu.total_mb > 0 ? MEMPLAN_GPU_DISCRETE : MEMPLAN_GPU_NONE;
+    if (!strcmp(planner_gpu_mode, "uma")) profile.gpu_mode = MEMPLAN_GPU_UMA;
+    else if (!strcmp(planner_gpu_mode, "discrete")) profile.gpu_mode = MEMPLAN_GPU_DISCRETE;
+    else if (!strcmp(planner_gpu_mode, "none")) profile.gpu_mode = MEMPLAN_GPU_NONE;
+    /* UMA without a firmware carve-out: only system RAM is counted. */
+    if (profile.gpu_mode == MEMPLAN_GPU_UMA && !strcmp(gpu.source, "drm-shared-system-ram")) profile.vram_total_mb = profile.vram_free_mb = 0;
+    return profile;
 }
 
 json_object *models_resource_snapshot_json(Runtime *rt) {
@@ -1053,6 +1105,21 @@ json_object *models_resource_snapshot_json(Runtime *rt) {
     json_object_object_add(out, "vram_total_mb", json_object_new_int64(gpu.total_mb));
     json_object_object_add(out, "vram_used_mb", json_object_new_int64(gpu.used_mb));
     json_object_object_add(out, "shared_gpu_memory_used_mb", json_object_new_int64(gpu.shared_system_ram ? gpu.used_mb : 0));
+    {
+        MemplanProfile profile = current_memory_profile();
+        MemplanBudget now = memplan_budget_now(&profile), empty = memplan_budget_empty(&profile);
+        json_object *planner = json_object_new_object();
+        json_object_object_add(planner, "gpu_mode", json_object_new_string(memplan_gpu_mode_name(profile.gpu_mode)));
+        json_object_object_add(planner, "gpu_mode_setting", json_object_new_string(planner_gpu_mode));
+        json_object_object_add(planner, "simulated", json_object_new_boolean(planner_sim_ram_mb > 0));
+        json_object_object_add(planner, "reserve_mb", json_object_new_int64(memplan_reserve_mb(&profile)));
+        json_object_object_add(planner, "budget_ram_now_mb", json_object_new_int64(now.ram_mb));
+        json_object_object_add(planner, "budget_vram_now_mb", json_object_new_int64(now.vram_mb));
+        json_object_object_add(planner, "budget_ram_empty_mb", json_object_new_int64(empty.ram_mb));
+        json_object_object_add(planner, "budget_vram_empty_mb", json_object_new_int64(empty.vram_mb));
+        json_object_object_add(planner, "keep_loaded", json_object_new_boolean(rt->config.memory_keep_loaded));
+        json_object_object_add(out, "planner", planner);
+    }
     json_object_object_add(out, "vram_monitor", json_object_new_string(gpu.source));
     json_object_object_add(out, "memory_planner", json_object_new_string("disk-weights + estimated KV cache + live PSS, cgroup-aware; shared GPUs use system RAM pool"));
     json_object *running = json_object_new_array();
@@ -1233,8 +1300,6 @@ typedef struct {
     long kv_cache_mb;
 } ModelResourcePlan;
 
-static long max_long(long a, long b) { return a > b ? a : b; }
-
 static long model_weight_size_mb(LocalModel *model) {
     uint64_t bytes = model_disk_size_bytes(model);
     if (bytes > 0) {
@@ -1288,106 +1353,52 @@ static bool model_requests_gpu_offload(const LocalModel *model) {
     return false;
 }
 
+static MemplanModel memplan_model(LocalModel *model) {
+    int max_context = model->max_context_tokens > 0 ? model->max_context_tokens : planner_max_context;
+    if (planner_max_context > 0 && max_context > planner_max_context) max_context = planner_max_context;
+    long weights = model_weight_size_mb(model);
+    if (!model_has_measurable_weights(model) && model->ram_estimate_mb > weights) weights = model->ram_estimate_mb;
+    return (MemplanModel){.weights_mb = weights, .kv_bytes_per_token = model_kv_bytes_per_token(model),
+                          .gpu_offload = model_requests_gpu_offload(model), .tier = model->tier,
+                          .max_context_tokens = max_context};
+}
+
 static void model_requirement_values(LocalModel *model, int context_tokens,
-                                     long vram_free_mb, bool shared_gpu, ModelResourcePlan *plan) {
-    memset(plan, 0, sizeof(*plan));
-    plan->context_tokens = context_tokens;
-    bool disk_measured = model_has_measurable_weights(model);
-    plan->weights_mb = model_weight_size_mb(model);
-    plan->kv_cache_mb = model_kv_cache_mb(model, context_tokens);
-    if (!shared_gpu && vram_free_mb >= 0 && model_requests_gpu_offload(model)) {
-        /* A disk measurement is preferred to stale config guesses. Estimates remain
-           a fallback for model registries that refer to an inaccessible/remote file. */
-        long estimated_gpu = plan->weights_mb * 4 / 5 + plan->kv_cache_mb * 3 / 4;
-        plan->required_vram_mb = disk_measured ? estimated_gpu :
-            max_long(model->vram_estimate_mb, estimated_gpu);
-        long host_floor = plan->weights_mb / 5 + plan->kv_cache_mb / 4 + 384;
-        plan->required_ram_mb = disk_measured ? host_floor :
-            max_long(model->ram_estimate_mb, host_floor);
-    } else {
-        /* UMA/shared memory is one pool: weights and KV cache both consume RAM.
-           A small allowance covers runtime structures, allocator fragmentation and mmap tables. */
-        long weights_floor = plan->weights_mb + max_long(384, plan->weights_mb / 20);
-        if (!disk_measured) weights_floor = max_long(model->ram_estimate_mb, weights_floor);
-        plan->required_ram_mb = weights_floor > LONG_MAX - plan->kv_cache_mb ? LONG_MAX :
-                                weights_floor + plan->kv_cache_mb;
-        plan->required_vram_mb = 0;
-    }
+                                     const MemplanProfile *profile, ModelResourcePlan *plan) {
+    MemplanModel m = memplan_model(model);
+    MemplanPlan need = memplan_requirement(&m, profile, context_tokens);
+    *plan = (ModelResourcePlan){.context_tokens = context_tokens, .parallel = 1, .required_ram_mb = need.ram_mb,
+                                .required_vram_mb = need.vram_mb, .weights_mb = need.weights_mb, .kv_cache_mb = need.kv_mb};
 }
 
-static bool plan_fits(long ram_available_mb, long vram_available_mb,
-                      const ModelResourcePlan *candidate) {
-    bool ram_fits = ram_available_mb < 0 || candidate->required_ram_mb <= ram_available_mb;
-    bool vram_fits = candidate->required_vram_mb <= 0 || vram_available_mb < 0 ||
-                     candidate->required_vram_mb <= vram_available_mb;
-    return ram_fits && vram_fits;
+static ModelResourcePlan resource_plan_from(const MemplanPlan *p) {
+    return (ModelResourcePlan){.context_tokens = p->context_tokens, .parallel = p->parallel, .required_ram_mb = p->ram_mb,
+                               .required_vram_mb = p->vram_mb, .weights_mb = p->weights_mb, .kv_cache_mb = p->kv_mb};
 }
 
-static bool model_plan_fits_total_capacity(LocalModel *model, int desired_context,
-                                           int minimum_context) {
-    HostMemoryStats memory = system_memory_stats();
-    GPUStats gpu = system_gpu_stats();
-    long reserve = memory_reserve_mb(memory.total_mb);
-    long ram_capacity = memory.total_mb > 0 ?
-        (memory.total_mb > reserve ? memory.total_mb - reserve : 0) : -1;
-    long vram_capacity = gpu.total_mb > 0 ? gpu.total_mb : -1;
-    int max_parallel = tier_parallel_cap(model);
-    if (max_parallel < 1) max_parallel = 1;
-    for (int n = max_parallel; n >= 1; --n) {
-        for (int per_request = desired_context; per_request >= minimum_context; ) {
-            if (per_request <= INT_MAX / n) {
-                ModelResourcePlan candidate;
-                model_requirement_values(model, per_request * n, gpu.free_mb,
-                                         gpu.shared_system_ram, &candidate);
-                if (plan_fits(ram_capacity, vram_capacity, &candidate)) return true;
-            }
-            if (per_request == minimum_context) break;
-            per_request = per_request - minimum_context < 512 ? minimum_context : per_request - 512;
-        }
-    }
-    return false;
+static bool model_plan_fits_total_capacity(LocalModel *model, int desired_context, int minimum_context) {
+    MemplanProfile profile = current_memory_profile();
+    MemplanModel m = memplan_model(model);
+    MemplanPlan plan;
+    return memplan_select(&m, &profile, memplan_budget_empty(&profile), desired_context, minimum_context, &plan);
 }
 
 static int select_model_plan(LocalModel *model, int desired_context, int minimum_context,
                              ModelResourcePlan *result, char *err, size_t err_size) {
-    HostMemoryStats memory = system_memory_stats();
-    GPUStats gpu = system_gpu_stats();
-    long vram_free = gpu.free_mb;
-    long reserve = memory_reserve_mb(memory.total_mb);
-    long ram_budget = memory.available_mb >= 0 ? memory.available_mb - reserve : LONG_MAX / 4;
-    if (ram_budget < 0) ram_budget = 0;
-    int max_parallel = tier_parallel_cap(model);
-    if (max_parallel < 1) max_parallel = 1;
-    if (minimum_context < 2048) minimum_context = 2048;
-    if (desired_context < minimum_context) desired_context = minimum_context;
-
-    /* Parallelism is the primary optimization target. Keep the largest context
-       that fits for each slot count, shrinking only as far as the prompt-safe
-       minimum (estimated input + 512 output tokens). */
-    for (int n = max_parallel; n >= 1; --n) {
-        for (int per_request = desired_context; per_request >= minimum_context; ) {
-            if (per_request <= INT_MAX / n) {
-                ModelResourcePlan candidate;
-                model_requirement_values(model, per_request * n, vram_free,
-                                         gpu.shared_system_ram, &candidate);
-                candidate.parallel = n;
-                if (plan_fits(ram_budget, vram_free, &candidate)) {
-                    *result = candidate;
-                    return 0;
-                }
-            }
-            if (per_request == minimum_context) break;
-            per_request = per_request - minimum_context < 512 ? minimum_context : per_request - 512;
-        }
+    MemplanProfile profile = current_memory_profile();
+    MemplanModel m = memplan_model(model);
+    MemplanBudget budget = memplan_budget_now(&profile);
+    MemplanPlan plan;
+    if (memplan_select(&m, &profile, budget, desired_context, minimum_context, &plan)) {
+        *result = resource_plan_from(&plan);
+        return 0;
     }
-    ModelResourcePlan minimum;
-    model_requirement_values(model, minimum_context, vram_free, gpu.shared_system_ram, &minimum);
-    if (err && err_size) {
+    MemplanPlan minimum = memplan_requirement(&m, &profile, minimum_context < 2048 ? 2048 : minimum_context);
+    if (err && err_size)
         (void)snprintf(err, err_size,
-            "model '%s' cannot be admitted even at minimum context=%d tokens: RAM available=%ld MB, OS reserve=%ld MB, one-slot estimate=%ld MB; VRAM available=%ld MB, estimate=%ld MB",
-            model->id, minimum_context, memory.available_mb, reserve,
-            minimum.required_ram_mb, vram_free, minimum.required_vram_mb);
-    }
+            "model '%s' cannot be admitted even at minimum context=%d tokens (%s memory): budget RAM=%ld MB after %ld MB OS reserve, one-slot estimate=%ld MB; VRAM budget=%ld MB, estimate=%ld MB",
+            model->id, minimum.context_tokens, memplan_gpu_mode_name(profile.gpu_mode), budget.ram_mb,
+            memplan_reserve_mb(&profile), minimum.ram_mb, budget.vram_mb, minimum.vram_mb);
     return -1;
 }
 
@@ -1419,39 +1430,26 @@ static int estimate_context_per_request(LocalModel *model, json_object *messages
     size_t message_tokens = estimate_json_tokens(message_json);
     size_t tool_tokens = estimate_json_tokens(tool_json);
     size_t input_tokens = SIZE_MAX - message_tokens < tool_tokens ? SIZE_MAX : message_tokens + tool_tokens;
-    if (input_tokens < 512U) input_tokens = 512U;
-    size_t bucket = input_tokens > SIZE_MAX - 511U ? SIZE_MAX : ((input_tokens + 511U) / 512U) * 512U;
-
-    /* Minimum preserves the estimated input plus 512 output tokens. Desired adds
-       extra answer/history headroom, but may be reduced by the memory planner. */
-    size_t min_need = bucket > SIZE_MAX - 512U ? SIZE_MAX : bucket + 512U;
-    min_need = ((min_need + 511U) / 512U) * 512U;
-    if (min_need < 2048U) min_need = 2048U;
-    if (min_need > 131072U) min_need = 131072U;
-    if (minimum_context_out) *minimum_context_out = (int)min_need;
-
+    if (input_tokens > 1048576U) input_tokens = 1048576U;
+    size_t bucket = ((input_tokens < 512U ? 512U : input_tokens) + 511U) / 512U * 512U;
+    int max_context = model && model->max_context_tokens > 0 ? model->max_context_tokens : planner_max_context;
+    if (planner_max_context > 0 && max_context > planner_max_context) max_context = planner_max_context;
+    int minimum = 2048;
+    int need = memplan_context_for_request((int)input_tokens, 0, max_context, &minimum);
+    if (minimum_context_out) *minimum_context_out = minimum;
     if (model) {
         for (size_t i = 0; i < sizeof(model->cached_prompt_buckets) / sizeof(model->cached_prompt_buckets[0]); ++i) {
             if (model->cached_prompt_buckets[i] == bucket && model->cached_context_per_request[i] > 0)
                 return model->cached_context_per_request[i];
         }
     }
-    size_t extra = bucket / 4U;
-    if (extra < 1024U) extra = 1024U;
-    size_t need = bucket;
-    if (SIZE_MAX - need < extra || SIZE_MAX - (need + extra) < 1024U) need = 131072U;
-    else need += extra + 1024U;
-    if (need > SIZE_MAX - 1023U) need = 131072U;
-    else need = ((need + 1023U) / 1024U) * 1024U;
-    if (need < min_need) need = min_need;
-    if (need > 131072U) need = 131072U;
     if (model) {
         size_t cache_count = sizeof(model->cached_prompt_buckets) / sizeof(model->cached_prompt_buckets[0]);
         size_t slot = model->context_cache_next++ % cache_count;
         model->cached_prompt_buckets[slot] = bucket;
-        model->cached_context_per_request[slot] = (int)need;
+        model->cached_context_per_request[slot] = need;
     }
-    return (int)need;
+    return need;
 }
 
 static bool is_llama_server(const LocalModel *model) {
@@ -1486,7 +1484,16 @@ static int model_health_check(const char *url) {
     return rc == CURLE_OK && ((status >= 200 && status < 400) || status == 401 || status == 403);
 }
 
+static void stop_child_process(LocalModel *m);
+
+/* Stop the process and release the memory charged to it by the planner. */
 static void stop_child(LocalModel *m) {
+    stop_child_process(m);
+    if (m && m->loaded_ram_mb > 0) __atomic_sub_fetch(&planner_sim_used_mb, m->loaded_ram_mb, __ATOMIC_RELAXED);
+    if (m) m->loaded_ram_mb = m->loaded_vram_mb = 0;
+}
+
+static void stop_child_process(LocalModel *m) {
     if (!m || m->pid <= 0) { if (m) { m->running = false; m->pid = 0; m->loaded_context_tokens = 0; m->loaded_parallel = 0; } return; }
     pid_t pid = m->pid;
     (void)kill(-pid, SIGTERM);
@@ -1652,38 +1659,64 @@ static int start_child(LocalModel *m, char *err, size_t err_size) {
     return -1;
 }
 
-static int wait_for_resource_admission(const LocalModel *model, char *err, size_t err_size) {
+static int wait_for_resource_admission(LocalModel *model, char *err, size_t err_size) {
     if (!model || !model->executable[0]) return 0;
-    ModelResourcePlan need;
-    GPUStats gpu = system_gpu_stats();
-    long vram_now = gpu.free_mb;
     int ctx = model->planned_context_tokens > 0 ? model->planned_context_tokens : 4096;
-    model_requirement_values((LocalModel *)model, ctx, vram_now, gpu.shared_system_ram, &need);
-    HostMemoryStats memory = system_memory_stats();
-    long reserve = memory_reserve_mb(memory.total_mb);
-    int max_wait = model->startup_timeout_seconds;
-    if (max_wait < 1) max_wait = 1;
-    if (max_wait > 120) max_wait = 120;
-    int waited = 0;
-    for (;;) {
-        long available_ram = system_mem_available_mb();
-        long available_vram = system_vram_free_mb();
-        bool ram_ok = available_ram < 0 || available_ram >= need.required_ram_mb + reserve;
-        bool vram_ok = need.required_vram_mb <= 0 || available_vram < 0 || available_vram >= need.required_vram_mb;
-        if (ram_ok && vram_ok) return 0;
+    int max_wait = model->startup_timeout_seconds < 1 ? 1 : model->startup_timeout_seconds > 120 ? 120 : model->startup_timeout_seconds;
+    for (int waited = 0;; ++waited) {
+        MemplanProfile profile = current_memory_profile();
+        ModelResourcePlan need;
+        model_requirement_values(model, ctx, &profile, &need);
+        MemplanBudget budget = memplan_budget_now(&profile);
+        MemplanPlan check = {.ram_mb = need.required_ram_mb, .vram_mb = need.required_vram_mb};
+        if (memplan_fits(&check, budget)) return 0;
         if (waited >= max_wait) {
             if (err && err_size) (void)snprintf(err, err_size,
-                "resource admission timeout for model '%s': RAM available=%ld MB, OS reserve=%ld MB, required=%ld MB; VRAM available=%ld MB, required=%ld MB",
-                model->id, available_ram, reserve, need.required_ram_mb,
-                available_vram, need.required_vram_mb);
+                "resource admission timeout for model '%s': RAM budget=%ld MB, required=%ld MB; VRAM budget=%ld MB, required=%ld MB",
+                model->id, budget.ram_mb, need.required_ram_mb, budget.vram_mb, need.required_vram_mb);
             return -1;
         }
-        fprintf(stderr, "model scheduler: waiting for resources for '%s' (RAM %ld/%ld MB + %ld MB reserve, VRAM %ld/%ld MB)\n",
-                model->id, available_ram, need.required_ram_mb, reserve, available_vram, need.required_vram_mb);
+        fprintf(stderr, "model scheduler: waiting for resources for '%s' (RAM %ld/%ld MB, VRAM %ld/%ld MB)\n",
+                model->id, budget.ram_mb, need.required_ram_mb, budget.vram_mb, need.required_vram_mb);
         struct timespec pause = {.tv_sec = 1, .tv_nsec = 0};
         while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
-        ++waited;
     }
+}
+
+/* Stop idle, least recently used models until `model` fits at its minimum
+   context. Busy models and start_at_boot models are never evicted.
+   Caller holds rt->models_mutex. Returns the number of evicted models. */
+static int evict_lru_models(Runtime *rt, LocalModel *model, int desired_context, int minimum_context) {
+    MemplanProfile profile = current_memory_profile();
+    MemplanModel m = memplan_model(model);
+    MemplanBudget budget = memplan_budget_now(&profile);
+    MemplanPlan plan;
+    if (memplan_select(&m, &profile, budget, desired_context, minimum_context, &plan)) return 0;
+    plan = memplan_requirement(&m, &profile, minimum_context < 2048 ? 2048 : minimum_context);
+    MemplanLoaded loaded[2 * AO_MAX_MODELS];
+    LocalModel *owners[2 * AO_MAX_MODELS];
+    size_t count = 0;
+    for (int kind = 0; kind < 2; ++kind) {
+        LocalModel *list = kind ? rt->decision_models : rt->models;
+        size_t n = kind ? rt->decision_model_count : rt->model_count;
+        for (size_t i = 0; i < n && count < 2 * AO_MAX_MODELS; ++i) {
+            LocalModel *other = &list[i];
+            if (other == model || !other->running || other->pid <= 0) continue;
+            long ram = other->loaded_ram_mb > 0 ? other->loaded_ram_mb : other->actual_pss_mb;
+            owners[count] = other;
+            loaded[count++] = (MemplanLoaded){.id = other->id, .ram_mb = ram > 0 ? ram : 0, .vram_mb = other->loaded_vram_mb,
+                                              .last_used = other->last_used_tick, .active_requests = other->active_requests,
+                                              .pinned = other->start_at_boot};
+        }
+    }
+    size_t victims[2 * AO_MAX_MODELS];
+    int evicted = memplan_choose_evictions(loaded, count, budget, &plan, victims, sizeof(victims) / sizeof(victims[0]));
+    for (int v = 0; v < evicted; ++v) {
+        LocalModel *victim = owners[victims[v]];
+        fprintf(stderr, "model scheduler: evicting idle model '%s' (least recently used) to load '%s'\n", victim->id, model->id);
+        stop_child(victim);
+    }
+    return evicted > 0 ? evicted : 0;
 }
 
 static int make_model_plan_wait(LocalModel *model, int desired_context, int minimum_context,
@@ -1754,6 +1787,7 @@ int model_request_acquire(Runtime *rt, const char *id, bool decision,
         (model->loaded_context_tokens > 0 && model->loaded_parallel > 0 &&
          model->loaded_context_tokens / model->loaded_parallel >= context_per_request));
     if (context_sufficient) {
+        model->last_used_tick = next_use_tick();
         ++model->active_requests;
         pthread_mutex_unlock(&rt->models_mutex);
         if (rt->model_scheduler_mutex_initialized) pthread_mutex_unlock(&rt->model_scheduler_mutex);
@@ -1785,6 +1819,7 @@ int model_request_acquire(Runtime *rt, const char *id, bool decision,
         stop_child(model);
     }
 
+    (void)evict_lru_models(rt, model, context_per_request, minimum_context_per_request);
     /* Snapshot model configuration and release models_mutex before resource probing
        and wait loops. Health/status endpoints must stay responsive under memory pressure. */
     LocalModel plan_model = *model;
@@ -1821,6 +1856,10 @@ int model_request_acquire(Runtime *rt, const char *id, bool decision,
     if (rc == 0) {
         model->loaded_context_tokens = model->planned_context_tokens;
         model->loaded_parallel = model->planned_parallel;
+        model->loaded_ram_mb = plan.required_ram_mb;
+        model->loaded_vram_mb = plan.required_vram_mb;
+        __atomic_add_fetch(&planner_sim_used_mb, model->loaded_ram_mb, __ATOMIC_RELAXED);
+        model->last_used_tick = next_use_tick();
         ++model->active_requests;
     }
     pthread_mutex_unlock(&rt->models_mutex);
@@ -1833,6 +1872,7 @@ void model_request_release(Runtime *rt, const char *id, bool decision) {
     pthread_mutex_lock(&rt->models_mutex);
     LocalModel *model = model_find_mutable(rt, id, decision);
     if (model && model->active_requests > 0) --model->active_requests;
+    if (model) model->last_used_tick = next_use_tick();
     pthread_mutex_unlock(&rt->models_mutex);
 }
 
@@ -1861,12 +1901,13 @@ int model_start(Runtime *rt, const char *id, bool decision, char *err, size_t er
         if (rt->model_scheduler_mutex_initialized) pthread_mutex_unlock(&rt->model_scheduler_mutex);
         set_error(err, err_size, "model uses an external endpoint and cannot be started by ASGEND"); return -1;
     }
+    int default_context = 4096;
+    int minimum_context = 2048;
+    (void)evict_lru_models(rt, model, default_context, minimum_context);
     LocalModel plan_model = *model;
     pthread_mutex_unlock(&rt->models_mutex);
 
     ModelResourcePlan plan;
-    int default_context = 4096;
-    int minimum_context = 2048;
     if (make_model_plan_wait(&plan_model, default_context, minimum_context, &plan, err, err_size) != 0) {
         if (rt->model_scheduler_mutex_initialized) pthread_mutex_unlock(&rt->model_scheduler_mutex);
         return -1;
@@ -1902,6 +1943,10 @@ int model_start(Runtime *rt, const char *id, bool decision, char *err, size_t er
     if (rc == 0) {
         model->loaded_context_tokens = model->planned_context_tokens;
         model->loaded_parallel = model->planned_parallel;
+        model->loaded_ram_mb = plan.required_ram_mb;
+        model->loaded_vram_mb = plan.required_vram_mb;
+        model->last_used_tick = next_use_tick();
+        __atomic_add_fetch(&planner_sim_used_mb, model->loaded_ram_mb, __ATOMIC_RELAXED);
     }
     pthread_mutex_unlock(&rt->models_mutex);
     if (rt->model_scheduler_mutex_initialized) pthread_mutex_unlock(&rt->model_scheduler_mutex);
@@ -1916,6 +1961,29 @@ int model_stop(Runtime *rt, const char *id, bool decision, char *err, size_t err
     if (m->pid > 0) stop_child(m);
     m->last_error[0] = '\0';
     pthread_mutex_unlock(&rt->models_mutex);
+    return 0;
+}
+
+int models_reload_planner(Runtime *rt, char *err, size_t err_size) {
+    if (!rt || !rt->config.main_config_path[0]) { set_error(err, err_size, "no configuration file to reload"); return -1; }
+    Config *fresh = calloc(1, sizeof(*fresh));
+    if (!fresh) { set_error(err, err_size, "out of memory"); return -1; }
+    if (config_load(fresh, rt->config.main_config_path, err, err_size) != 0) { free(fresh); return -1; }
+    pthread_mutex_lock(&rt->models_mutex);
+    rt->config.memory_reserve_mb = fresh->memory_reserve_mb;
+    (void)snprintf(rt->config.memory_gpu_mode, sizeof(rt->config.memory_gpu_mode), "%s", fresh->memory_gpu_mode);
+    rt->config.memory_keep_loaded = fresh->memory_keep_loaded;
+    rt->config.memory_max_context_tokens = fresh->memory_max_context_tokens;
+    rt->config.memory_simulate_ram_mb = fresh->memory_simulate_ram_mb;
+    rt->config.memory_simulate_vram_mb = fresh->memory_simulate_vram_mb;
+    planner_reserve_mb = fresh->memory_reserve_mb;
+    (void)snprintf(planner_gpu_mode, sizeof(planner_gpu_mode), "%s", fresh->memory_gpu_mode);
+    planner_max_context = fresh->memory_max_context_tokens;
+    planner_sim_ram_mb = fresh->memory_simulate_ram_mb;
+    planner_sim_vram_mb = fresh->memory_simulate_vram_mb;
+    pthread_mutex_unlock(&rt->models_mutex);
+    free(fresh);
+    fprintf(stderr, "config reloaded: [memory] applied; other sections take effect after restart\n");
     return 0;
 }
 
@@ -1974,6 +2042,10 @@ static json_object *model_array_json(Runtime *rt, bool decision) {
         json_object_object_add(v, "node_id", json_object_new_string(m->node_id));
         json_object_object_add(v, "location_type", json_object_new_string(m->location_type));
         json_object_object_add(v, "tier", json_object_new_string(m->tier));
+        json_object_object_add(v, "capabilities", json_object_new_string(m->capabilities));
+        json_object_object_add(v, "loaded_ram_mb", json_object_new_int64(m->loaded_ram_mb));
+        json_object_object_add(v, "loaded_vram_mb", json_object_new_int64(m->loaded_vram_mb));
+        json_object_object_add(v, "last_used_tick", json_object_new_int64((int64_t)m->last_used_tick));
         json_object_object_add(v, "ram_estimate_mb", json_object_new_int(m->ram_estimate_mb));
         json_object_object_add(v, "vram_estimate_mb", json_object_new_int(m->vram_estimate_mb));
         uint64_t disk_bytes = model_disk_size_bytes(m);

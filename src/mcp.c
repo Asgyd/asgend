@@ -1389,14 +1389,28 @@ static int apply_no_network_filter(void) {
 #endif
 }
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ASGEND_HAS_ASAN 1
+#endif
+#endif
+#ifndef ASGEND_HAS_ASAN
+#define ASGEND_HAS_ASAN 0
+#endif
+
 static int child_sandbox_setup(Runtime *rt, MCPServer *server) {
     if(!rt->config.sandbox_enabled)return 0;
     struct rlimit lim;
     lim.rlim_cur=(rlim_t)rt->config.sandbox_cpu_seconds;
     lim.rlim_max=(rlim_t)rt->config.sandbox_cpu_seconds+1;
     if(setrlimit(RLIMIT_CPU,&lim)!=0)return -1;
+#if !defined(__SANITIZE_ADDRESS__) && !ASGEND_HAS_ASAN
+    /* AddressSanitizer reserves terabytes of shadow address space, so the forked
+       child (still instrumented until execve) cannot run under RLIMIT_AS.
+       Debug/ASan builds keep the CPU, file and descriptor limits only. */
     lim.rlim_cur=lim.rlim_max=(rlim_t)rt->config.sandbox_memory_mb*1024U*1024U;
     if(setrlimit(RLIMIT_AS,&lim)!=0)return -1;
+#endif
     lim.rlim_cur=lim.rlim_max=(rlim_t)rt->config.sandbox_file_size_mb*1024U*1024U;
     if(setrlimit(RLIMIT_FSIZE,&lim)!=0)return -1;
     lim.rlim_cur=lim.rlim_max=(rlim_t)rt->config.sandbox_open_files;

@@ -357,6 +357,27 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
         json_object_put(root_json); set_error(err, err_size, "UI directory path is too long"); return -1;
     }
 
+    json_object *memory = get_object(root_json, "memory");
+    cfg->memory_reserve_mb = get_long(memory, "reserve_mb", -1);
+    get_string_or(memory, "gpu_mode", "memory.gpu_mode", cfg->memory_gpu_mode, sizeof(cfg->memory_gpu_mode), "auto");
+    cfg->memory_keep_loaded = get_bool(memory, "keep_loaded", true);
+    cfg->memory_max_context_tokens = (int)get_long(memory, "max_context_tokens", 0);
+    json_object *simulate = get_object(memory, "simulate");
+    cfg->memory_simulate_ram_mb = get_long(simulate, "ram_mb", 0);
+    cfg->memory_simulate_vram_mb = get_long(simulate, "vram_mb", 0);
+    if (cfg->memory_simulate_ram_mb < 0 || cfg->memory_simulate_ram_mb > 16777216 ||
+        cfg->memory_simulate_vram_mb < 0 || cfg->memory_simulate_vram_mb > 16777216) {
+        json_object_put(root_json); set_error(err, err_size, "memory.simulate: ram_mb and vram_mb must be 0..16777216"); return -1;
+    }
+    if (cfg->memory_reserve_mb < -1 || cfg->memory_reserve_mb > 1048576 ||
+        cfg->memory_max_context_tokens < 0 || cfg->memory_max_context_tokens > 1048576 ||
+        (strcmp(cfg->memory_gpu_mode, "auto") != 0 && strcmp(cfg->memory_gpu_mode, "uma") != 0 &&
+         strcmp(cfg->memory_gpu_mode, "discrete") != 0 && strcmp(cfg->memory_gpu_mode, "none") != 0)) {
+        json_object_put(root_json);
+        set_error(err, err_size, "memory: reserve_mb must be -1..1048576, max_context_tokens 0..1048576, gpu_mode auto|uma|discrete|none");
+        return -1;
+    }
+
     cfg->sandbox_enabled = get_bool(sandbox, "enabled", true);
     cfg->sandbox_require_landlock = get_bool(sandbox, "require_landlock", true);
     cfg->sandbox_allow_network = get_bool(sandbox, "allow_network", false);

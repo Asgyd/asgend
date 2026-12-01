@@ -559,7 +559,7 @@ def wait_for(predicate, timeout=8, label="condition"):
 def start_server(port, db_path, token="integration-secret", mcp_servers=None, llm_enabled=False, llm_base_url=None,
                  agents_dir=None, ui_enabled=False, model_registry=None, agent_model_id=None, resource_dirs=None,
                  removed_cwd=False, lsp_servers=None, mcp_modern=False, llm_timeout_seconds=5, sandbox_enabled=True,
-                 project_root=None, sandbox_require_landlock=False, runtime_workers=1):
+                 project_root=None, sandbox_require_landlock=False, runtime_workers=1, memory=None):
     config_path = db_path.parent / "config.json"
     effective_mcp_servers = copy.deepcopy(mcp_servers or [])
     if mcp_modern:
@@ -621,6 +621,8 @@ def start_server(port, db_path, token="integration-secret", mcp_servers=None, ll
     }
     if project_root is not None:
         config["paths"]["project_root"] = str(Path(project_root))
+    if memory is not None:
+        config["memory"] = memory
     config_path.write_text(json.dumps(config), encoding="utf-8")
     launch = [str(BINARY), "-c", str(config_path)]
     launch_cwd = None
@@ -2660,7 +2662,11 @@ def main():
             model_health = rpc(managed_port, {"op": "health"})["model_status"]
             running_rows = model_health["models"] + model_health["decision_models"]
             assert len(running_rows) == 3 and [row for row in running_rows if row["kind"] == "decision" and row["running"]], running_rows
-            assert all(not row["running"] for row in running_rows if row["kind"] == "llm"), running_rows
+            # Models stay warm after use (spec §7.3); eviction happens only under memory pressure.
+            assert any(row["running"] for row in running_rows if row["kind"] == "llm"), running_rows
+            assert all(row["loaded_ram_mb"] > 0 for row in running_rows if row["kind"] == "llm" and row["running"]), running_rows
+            first_events = rpc(managed_port, {"op": "events", "task_id": task["task_id"], "limit": 500})["events"]
+            assert not any(event["type"] == "model_released" for event in first_events), first_events
             logged = [json.loads(line) for line in request_log.read_text(encoding="utf-8").splitlines()]
             assert any(item.get("tag") == "agent" and item.get("memory_probe_in_context") is True and
                        item.get("memory_document_in_context") is True for item in logged), logged
