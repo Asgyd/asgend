@@ -1,5 +1,19 @@
 # Журнал изменений
 
+## Фаза 4 спецификации v4 — пайплайн задачи и `asgend.dispatch` (2026-12-01)
+
+### Добавлено
+- Поток по классу: `low` без декомпозиции и формализации (`loops_skipped`), `medium` с формализацией, `high` с плотным опросом (`decompose_dense.md`) и финальной проверкой (`final_verification`).
+- Formalization loop (`src/formalize.c`): подзадачи с контрактом `{inputs, outputs, acceptance, constraints}` и зависимостями (`formalize.md`), тир каждой — decision-моделью (`route_agent.md`, параллельно), разбиение интеллектуальных подзадач для слабого тира (`check_downscale.md`, событие `downscale_checked`), гибкий агент на подзадачу (`subtask_profile_selected`), событие `formalization_completed`.
+- Результат подзадачи `{solved, result, compaction}`; compaction зависимостей передаётся подзадаче.
+- `asgend.dispatch` (JSON-RPC, операция `dispatch`).
+- Тест `task_pipeline_acceptance`; unit-тесты контрактов и детерминированной формализации.
+
+### Изменено
+- Промпты этапов декомпозиции — файлы `instructions/decompose_*.md`.
+- Поле результата `formalization` теперь — подзадачи с контрактами и профилями; запись процесса — `formalization_record`; для `high` — `verification`.
+- Эвристика классификации понимает заглавную кириллицу.
+
 ## Фаза 3 спецификации v4 — оркестратор и гибкий агент (2026-12-01)
 
 ### Добавлено
