@@ -36,19 +36,20 @@ sudo apt-get install build-essential cmake pkg-config libjson-c-dev libcurl4-ope
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-./build/agent-orchestrator --check-config -c config/config.json
-./build/agent-orchestrator -c config/config.json
+./build/agent-orchestrator --init-config        # создаёт ~/.config/asgend (config.toml, nodes/, skills/, …)
+./build/agent-orchestrator --check-config
+./build/agent-orchestrator
 ```
 
-Аналог через Makefile: `make`, `make test`, `make run`. Установка в систему: `./install.sh`.
+Конфигурация — `~/.config/asgend/config.toml` (TOML; порядок поиска: `-c`, `$ASGEND_CONFIG`, `$XDG_CONFIG_HOME/asgend`, `~/.config/asgend`, затем `config/config.json` из дерева исходников). Шаблон уже содержит встроенную детерминированную модель `mock` (`nodes/models.toml`), поэтому задачи проходят весь конвейер без сервера моделей; для работы подключите настоящую ноду (llama.cpp-совместимый HTTP) в `nodes/models.toml`.
 
-По умолчанию сервер слушает `127.0.0.1:8765` и создаёт Unix-сокет `data/agent-orchestrator.sock` (права `0600`); база задач — `data/tasks.sqlite3`. Примерные модели в `config/models.json` выключены: включите нужную модель или локальный LLM (`local_llm`) — без модели задачи завершаются статусом `completed_without_model`.
+Сборка `-DCMAKE_BUILD_TYPE=Debug` включает AddressSanitizer и UBSan; предупреждения компилятора — ошибки (`ASGEND_WERROR=ON`). Аналог через Makefile: `make`, `make test`, `make run`. Установка в систему: `./install.sh`.
 
-Проверка соединения:
+Сервер слушает `127.0.0.1:8765` и Unix-сокет `state/asgend.sock` (права `0600`). Протокол — JSON-RPC 2.0 с потоком событий ([docs/PROTOCOL.md](docs/PROTOCOL.md)):
 
 ```bash
-printf '{"op":"ping"}\n' | nc 127.0.0.1 8765
-printf '{"op":"submit","task":"Составь план модуля на C","priority":5}\n' | nc 127.0.0.1 8765
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"task.submit","params":{"task":"Составь план модуля на C"}}' \
+  | nc -q 2 127.0.0.1 8765
 ```
 
 ## Веб-панель

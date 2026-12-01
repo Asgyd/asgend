@@ -21,7 +21,7 @@ def require(condition: bool, message: str, detail=None) -> None:
 def main() -> int:
     source = (PROJECT / "src" / "db.c").read_text(encoding="utf-8")
     for marker in ("idx_tasks_status_created", "idx_tasks_queue_priority", "idx_session_messages",
-                   "idx_task_events_task", "SELECT event_id,event_type,actor,message,payload_json,created_at FROM task_events"):
+                   "idx_task_events_task", "SELECT event_id,task_id,event_type,actor,message,payload_json,created_at FROM task_events ", "WHERE task_id=?1 AND event_id>?2 ORDER BY event_id ASC LIMIT ?3"):
         require(marker in source, "benchmark mirrored schema/query drifted from src/db.c", marker)
     with tempfile.TemporaryDirectory(prefix="asgend-sqlite-artifacts-smoke-") as temporary:
         output = Path(temporary) / "profile.json"

@@ -8,6 +8,10 @@
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include "config_templates.h"
 
 static Runtime *signal_runtime = NULL;
 
@@ -17,7 +21,72 @@ static void handle_signal(int signo) {
 }
 
 static void usage(const char *program) {
-    fprintf(stderr, "Usage: %s [-c config.json] [--check-config] [--version]\n", program);
+    fprintf(stderr,
+            "Usage: %s [-c config.toml] [--check-config] [--version]\n"
+            "       %s --init-config [DIR]   create the configuration tree (default ~/.config/asgend)\n"
+            "Without -c the configuration is searched in $ASGEND_CONFIG, $XDG_CONFIG_HOME/asgend/config.toml,\n"
+            "~/.config/asgend/config.toml and finally config/config.json (source tree).\n", program, program);
+}
+
+/* $XDG_CONFIG_HOME/asgend or ~/.config/asgend. */
+static int user_config_dir(char *out, size_t size) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    int n = xdg && *xdg ? snprintf(out, size, "%s/asgend", xdg)
+                        : home && *home ? snprintf(out, size, "%s/.config/asgend", home) : -1;
+    return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+/* Search order (DECISIONS D-004). */
+static const char *default_config_path(char *buffer, size_t size) {
+    const char *env = getenv("ASGEND_CONFIG");
+    if (env && *env) return env;
+    char dir[AO_MAX_PATH];
+    if (user_config_dir(dir, sizeof(dir)) == 0) {
+        int n = snprintf(buffer, size, "%s/config.toml", dir);
+        if (n > 0 && (size_t)n < size && access(buffer, R_OK) == 0) return buffer;
+    }
+    return "config/config.json";
+}
+
+static int write_new_file(const char *dir, const char *name, const char *content) {
+    char path[AO_MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (errno == EEXIST) { printf("kept     %s\n", path); return 0; }
+        fprintf(stderr, "cannot create %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    size_t length = strlen(content);
+    ssize_t written = write(fd, content, length);
+    int rc = written == (ssize_t)length && close(fd) == 0 ? 0 : -1;
+    if (rc != 0) fprintf(stderr, "cannot write %s\n", path);
+    else printf("created  %s\n", path);
+    return rc;
+}
+
+/* Create the §3 directory tree and default files; existing files are kept. */
+static int init_config(const char *requested_dir) {
+    char dir[AO_MAX_PATH];
+    if (requested_dir) (void)snprintf(dir, sizeof(dir), "%s", requested_dir);
+    else if (user_config_dir(dir, sizeof(dir)) != 0) { fprintf(stderr, "cannot determine the configuration directory\n"); return 1; }
+    static const char *const subdirs[] = {"", "nodes", "system_prompts", "skills", "mcp", "connectors",
+                                          "knowledge", "instructions", "state", "agents"};
+    for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); ++i) {
+        char path[AO_MAX_PATH];
+        int n = snprintf(path, sizeof(path), "%s/%s", dir, subdirs[i]);
+        if (n < 0 || (size_t)n >= sizeof(path) || path_mkdirs(path, 0700) != 0) {
+            fprintf(stderr, "cannot create %s: %s\n", path, strerror(errno));
+            return 1;
+        }
+    }
+    if (write_new_file(dir, "config.toml", TEMPLATE_CONFIG_TOML) != 0 ||
+        write_new_file(dir, "nodes/models.toml", TEMPLATE_MODELS_TOML) != 0 ||
+        write_new_file(dir, "agents/generalist.json", TEMPLATE_AGENT_GENERALIST) != 0) return 1;
+    printf("Configuration ready: %s/config.toml\n", dir);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -26,7 +95,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--mcp-launcher") == 0)
         return mcp_launcher_main(3);
     (void)setlocale(LC_CTYPE, "");
-    const char *config_path = "config/config.json";
+    if (argc >= 2 && strcmp(argv[1], "--init-config") == 0) return init_config(argc >= 3 ? argv[2] : NULL);
+    char default_path[AO_MAX_PATH];
+    const char *config_path = default_config_path(default_path, sizeof(default_path));
     bool check_only = false;
     static const struct option long_options[] = {
         {"config", required_argument, NULL, 'c'},

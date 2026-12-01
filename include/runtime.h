@@ -223,6 +223,7 @@ typedef struct {
     int ui_port;
     char ui_auth_token[256];
     char ui_dir[AO_MAX_PATH];
+    char ui_mode[16];            /* "normal" | "debug": orchestrator events visible in clients */
     bool sandbox_enabled;
     bool sandbox_require_landlock;
     bool sandbox_allow_network;
@@ -365,6 +366,9 @@ int db_append_session_message(Runtime *rt, const char *session_id, const char *t
 json_object *db_session_context(Runtime *rt, const char *session_id, const char *exclude_task_id);
 int db_append_task_event(Runtime *rt, const char *task_id, const char *event_type,
                          const char *actor, const char *message, json_object *payload);
+json_object *db_events_after(Runtime *rt, const char *task_id, int64_t after_id, int limit,
+                             char *err, size_t err_size);
+int64_t db_events_last_id(Runtime *rt);
 json_object *db_task_events(Runtime *rt, const char *task_id, int after_id, int limit,
                             char *err, size_t err_size);
 json_object *db_plan_list(Runtime *rt, const char *scope_id, const char *kind, char *err, size_t err_size);
@@ -388,6 +392,13 @@ int agent_execute(Runtime *rt, const Agent *agent, const char *task_id,
 json_object *llm_chat_model(Runtime *rt, const char *model_id, bool decision,
                             json_object *messages, json_object *tools, char *err, size_t err_size);
 void llm_set_active_task(const char *task_id);
+/* Configuration documents (toml.c): TOML or JSON chosen by file extension. */
+json_object *toml_parse(const char *text, size_t length, char *err, size_t err_size);
+char *toml_serialize(json_object *root);
+json_object *config_document_read(const char *path, char *err, size_t err_size);
+char *config_document_serialize(const char *path, json_object *doc);
+/* Deterministic SSE body of the built-in mock model (llm_mock.c); caller frees. */
+char *llm_mock_sse_body(json_object *messages, json_object *functions);
 const char *llm_get_active_task(void);
 void llm_set_stream_context(const char *kind);
 json_object *tools_schemas_for_agent(Runtime *rt, const Agent *agent);

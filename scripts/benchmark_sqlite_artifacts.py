@@ -58,7 +58,7 @@ TASK_LIST_FILTER_SQL = (
     "ELSE priority END DESC, created_at ASC LIMIT ?3"
 )
 TASK_EVENTS_SQL = (
-    "SELECT event_id,event_type,actor,message,payload_json,created_at FROM task_events "
+    "SELECT event_id,task_id,event_type,actor,message,payload_json,created_at FROM task_events "
     "WHERE task_id=?1 AND event_id>?2 ORDER BY event_id ASC LIMIT ?3"
 )
 SESSION_CONTEXT_SQL = (
@@ -300,7 +300,7 @@ def do_read(conn: sqlite3.Connection, operation: str, task_id: str, session_id: 
         return len(rows)
     if operation == "task_events_tail":
         rows = conn.execute(TASK_EVENTS_SQL, (task_id, 0, 100)).fetchall()
-        require(all(row[2] == "benchmark" for row in rows), "task event read returned unexpected data")
+        require(all(row[3] == "benchmark" for row in rows), "task event read returned unexpected data")
         return len(rows)
     rows = conn.execute(SESSION_CONTEXT_SQL, (session_id, "" )).fetchall()
     require(len(rows) <= 6 and all(row[0] in {"user", "assistant"} for row in rows), "session context read is invalid")

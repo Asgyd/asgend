@@ -1207,54 +1207,70 @@ int db_append_task_event(Runtime *rt, const char *task_id, const char *event_typ
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
-json_object *db_task_events(Runtime *rt, const char *task_id, int after_id, int limit,
-                            char *err, size_t err_size) {
-    if (!rt || !task_id || !*task_id) return NULL;
+/* Events after a global cursor, optionally for one task. event_id is a global,
+   monotonically increasing key, so the same cursor serves task and stream reads. */
+json_object *db_events_after(Runtime *rt, const char *task_id, int64_t after_id, int limit,
+                             char *err, size_t err_size) {
+    if (!rt) return NULL;
     if (after_id < 0) after_id = 0;
     if (limit < 1) limit = 100;
     if (limit > 500) limit = 500;
     json_object *events = json_object_new_array();
     if (!events) return NULL;
+    static const char columns[] = "SELECT event_id,task_id,event_type,actor,message,payload_json,created_at FROM task_events ";
+    char sql[256];
+    (void)snprintf(sql, sizeof(sql), "%s%s", columns, task_id && *task_id
+                   ? "WHERE task_id=?1 AND event_id>?2 ORDER BY event_id ASC LIMIT ?3"
+                   : "WHERE ?1 IS NULL AND event_id>?2 ORDER BY event_id ASC LIMIT ?3");
     pthread_mutex_lock(&rt->db_mutex);
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(rt->db,
-        "SELECT event_id,event_type,actor,message,payload_json,created_at FROM task_events WHERE task_id=?1 AND event_id>?2 ORDER BY event_id ASC LIMIT ?3",
-        -1, &stmt, NULL);
-    if (rc != SQLITE_OK) goto events_fail;
-    sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 2, after_id);
-    sqlite3_bind_int(stmt, 3, limit);
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        json_object *row = json_object_new_object();
-        if (!row) { rc = SQLITE_NOMEM; break; }
-        sqlite3_int64 event_id = sqlite3_column_int64(stmt, 0);
-        const char *type = (const char *)sqlite3_column_text(stmt, 1);
-        const char *actor = (const char *)sqlite3_column_text(stmt, 2);
-        const char *message = (const char *)sqlite3_column_text(stmt, 3);
-        const char *payload = (const char *)sqlite3_column_text(stmt, 4);
-        const char *created = (const char *)sqlite3_column_text(stmt, 5);
-        json_object_object_add(row, "event_id", json_object_new_int64(event_id));
-        json_object_object_add(row, "type", json_object_new_string(type ? type : "event"));
-        json_object_object_add(row, "actor", json_object_new_string(actor ? actor : "system"));
-        json_object_object_add(row, "message", json_object_new_string(message ? message : ""));
-        if (created) json_object_object_add(row, "created_at", json_object_new_string(created));
-        if (payload) {
-            json_object *parsed = json_tokener_parse(payload);
-            if (parsed) json_object_object_add(row, "payload", parsed);
-            else json_object_object_add(row, "payload_raw", json_object_new_string(payload));
+    int rc = sqlite3_prepare_v2(rt->db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        if (task_id && *task_id) sqlite3_bind_text(stmt, 1, task_id, -1, SQLITE_TRANSIENT);
+        else sqlite3_bind_null(stmt, 1);
+        sqlite3_bind_int64(stmt, 2, after_id);
+        sqlite3_bind_int(stmt, 3, limit);
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            json_object *row = json_object_new_object();
+            if (!row) { rc = SQLITE_NOMEM; break; }
+            const char *text[6];
+            for (int i = 0; i < 6; ++i) text[i] = (const char *)sqlite3_column_text(stmt, i + 1);
+            json_object_object_add(row, "event_id", json_object_new_int64(sqlite3_column_int64(stmt, 0)));
+            json_object_object_add(row, "task_id", json_object_new_string(text[0] ? text[0] : ""));
+            json_object_object_add(row, "type", json_object_new_string(text[1] ? text[1] : "event"));
+            json_object_object_add(row, "actor", json_object_new_string(text[2] ? text[2] : "system"));
+            json_object_object_add(row, "message", json_object_new_string(text[3] ? text[3] : ""));
+            if (text[5]) json_object_object_add(row, "created_at", json_object_new_string(text[5]));
+            if (text[4]) {
+                json_object *parsed = json_tokener_parse(text[4]);
+                if (parsed) json_object_object_add(row, "payload", parsed);
+                else json_object_object_add(row, "payload_raw", json_object_new_string(text[4]));
+            }
+            json_object_array_add(events, row);
         }
-        json_object_array_add(events, row);
     }
+    if (rc != SQLITE_DONE && err && err_size) (void)snprintf(err, err_size, "SQLite task events: %s", sqlite3_errmsg(rt->db));
     sqlite3_finalize(stmt);
     pthread_mutex_unlock(&rt->db_mutex);
     if (rc != SQLITE_DONE) { json_object_put(events); return NULL; }
     return events;
-events_fail:
-    if (stmt) sqlite3_finalize(stmt);
-    if (err && err_size) (void)snprintf(err, err_size, "SQLite task events: %s", sqlite3_errmsg(rt->db));
+}
+
+json_object *db_task_events(Runtime *rt, const char *task_id, int after_id, int limit,
+                            char *err, size_t err_size) {
+    if (!task_id || !*task_id) return NULL;
+    return db_events_after(rt, task_id, after_id, limit, err, err_size);
+}
+
+int64_t db_events_last_id(Runtime *rt) {
+    int64_t last = 0;
+    pthread_mutex_lock(&rt->db_mutex);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(rt->db, "SELECT COALESCE(MAX(event_id),0) FROM task_events", -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) last = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
     pthread_mutex_unlock(&rt->db_mutex);
-    json_object_put(events);
-    return NULL;
+    return last;
 }
 
 int db_answer_task(Runtime *rt, const char *task_id, const char *answer, const char *option_id,

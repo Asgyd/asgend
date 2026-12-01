@@ -1,0 +1,51 @@
+# ASGEND configuration (~/.config/asgend/config.toml).
+# Relative paths are resolved against the directory of this file.
+# Created by `agent-orchestrator --init-config`; edit freely.
+
+[server]
+host = "127.0.0.1"
+port = 8765
+auth_token = ""                 # shared secret for TCP clients; empty = loopback-only trust
+max_request_bytes = 1048576
+max_connections = 128
+request_timeout_seconds = 30
+
+[server.unix_socket]
+enabled = true
+path = "state/asgend.sock"      # mode 0600, same-UID peers only
+
+[runtime]
+workers = 2
+queue_max_pending = 1000
+max_retries = 2
+database_path = "state/tasks.sqlite3"
+priority_aging_seconds = 300
+
+[paths]
+models_config = "nodes/models.toml"
+agents_dir = "agents"
+skills_dir = "skills"
+system_prompts_dir = "system_prompts"
+knowledge_dir = "knowledge"
+instructions_dir = "instructions"
+tools_dir = "mcp"               # MCP server descriptions (D-009)
+asgend_home = "state"
+
+[ui]
+enabled = false                 # loopback web UI
+port = 8766
+auth_token = ""                 # separate admin secret: `openssl rand -hex 32`
+directory = "ui"
+mode = "normal"                 # "normal" | "debug" (orchestrator events visible)
+
+[sandbox]
+enabled = true
+require_landlock = true
+allow_network = false
+cpu_seconds = 120
+memory_mb = 512
+file_size_mb = 64
+open_files = 64
+
+[mcp]
+servers = []

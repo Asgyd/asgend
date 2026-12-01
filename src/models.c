@@ -179,8 +179,8 @@ static int parse_model(Runtime *rt, json_object *item, bool decision,
     str_get(item, "executable", out->executable, sizeof(out->executable), "");
     str_get(item, "model_path", out->model_path, sizeof(out->model_path), "");
     str_get(item, "working_directory", out->working_directory, sizeof(out->working_directory), rt->config.root_dir);
-    str_get(item, "base_url", out->base_url, sizeof(out->base_url), "");
     str_get(item, "api_type", out->api_type, sizeof(out->api_type), "openai_compatible");
+    str_get(item, "base_url", out->base_url, sizeof(out->base_url), strcmp(out->api_type, "mock") == 0 ? "mock://local" : "");
     str_get(item, "model_role", out->model_role, sizeof(out->model_role), "general");
     str_get(item, "runtime_adapter", out->runtime_adapter, sizeof(out->runtime_adapter), "openai_compatible");
     str_get(item, "input_modalities", out->input_modalities, sizeof(out->input_modalities), "text");
@@ -206,8 +206,9 @@ static int parse_model(Runtime *rt, json_object *item, bool decision,
     if (!out->name[0] || !out->base_url[0] || strlen(out->name) >= sizeof(out->name)) {
         set_error(err, err_size, "model name and base_url are required"); return -1;
     }
-    if (strcmp(out->api_type, "openai_compatible") != 0 && strcmp(out->api_type, "systemone") != 0) {
-        set_error(err, err_size, "model api_type must be openai_compatible or systemone"); return -1;
+    if (strcmp(out->api_type, "openai_compatible") != 0 && strcmp(out->api_type, "systemone") != 0 &&
+        strcmp(out->api_type, "mock") != 0) {
+        set_error(err, err_size, "model api_type must be openai_compatible, systemone or mock"); return -1;
     }
     if (strcmp(out->model_role, "general") != 0 && strcmp(out->model_role, "multimodal") != 0 &&
         strcmp(out->model_role, "voice_interpreter") != 0) {
@@ -304,7 +305,7 @@ static int parse_model(Runtime *rt, json_object *item, bool decision,
 int models_load(Runtime *rt, char *err, size_t err_size) {
     if (!rt) { set_error(err, err_size, "runtime is required"); return -1; }
     if (!rt->config.models_config_path[0]) return 0; /* Backward-compatible legacy configuration. */
-    json_object *root = json_object_from_file(rt->config.models_config_path);
+    json_object *root = config_document_read(rt->config.models_config_path, NULL, 0);
     if (!root || json_object_get_type(root) != json_type_object) {
         if (root) json_object_put(root);
         if (err && err_size) (void)snprintf(err, err_size, "cannot read model registry JSON: %s", rt->config.models_config_path);
@@ -2009,7 +2010,7 @@ json_object *models_status_json(Runtime *rt) {
     json_object_object_add(result, "decision_models", decisions ? decisions : json_object_new_array());
     json_object_object_add(result, "default_model_id", json_object_new_string(rt->config.default_model_id));
     json_object_object_add(result, "decision_model_id", json_object_new_string(rt->config.decision_model_id));
-    json_object *registry = rt->config.models_config_path[0] ? json_object_from_file(rt->config.models_config_path) : NULL;
+    json_object *registry = rt->config.models_config_path[0] ? config_document_read(rt->config.models_config_path, NULL, 0) : NULL;
     json_object *nodes = registry ? obj_get(registry, "nodes") : NULL;
     if (nodes && json_object_get_type(nodes) == json_type_array) json_object_object_add(result, "nodes", json_object_get(nodes));
     else json_object_object_add(result, "nodes", json_object_new_array());
@@ -2026,7 +2027,7 @@ int model_set_enabled(Runtime *rt, const char *id, bool decision, bool enabled, 
     LocalModel *model = model_find_mutable(rt, id, decision);
     if (!model) { pthread_mutex_unlock(&rt->models_mutex); set_error(err, err_size, "model id was not found"); return -1; }
 
-    json_object *root = json_object_from_file(rt->config.models_config_path);
+    json_object *root = config_document_read(rt->config.models_config_path, NULL, 0);
     json_object *array = root ? obj_get(root, decision ? "decision_models" : "models") : NULL;
     json_object *entry = NULL;
     if (array && json_object_get_type(array) == json_type_array) {
@@ -2065,18 +2066,18 @@ int model_set_enabled(Runtime *rt, const char *id, bool decision, bool enabled, 
         }
     }
     json_object_object_add(entry, "enabled", json_object_new_boolean(enabled));
-    const char *serialized = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE);
+    char *serialized = config_document_serialize(rt->config.models_config_path, root);
     if (!serialized) {
         json_object_put(root); pthread_mutex_unlock(&rt->models_mutex); set_error(err, err_size, "cannot serialize model registry"); return -1;
     }
     char temp_path[AO_MAX_PATH];
     if (snprintf(temp_path, sizeof(temp_path), "%s.enableXXXXXX", rt->config.models_config_path) >= (int)sizeof(temp_path)) {
-        json_object_put(root); pthread_mutex_unlock(&rt->models_mutex); set_error(err, err_size, "model registry path is too long"); return -1;
+        free(serialized); json_object_put(root); pthread_mutex_unlock(&rt->models_mutex); set_error(err, err_size, "model registry path is too long"); return -1;
     }
     int fd = mkstemp(temp_path);
     if (fd < 0) {
         if (err && err_size) snprintf(err, err_size, "cannot stage model registry: %s", strerror(errno));
-        json_object_put(root); pthread_mutex_unlock(&rt->models_mutex); return -1;
+        free(serialized); json_object_put(root); pthread_mutex_unlock(&rt->models_mutex); return -1;
     }
     int rc = fchmod(fd, 0600);
     size_t len = strlen(serialized), offset = 0;
@@ -2086,6 +2087,7 @@ int model_set_enabled(Runtime *rt, const char *id, bool decision, bool enabled, 
         if (n <= 0) { rc = -1; break; }
         offset += (size_t)n;
     }
+    free(serialized);
     if (rc == 0 && fsync(fd) != 0) rc = -1;
     int saved = errno;
     if (close(fd) != 0 && rc == 0) { rc = -1; saved = errno; }

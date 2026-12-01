@@ -1,4 +1,63 @@
-# TCP/JSON protocol
+# Протокол ядра ASGEND
+
+## JSON-RPC 2.0 (основной протокол)
+
+Транспорт — TCP (`server.host:port`) и Unix-сокет (`server.unix_socket.path`, режим `0600`, только тот же UID). Одно сообщение JSON на строку (`\n`). Соединение постоянное: клиент отправляет запросы подряд и получает ответы с тем же `id`. Поддерживаются пакеты (массив запросов) и уведомления (запрос без `id` — без ответа). Соединение без активности дольше `10 × server.request_timeout_seconds` закрывается.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"session.authenticate","params":{"token":"<server.auth_token>"}}
+{"jsonrpc":"2.0","id":2,"method":"task.submit","params":{"task":"Составь план модуля","priority":5}}
+{"jsonrpc":"2.0","id":2,"result":{"accepted":true,"task_id":"k3x…","status":"queued","duplicate":false,"priority":5}}
+```
+
+Аутентификация: если задан `server.auth_token`, вызовите `session.authenticate` один раз на соединение (или передавайте `auth_token` в `params` каждого запроса).
+
+| Метод | Операция ядра | Метод | Операция ядра |
+|---|---|---|---|
+| `system.ping` | `ping` | `workspace.list` | `workspace_list` |
+| `system.health` | `health` (+ `ui_mode`) | `workspace.read` / `workspace.write` | `workspace_read` / `workspace_write` |
+| `system.methods` | список методов | `workspace.read_chunk` / `workspace.read_bytes` | `workspace_read_chunk` / `workspace_read_bytes` |
+| `session.authenticate` | токен на соединение | `artifacts.list` | `artifact_list` |
+| `task.submit` | `submit` | `plan.list` / `plan.add` / `plan.update` / `plan.delete` / `plan.wait` | `plan_*` |
+| `task.status` | `status` | `config.get` / `config.save` / `config.update_settings` | `config_*` |
+| `task.list` | `list_tasks` | `models.list` | `models` |
+| `task.events` | `events` | `model.enable` / `model.disable` / `model.start` / `model.stop` | `model_*` |
+| `task.answer` | `answer` | `resources.list` | `resources` |
+| `task.cancel` | `cancel` | `mcp.status` | `mcp_status` |
+| `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
+| `queue.dead_letters` | `dead_letters` | `agents.list` | `list_agents` (устаревает, D-009) |
+
+Параметры методов совпадают с полями операций, описанными ниже. Результат — объект ответа операции без поля `ok`.
+
+### Поток событий
+
+`events.subscribe` с параметрами `task_id?`, `after_id?` (глобальный курсор событий), `types?` (массив типов) переводит соединение в режим потока: сервер отправляет уведомления
+
+```json
+{"jsonrpc":"2.0","method":"events.event","params":{"event_id":812,"task_id":"k3x…","type":"assistant_delta","actor":"model","message":"…","payload":{…},"created_at":"…"}}
+```
+
+События хранятся в SQLite, `event_id` монотонно растёт по всем задачам; после переподключения подписка продолжает с последнего полученного `event_id`. Без `after_id` поток начинается с новых событий. Во время подписки на том же соединении можно отправлять запросы; `events.unsubscribe` завершает поток.
+
+### Коды ошибок
+
+| Код | Значение |
+|---|---|
+| −32700 | ошибка разбора JSON |
+| −32600 | некорректный запрос JSON-RPC 2.0 |
+| −32601 | метод не найден |
+| −32602 | неверные параметры (в т.ч. валидация операции) |
+| −32603 | внутренняя ошибка |
+| −32001 | не авторизован |
+| −32004 | не найдено (задача, файл) |
+| −32009 | конфликт состояния (задача уже завершена и т.п.) |
+| −32029 | очередь переполнена |
+
+## Устаревший формат `{"op": …}`
+
+Объект с полем `op` (без `jsonrpc`) обрабатывается как раньше: один ответ `{"ok": …}` и закрытие соединения. Формат сохранён для существующих клиентов (Flutter, Android, Execution Node) и будет удалён после их перевода на JSON-RPC.
+
+### Описание устаревшего формата
 
 One UTF-8 JSON object per TCP connection, terminated with `\n`. The server returns one JSON object plus newline and closes the connection. The maximum request size, deadline, connection count and bind address are configurable. When `server.auth_token` is set, every request must include the same token in `auth_token`. TCP is not encrypted. The same JSON protocol is exposed through `server.unix_socket.path` and is intended to remain client-independent (web, CLI, Linux desktop and Android clients); the Unix socket is created with mode `0600` and accepts only a peer with the same effective UID. The optional browser UI is separate and loopback-only.
 

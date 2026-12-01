@@ -102,19 +102,25 @@ static int write_all(int fd, const char *data, size_t length) {
 
 static int stage_json(const char *destination, json_object *obj, StagedFile *stage,
                       char *err, size_t err_size) {
-    const char *serialized = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE);
-    if (!serialized || strlen(destination) + 16 >= sizeof(stage->temporary)) {
-        set_error(err, err_size, "configuration path or JSON serialization is too large"); return -1;
+    char *serialized = config_document_serialize(destination, obj);
+    if (!serialized || strlen(destination) + 24 >= sizeof(stage->temporary)) {
+        free(serialized);
+        set_error(err, err_size, "configuration path or serialization is too large"); return -1;
     }
     (void)snprintf(stage->destination, sizeof(stage->destination), "%s", destination);
-    (void)snprintf(stage->temporary, sizeof(stage->temporary), "%s.stageXXXXXX", destination);
-    int fd = mkstemp(stage->temporary);
+    /* Keep the extension so staged TOML is validated as TOML. */
+    size_t dlen = strlen(destination);
+    const char *suffix = dlen > 5 && strcmp(destination + dlen - 5, ".toml") == 0 ? ".toml" : "";
+    (void)snprintf(stage->temporary, sizeof(stage->temporary), "%s.stageXXXXXX%s", destination, suffix);
+    int fd = mkstemps(stage->temporary, (int)strlen(suffix));
     if (fd < 0) {
         if (err && err_size) snprintf(err, err_size, "cannot stage config file %s: %s", destination, strerror(errno));
+        free(serialized);
         stage->temporary[0] = '\0'; return -1;
     }
     int rc = fchmod(fd, 0600);
     if (rc == 0) rc = write_all(fd, serialized, strlen(serialized));
+    free(serialized);
     if (rc == 0) rc = fsync(fd);
     int saved = errno;
     if (close(fd) != 0 && rc == 0) { rc = -1; saved = errno; }
@@ -178,7 +184,7 @@ static json_object *agents_read_json(Runtime *rt, char *err, size_t err_size) {
 
 static json_object *config_editor_get_unlocked(Runtime *rt, char *err, size_t err_size) {
     if (!rt) { set_error(err, err_size, "runtime is required"); return NULL; }
-    json_object *main = json_object_from_file(rt->config.main_config_path);
+    json_object *main = config_document_read(rt->config.main_config_path, NULL, 0);
     if (!main || json_object_get_type(main) != json_type_object) {
         if (main) json_object_put(main);
         if (err && err_size) snprintf(err, err_size, "cannot read main config at %s", rt->config.main_config_path);
@@ -186,7 +192,7 @@ static json_object *config_editor_get_unlocked(Runtime *rt, char *err, size_t er
     }
     json_object *models = NULL;
     if (rt->config.models_config_path[0]) {
-        models = json_object_from_file(rt->config.models_config_path);
+        models = config_document_read(rt->config.models_config_path, NULL, 0);
         if (!models || json_object_get_type(models) != json_type_object) {
             if (models) json_object_put(models);
             json_object_put(main);
@@ -484,7 +490,7 @@ static int config_editor_update_settings_unlocked(Runtime *rt, json_object *requ
         set_error(err, err_size, "main config must be a regular non-symlink file");
         return -1;
     }
-    json_object *main = json_object_from_file(rt->config.main_config_path);
+    json_object *main = config_document_read(rt->config.main_config_path, NULL, 0);
     if (!main || json_object_get_type(main) != json_type_object) {
         if (main) json_object_put(main);
         set_error(err, err_size, "cannot read existing main config object");

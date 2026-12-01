@@ -61,50 +61,6 @@ static int milliseconds_left(const struct timespec *deadline) {
     return ms > 2147483647LL ? 2147483647 : (int)ms;
 }
 
-static char *read_request_line(Runtime *rt, int fd) {
-    size_t cap = 4096, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) return NULL;
-    struct timespec deadline;
-    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += rt->config.request_timeout_seconds;
-    for (;;) {
-        int left = milliseconds_left(&deadline);
-        if (left <= 0) { free(buf); return NULL; }
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, left);
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0 || (pfd.revents & (POLLERR | POLLNVAL))) { free(buf); return NULL; }
-        char chunk[4096];
-        ssize_t got = recv(fd, chunk, sizeof(chunk), 0);
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) { free(buf); return NULL; }
-        /* Raw NUL bytes are not valid JSON text. Reject instead of allowing strlen() to truncate a valid prefix. */
-        if (memchr(chunk, '\0', (size_t)got) != NULL) { free(buf); return NULL; }
-        size_t available = (size_t)got;
-        char *nl = memchr(chunk, '\n', available);
-        if (nl) available = (size_t)(nl - chunk);
-        if (available > rt->config.max_request_bytes - len) { free(buf); return NULL; }
-        if (len + available + 1 > cap) {
-            size_t needed = len + available + 1;
-            size_t next_cap = cap;
-            while (next_cap < needed) {
-                if (next_cap > rt->config.max_request_bytes / 2) { next_cap = rt->config.max_request_bytes + 1; break; }
-                next_cap *= 2;
-            }
-            if (next_cap > rt->config.max_request_bytes + 1) { free(buf); return NULL; }
-            char *next = realloc(buf, next_cap);
-            if (!next) { free(buf); return NULL; }
-            buf = next; cap = next_cap;
-        }
-        memcpy(buf + len, chunk, available); len += available; buf[len] = '\0';
-        if (nl) break;
-        if (len >= rt->config.max_request_bytes) { free(buf); return NULL; }
-    }
-    if (len == 0) { free(buf); return NULL; }
-    return buf;
-}
-
 static bool valid_utf8(const unsigned char *s, size_t n) {
     size_t i = 0;
     while (i < n) {
@@ -761,6 +717,8 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         pthread_mutex_unlock(&rt->connections_mutex);
         json_object_object_add(out, "active_connections", json_object_new_int(active_connections));
         json_object_object_add(out, "workers", json_object_new_int(rt->worker_count));
+        json_object_object_add(out, "ui_mode", json_object_new_string(rt->config.ui_mode));
+        json_object_object_add(out, "protocol", json_object_new_string("jsonrpc-2.0"));
         json_object_object_add(out, "draining", json_object_new_boolean(rt->stopping != 0));
         json_object_object_add(out, "priority_aging_seconds", json_object_new_int(rt->config.priority_aging_seconds));
         json_object *resources = models_resource_snapshot_json(rt);
@@ -1836,20 +1794,350 @@ static void accept_ready_connections(Runtime *rt, int listen_fd, bool http_mode,
     }
 }
 
-/* Parse one newline-terminated JSON-RPC request and produce its reply. */
-static json_object *handle_rpc_line(Runtime *rt, const char *line) {
-    if (!line) return make_reply(false, "request timeout, empty request, or request too large");
+/* ------------------------------------------------------------------------- */
+/* Line framing and JSON-RPC 2.0 sessions on the TCP/Unix listeners          */
+/* ------------------------------------------------------------------------- */
+
+/* Buffered newline framing that keeps bytes after a line for the next read. */
+typedef struct {
+    char *data;
+    size_t length;
+    size_t capacity;
+} LineReader;
+
+/* 1: *line holds one request line (caller frees); 0: no complete line before
+   the deadline; -1: peer closed, I/O error, NUL byte or oversized line. */
+static int line_reader_next(Runtime *rt, int fd, LineReader *reader, const struct timespec *deadline, char **line) {
+    *line = NULL;
+    for (;;) {
+        char *newline = reader->length ? memchr(reader->data, '\n', reader->length) : NULL;
+        if (newline) {
+            size_t n = (size_t)(newline - reader->data);
+            *line = strndup(reader->data, n);
+            memmove(reader->data, newline + 1, reader->length - n - 1);
+            reader->length -= n + 1;
+            if (!*line) return -1;
+            /* Blank keep-alive lines are ignored. */
+            if (strspn(*line, " \t\r") == n) { free(*line); *line = NULL; continue; }
+            return 1;
+        }
+        if (reader->length >= rt->config.max_request_bytes) return -1;
+        int left = milliseconds_left(deadline);
+        if (left <= 0) return 0;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int ready = poll(&pfd, 1, left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready == 0) return 0;
+        if (ready < 0 || (pfd.revents & (POLLERR | POLLNVAL))) return -1;
+        if (reader->capacity - reader->length < 4096) {
+            size_t capacity = reader->capacity ? reader->capacity * 2 : 8192;
+            if (capacity > rt->config.max_request_bytes + 4096) capacity = rt->config.max_request_bytes + 4096;
+            if (capacity <= reader->length) return -1;
+            char *grown = realloc(reader->data, capacity);
+            if (!grown) return -1;
+            reader->data = grown;
+            reader->capacity = capacity;
+        }
+        ssize_t got = recv(fd, reader->data + reader->length, reader->capacity - reader->length, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        /* Raw NUL bytes are not valid JSON text and would truncate the line. */
+        if (memchr(reader->data + reader->length, '\0', (size_t)got)) return -1;
+        reader->length += (size_t)got;
+    }
+}
+
+static json_object *parse_json_line(const char *line) {
     size_t length = strlen(line);
+    if (!valid_utf8((const unsigned char *)line, length)) return NULL;
     json_tokener *tok = json_tokener_new();
-    json_object *request = tok ? json_tokener_parse_ex(tok, line, (int)length) : NULL;
-    bool valid = request && json_tokener_get_error(tok) == json_tokener_success &&
-                 valid_utf8((const unsigned char *)line, length);
+    json_object *value = tok ? json_tokener_parse_ex(tok, line, (int)length) : NULL;
+    bool valid = value && json_tokener_get_error(tok) == json_tokener_success;
     for (size_t i = valid ? json_tokener_get_parse_end(tok) : length; i < length; ++i)
         if (!isspace((unsigned char)line[i])) { valid = false; break; }
     if (tok) json_tokener_free(tok);
-    json_object *reply = valid ? server_handle_request(rt, request) : make_reply(false, "invalid JSON request");
-    if (request) json_object_put(request);
-    return reply;
+    if (!valid && value) { json_object_put(value); value = NULL; }
+    return value;
+}
+
+/* Legacy {"op": ...} request: one reply, then the connection closes. */
+static json_object *handle_legacy_request(Runtime *rt, json_object *request) {
+    if (!request) return make_reply(false, "invalid JSON request");
+    return server_handle_request(rt, request);
+}
+
+/* JSON-RPC method name -> core operation. */
+static const char *const RPC_METHODS[][2] = {
+    {"system.ping", "ping"}, {"system.health", "health"},
+    {"task.submit", "submit"}, {"task.status", "status"}, {"task.list", "list_tasks"},
+    {"task.events", "events"}, {"task.answer", "answer"}, {"task.cancel", "cancel"},
+    {"task.retry", "retry_task"}, {"queue.dead_letters", "dead_letters"},
+    {"workspace.list", "workspace_list"}, {"workspace.read", "workspace_read"},
+    {"workspace.write", "workspace_write"}, {"workspace.read_chunk", "workspace_read_chunk"},
+    {"workspace.read_bytes", "workspace_read_bytes"}, {"artifacts.list", "artifact_list"},
+    {"plan.list", "plan_list"}, {"plan.add", "plan_add"}, {"plan.update", "plan_update"},
+    {"plan.delete", "plan_delete"}, {"plan.wait", "plan_wait"},
+    {"config.get", "config_get"}, {"config.save", "config_save"}, {"config.update_settings", "config_update_settings"},
+    {"models.list", "models"}, {"model.enable", "model_enable"}, {"model.disable", "model_disable"},
+    {"model.start", "model_start"}, {"model.stop", "model_stop"},
+    {"resources.list", "resources"}, {"mcp.status", "mcp_status"}, {"lsp.diagnostics", "lsp_diagnostics"},
+    {"agents.list", "list_agents"},
+};
+
+enum {
+    RPC_PARSE_ERROR = -32700, RPC_INVALID_REQUEST = -32600, RPC_METHOD_NOT_FOUND = -32601,
+    RPC_INVALID_PARAMS = -32602, RPC_INTERNAL_ERROR = -32603,
+    RPC_UNAUTHORIZED = -32001, RPC_NOT_FOUND = -32004, RPC_CONFLICT = -32009, RPC_BUSY = -32029,
+};
+
+typedef struct {
+    Runtime *rt;
+    int fd;
+    char token[512];
+    bool authenticated;
+    bool subscribed;
+    char subscription_task[AO_MAX_ID];
+    json_object *subscription_types;
+    int64_t cursor;
+} RpcSession;
+
+static json_object *rpc_response(json_object *id) {
+    json_object *response = json_object_new_object();
+    json_add_string(response, "jsonrpc", "2.0");
+    json_object_object_add(response, "id", id ? json_object_get(id) : NULL);
+    return response;
+}
+
+static json_object *rpc_error(json_object *id, int code, const char *message) {
+    json_object *response = rpc_response(id);
+    json_object *error = json_object_new_object();
+    json_object_object_add(error, "code", json_object_new_int(code));
+    json_add_string(error, "message", message);
+    json_object_object_add(response, "error", error);
+    return response;
+}
+
+static int rpc_code_for_status(int status) {
+    switch (status) {
+        case 400: return RPC_INVALID_PARAMS;
+        case 401: return RPC_UNAUTHORIZED;
+        case 404: return RPC_NOT_FOUND;
+        case 409: return RPC_CONFLICT;
+        case 429: return RPC_BUSY;
+        default: return RPC_INTERNAL_ERROR;
+    }
+}
+
+/* Core reply {"ok":..., ...} -> JSON-RPC result or error. Consumes reply. */
+static json_object *rpc_from_reply(json_object *id, json_object *reply) {
+    int status = http_status_for_rpc_result(reply);
+    json_object *response;
+    if (status == 200) {
+        json_object_object_del(reply, "ok");
+        response = rpc_response(id);
+        json_object_object_add(response, "result", json_object_get(reply));
+    } else {
+        json_object *error = NULL;
+        const char *message = json_object_object_get_ex(reply, "error", &error) ? json_object_get_string(error) : "internal error";
+        response = rpc_error(id, rpc_code_for_status(status), message);
+    }
+    json_object_put(reply);
+    return response;
+}
+
+static bool session_authorized(const RpcSession *session) {
+    return !session->rt->config.auth_token[0] || session->authenticated;
+}
+
+static json_object *rpc_subscribe(RpcSession *session, json_object *id, json_object *params) {
+    if (!session_authorized(session)) return rpc_error(id, RPC_UNAUTHORIZED, "unauthorized");
+    const char *task_id = NULL;
+    json_object *after = NULL, *types = NULL;
+    session->subscription_task[0] = '\0';
+    if (json_get_string(params, "task_id", &task_id) == 0 && task_id && *task_id) {
+        char resolve_error[256] = "";
+        if (db_resolve_task_id(session->rt, task_id, session->subscription_task, sizeof(session->subscription_task),
+                               resolve_error, sizeof(resolve_error)) != 0)
+            return rpc_error(id, RPC_NOT_FOUND, resolve_error[0] ? resolve_error : "task not found");
+    }
+    if (json_object_object_get_ex(params, "types", &types) && !json_object_is_type(types, json_type_array))
+        return rpc_error(id, RPC_INVALID_PARAMS, "types must be an array of event type strings");
+    if (json_object_object_get_ex(params, "after_id", &after) && !json_object_is_type(after, json_type_int))
+        return rpc_error(id, RPC_INVALID_PARAMS, "after_id must be an integer event cursor");
+    json_object_put(session->subscription_types);
+    session->subscription_types = types ? json_object_get(types) : NULL;
+    session->cursor = after ? json_object_get_int64(after) : db_events_last_id(session->rt);
+    session->subscribed = true;
+    json_object *response = rpc_response(id);
+    json_object *result = json_object_new_object();
+    json_object_object_add(result, "subscribed", json_object_new_boolean(true));
+    json_object_object_add(result, "cursor", json_object_new_int64(session->cursor));
+    json_object_object_add(response, "result", result);
+    return response;
+}
+
+/* One JSON-RPC message; returns NULL for notifications (no id). */
+static json_object *rpc_handle(RpcSession *session, json_object *message) {
+    json_object *id = NULL, *version = NULL, *method_obj = NULL, *params = NULL;
+    bool has_id = json_object_is_type(message, json_type_object) && json_object_object_get_ex(message, "id", &id);
+    if (!json_object_is_type(message, json_type_object) ||
+        !json_object_object_get_ex(message, "jsonrpc", &version) || !json_object_is_type(version, json_type_string) ||
+        strcmp(json_object_get_string(version), "2.0") != 0 ||
+        !json_object_object_get_ex(message, "method", &method_obj) || !json_object_is_type(method_obj, json_type_string) ||
+        (id && !json_object_is_type(id, json_type_string) && !json_object_is_type(id, json_type_int)))
+        return rpc_error(id, RPC_INVALID_REQUEST, "invalid JSON-RPC 2.0 request");
+    if (json_object_object_get_ex(message, "params", &params) && !json_object_is_type(params, json_type_object))
+        return rpc_error(id, RPC_INVALID_PARAMS, "params must be an object");
+    const char *method = json_object_get_string(method_obj);
+
+    json_object *response = NULL;
+    if (strcmp(method, "session.authenticate") == 0) {
+        const char *token = NULL;
+        (void)json_get_string(params, "token", &token);
+        const char *expected = session->rt->config.auth_token;
+        session->authenticated = !expected[0] || (token && constant_time_equal(token, expected));
+        if (session->authenticated && token) (void)snprintf(session->token, sizeof(session->token), "%s", token);
+        response = session->authenticated ? rpc_response(id) : rpc_error(id, RPC_UNAUTHORIZED, "unauthorized");
+        if (session->authenticated) json_object_object_add(response, "result", json_object_new_boolean(true));
+    } else if (strcmp(method, "events.subscribe") == 0) {
+        response = rpc_subscribe(session, id, params);
+    } else if (strcmp(method, "events.unsubscribe") == 0) {
+        session->subscribed = false;
+        response = rpc_response(id);
+        json_object_object_add(response, "result", json_object_new_boolean(true));
+    } else if (strcmp(method, "system.methods") == 0) {
+        json_object *names = json_object_new_array();
+        for (size_t i = 0; i < sizeof(RPC_METHODS) / sizeof(RPC_METHODS[0]); ++i)
+            json_object_array_add(names, json_object_new_string(RPC_METHODS[i][0]));
+        static const char *const extra[] = {"session.authenticate", "events.subscribe", "events.unsubscribe", "system.methods"};
+        for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i) json_object_array_add(names, json_object_new_string(extra[i]));
+        response = rpc_response(id);
+        json_object *result = json_object_new_object();
+        json_object_object_add(result, "methods", names);
+        json_object_object_add(response, "result", result);
+    } else {
+        const char *op = NULL;
+        for (size_t i = 0; !op && i < sizeof(RPC_METHODS) / sizeof(RPC_METHODS[0]); ++i)
+            if (strcmp(method, RPC_METHODS[i][0]) == 0) op = RPC_METHODS[i][1];
+        if (!op) {
+            response = rpc_error(id, RPC_METHOD_NOT_FOUND, "method not found");
+        } else {
+            json_object *request = NULL;
+            if (params && json_object_deep_copy(params, &request, NULL) != 0) request = NULL;
+            if (!params) request = json_object_new_object();
+            if (!request) {
+                response = rpc_error(id, RPC_INTERNAL_ERROR, "out of memory");
+            } else {
+                json_object_object_del(request, "op");
+                json_add_string(request, "op", op);
+                if (session->authenticated && session->token[0] && !json_object_object_get_ex(request, "auth_token", NULL))
+                    json_add_string(request, "auth_token", session->token);
+                response = rpc_from_reply(id, server_handle_request(session->rt, request));
+                json_object_put(request);
+            }
+        }
+    }
+    if (!has_id) { json_object_put(response); return NULL; }
+    return response;
+}
+
+/* A batch returns an array of responses; an all-notification batch returns nothing. */
+static json_object *rpc_handle_message(RpcSession *session, json_object *message) {
+    if (!json_object_is_type(message, json_type_array)) return rpc_handle(session, message);
+    size_t count = json_object_array_length(message);
+    if (count == 0) return rpc_error(NULL, RPC_INVALID_REQUEST, "empty batch");
+    json_object *responses = json_object_new_array();
+    for (size_t i = 0; i < count; ++i) {
+        json_object *response = rpc_handle(session, json_object_array_get_idx(message, i));
+        if (response) json_object_array_add(responses, response);
+    }
+    if (json_object_array_length(responses) == 0) { json_object_put(responses); return NULL; }
+    return responses;
+}
+
+static bool event_type_selected(const RpcSession *session, json_object *event) {
+    if (!session->subscription_types) return true;
+    json_object *type = NULL;
+    const char *name = json_object_object_get_ex(event, "type", &type) ? json_object_get_string(type) : "";
+    for (size_t i = 0; i < json_object_array_length(session->subscription_types); ++i)
+        if (strcmp(json_object_get_string(json_object_array_get_idx(session->subscription_types, i)), name) == 0) return true;
+    return false;
+}
+
+/* Send durable events after the session cursor as events.event notifications. */
+static int rpc_pump_events(RpcSession *session) {
+    for (;;) {
+        char err[256] = "";
+        json_object *events = db_events_after(session->rt, session->subscription_task[0] ? session->subscription_task : NULL,
+                                              session->cursor, 200, err, sizeof(err));
+        if (!events) return -1;
+        size_t count = json_object_array_length(events);
+        int rc = 0;
+        for (size_t i = 0; i < count && rc == 0; ++i) {
+            json_object *event = json_object_array_get_idx(events, i);
+            json_object *event_id = NULL;
+            if (json_object_object_get_ex(event, "event_id", &event_id)) session->cursor = json_object_get_int64(event_id);
+            if (!event_type_selected(session, event)) continue;
+            json_object *notification = json_object_new_object();
+            json_add_string(notification, "jsonrpc", "2.0");
+            json_add_string(notification, "method", "events.event");
+            json_object_object_add(notification, "params", json_object_get(event));
+            rc = send_json(session->fd, notification);
+            json_object_put(notification);
+        }
+        json_object_put(events);
+        if (rc != 0) return -1;
+        if (count < 200) return 0;
+    }
+}
+
+static void deadline_after_ms(struct timespec *deadline, long ms) {
+    (void)clock_gettime(CLOCK_MONOTONIC, deadline);
+    deadline->tv_sec += ms / 1000;
+    deadline->tv_nsec += (ms % 1000) * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec += 1; deadline->tv_nsec -= 1000000000L; }
+}
+
+/* Persistent JSON-RPC session: requests until the peer closes or goes idle;
+   while subscribed, durable events are streamed between requests. */
+static void rpc_session_run(Runtime *rt, int fd, LineReader *reader, json_object *first) {
+    RpcSession session = {.rt = rt, .fd = fd};
+    json_object *message = first;
+    const long idle_ms = (long)rt->config.request_timeout_seconds * 1000L * 10L;
+    while (!rt->stopping) {
+        if (message) {
+            json_object *response = rpc_handle_message(&session, message);
+            json_object_put(message);
+            message = NULL;
+            if (response) {
+                int rc = send_json(fd, response);
+                json_object_put(response);
+                if (rc != 0) break;
+            }
+        }
+        if (session.subscribed && rpc_pump_events(&session) != 0) break;
+        struct timespec deadline;
+        deadline_after_ms(&deadline, session.subscribed ? 200L : idle_ms);
+        char *line = NULL;
+        int rc = line_reader_next(rt, fd, reader, &deadline, &line);
+        if (rc < 0) break;
+        if (rc == 0) { if (!session.subscribed) break; continue; }
+        message = parse_json_line(line);
+        free(line);
+        if (!message) {
+            json_object *error = rpc_error(NULL, RPC_PARSE_ERROR, "parse error");
+            int sent = send_json(fd, error);
+            json_object_put(error);
+            if (sent != 0) break;
+        }
+    }
+    json_object_put(message);
+    json_object_put(session.subscription_types);
+}
+
+static bool is_jsonrpc_message(json_object *message) {
+    if (json_object_is_type(message, json_type_array)) return true;
+    return json_object_is_type(message, json_type_object) && json_object_object_get_ex(message, "jsonrpc", NULL);
 }
 
 static void *connection_main(void *arg) {
@@ -1861,10 +2149,22 @@ static void *connection_main(void *arg) {
     if (args.http_mode) {
         http_handle_connection(rt, args.fd);
     } else {
-        char *line = read_request_line(rt, args.fd);
-        json_object *reply = handle_rpc_line(rt, line);
-        if (reply) { (void)send_json(args.fd, reply); json_object_put(reply); }
+        LineReader reader = {0};
+        struct timespec deadline;
+        deadline_after_ms(&deadline, (long)rt->config.request_timeout_seconds * 1000L);
+        char *line = NULL;
+        int rc = line_reader_next(rt, args.fd, &reader, &deadline, &line);
+        json_object *message = rc == 1 ? parse_json_line(line) : NULL;
         free(line);
+        if (message && is_jsonrpc_message(message)) {
+            rpc_session_run(rt, args.fd, &reader, message);
+        } else {
+            json_object *reply = rc != 1 ? make_reply(false, "request timeout, empty request, or request too large")
+                                         : handle_legacy_request(rt, message);
+            if (reply) { (void)send_json(args.fd, reply); json_object_put(reply); }
+            json_object_put(message);
+        }
+        free(reader.data);
     }
     connection_release(rt, args.fd);
     (void)shutdown(args.fd, SHUT_RDWR);

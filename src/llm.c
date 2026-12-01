@@ -1116,6 +1116,50 @@ static json_object *llm_systemone_chat(Runtime *rt, const LocalModel *profile, j
     return NULL;
 }
 
+/* api_type = "mock": feed a deterministic SSE body through the real stream parser. */
+static json_object *llm_mock_chat(Runtime *rt, const LocalModel *profile, json_object *messages,
+                                  json_object *functions, char *err, size_t err_size) {
+    LLMStream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.rt = rt;
+    (void)snprintf(stream.task_id, sizeof(stream.task_id), "%s", llm_active_task_id);
+    (void)snprintf(stream.stream_kind, sizeof(stream.stream_kind), "%s", llm_active_stream_kind);
+    (void)snprintf(stream.model_name, sizeof(stream.model_name), "%.159s", profile->model_name[0] ? profile->model_name : profile->id);
+    (void)snprintf(stream.stream_id, sizeof(stream.stream_id), "s-%llu", ++llm_stream_serial);
+    stream.completion_tokens = -1;
+    stream.is_sse = stream.mode_decided = stream.headers_ready = stream.content_type_seen = true;
+    stream.http_status = 200;
+    (void)clock_gettime(CLOCK_MONOTONIC, &stream.started_at);
+    stream.last_token_at = stream.headers_at = stream.started_at;
+    llm_stream_status(&stream, "connecting", "Connecting to the mock model");
+    if (stream.task_id[0] && db_task_cancelled(rt, stream.task_id)) {
+        llm_stream_status(&stream, "cancelled", "Task cancellation requested; stopping the model stream");
+        set_error(err, err_size, "task cancellation requested while the model stream was active");
+        return NULL;
+    }
+    char *body = llm_mock_sse_body(messages, functions);
+    if (!body) { set_error(err, err_size, "mock model could not build a response"); return NULL; }
+    for (char *line = body; *line && !stream.done && !stream.malformed;) {
+        size_t length = strcspn(line, "\n");
+        if (stream_process_line(&stream, line, length) < 0) stream.malformed = true;
+        line += length + (line[length] == '\n');
+    }
+    free(body);
+    json_object *message = NULL;
+    if (stream.malformed || !stream.done) {
+        set_error(err, err_size, stream.parse_error[0] ? stream.parse_error : "mock model stream is incomplete");
+        llm_stream_status(&stream, "HTTP-error", err);
+    } else if ((message = streamed_message(&stream)) != NULL) {
+        json_object_object_add(message, "_asgend_stream_id", json_object_new_string(stream.stream_id));
+        json_object_object_add(message, "_asgend_model_name", json_object_new_string(stream.model_name));
+        llm_stream_status(&stream, "completed", "Model stream completed successfully");
+    } else {
+        set_error(err, err_size, "could not construct streamed assistant message");
+    }
+    llm_stream_cleanup(&stream);
+    return message;
+}
+
 static json_object *llm_chat_model_impl(Runtime *rt, const char *model_id, bool decision,
                                          json_object *messages, json_object *tools, char *err, size_t err_size) {
     if (!rt) { set_error(err, err_size, "runtime is required"); return NULL; }
@@ -1140,6 +1184,8 @@ static json_object *llm_chat_model_impl(Runtime *rt, const char *model_id, bool 
     const char *api_key = profile ? profile->api_key : rt->config.llm_api_key;
     long timeout_seconds = profile ? profile->request_timeout_seconds : rt->config.llm_timeout_seconds;
     double temperature = profile ? profile->temperature : rt->config.llm_temperature;
+    if (profile && strcmp(profile->api_type, "mock") == 0)
+        return llm_mock_chat(rt, profile, messages, tools, err, err_size);
     if (curl_runtime_init() != 0) { set_error(err, err_size, "libcurl global initialization failed"); return NULL; }
     if (profile && strcmp(profile->api_type, "systemone") == 0)
         return llm_systemone_chat(rt, profile, messages, err, err_size);

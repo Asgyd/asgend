@@ -1,0 +1,47 @@
+# Nodes and models. Models are disabled until a real endpoint is configured.
+# api_type: "openai_compatible" (llama.cpp-compatible HTTP), "systemone" or "mock".
+
+[defaults]
+model_id = "mock-agent"
+decision_model_id = "mock-decision"
+analysis_model_id = "mock-agent"
+
+[[nodes]]
+id = "local"
+name = "This device"
+type = "local"
+enabled = true
+endpoint = ""
+health_url = ""
+api_key = ""
+api_key_env = ""
+description = "Models running on this machine."
+
+# Deterministic built-in model for trying ASGEND without a model server.
+[[models]]
+id = "mock-agent"
+name = "Mock agent"
+api_type = "mock"
+model_name = "mock"
+enabled = true
+node_id = "local"
+tier = "medium"
+
+[[decision_models]]
+id = "mock-decision"
+name = "Mock decision model"
+api_type = "mock"
+model_name = "mock"
+enabled = true
+node_id = "local"
+tier = "decision"
+
+# Example of a llama.cpp-compatible server on this device:
+# [[models]]
+# id = "local-medium"
+# name = "Local medium model"
+# base_url = "http://127.0.0.1:8080/v1"
+# model_name = "your-model"
+# enabled = false
+# node_id = "local"
+# tier = "medium"

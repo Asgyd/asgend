@@ -270,9 +270,10 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     if (!cfg || !path) { set_error(err, err_size, "config path is required"); return -1; }
     config_invalid_string_field[0] = '\0';
     memset(cfg, 0, sizeof(*cfg));
-    json_object *root_json = json_object_from_file(path);
+    char read_err[512] = "";
+    json_object *root_json = config_document_read(path, read_err, sizeof(read_err));
     if (!root_json || json_object_get_type(root_json) != json_type_object) {
-        set_error(err, err_size, "cannot read config JSON object");
+        set_error(err, err_size, read_err[0] ? read_err : "cannot read config object");
         if (root_json) json_object_put(root_json);
         return -1;
     }
@@ -346,6 +347,10 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     cfg->ui_enabled = get_bool(ui, "enabled", false);
     cfg->ui_port = (int)get_long(ui, "port", 8766);
     get_string_or(ui, "auth_token", "ui.auth_token", cfg->ui_auth_token, sizeof(cfg->ui_auth_token), "");
+    get_string_or(ui, "mode", "ui.mode", cfg->ui_mode, sizeof(cfg->ui_mode), "normal");
+    if (strcmp(cfg->ui_mode, "normal") != 0 && strcmp(cfg->ui_mode, "debug") != 0) {
+        json_object_put(root_json); set_error(err, err_size, "ui.mode must be \"normal\" or \"debug\""); return -1;
+    }
     char ui_path[AO_MAX_PATH];
     get_string_or(ui, "directory", "ui.directory", ui_path, sizeof(ui_path), "ui");
     if (resolve_path(cfg->ui_dir, sizeof(cfg->ui_dir), cfg->root_dir, ui_path) != 0) {
