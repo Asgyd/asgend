@@ -8,6 +8,7 @@
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Модули ядра, жизненный цикл задачи, декомпозиция, MCP и безопасность, веб-панель |
 | [PROTOCOL.md](PROTOCOL.md) | TCP/Unix JSON-RPC: операции и контракты; HTTP API веб-панели |
+| [MCP.md](MCP.md) | MCP: настройка серверов, формы, OAuth 2.x; сервер `asgend-mcp` для внешних клиентов |
 | [MODELS.md](MODELS.md) | Реестр LLM, decision-модели, узлы, управляемые процессы |
 | [MEMORY_INDEX.md](MEMORY_INDEX.md) | Индекс памяти проекта `asgend-memory` |
 | [CLI-TUI-ARCHITECTURE.md](CLI-TUI-ARCHITECTURE.md) | Консольный клиент и TUI |

@@ -1,5 +1,18 @@
 # Журнал изменений
 
+## Фаза 5 спецификации v4 — MCP полностью (2026-12-02)
+
+### Добавлено
+- Клиент MCP `2026-07-28`: `input_required` (roots, sampling, elicitation с брокером форм; RPC `mcp.elicitations`, `mcp.elicitation.respond`), `progressToken` и событие `mcp_progress`, `subscriptions/listen`, живое обновление каталога функций по `tools/list_changed` и `ttlMs`, подписки `subscribe_resources`, `notifications/cancelled` при отмене (stdio и HTTP).
+- OAuth 2.x для Streamable HTTP: `mcp.servers[].oauth` (`client_credentials`, `authorization_code` с PKCE S256 и динамической регистрацией), RPC `mcp.authorize`, refresh, токены в `<asgend_home>/oauth/`.
+- Настройки сервера MCP: `allow_sampling`, `allow_elicitation`, `elicitation_timeout_seconds`, `subscribe_resources`, `oauth`.
+- `mcp_status`: `health`, `protocol_version`, `stateless`, `listening`, `functions`, `list_changes`, `resource_updates`, `restarts`, `capabilities`, `last_error`, `oauth`.
+- Сервер `asgend-mcp` (stdio и Streamable HTTP): функции задач и `asgend_dispatch`, ресурсы `asgend://…`.
+- Тесты `mcp_conformance`, `asgend_mcp_conformance` (официальный SDK, пропуск без него) и `mcp_oauth`.
+
+### Исправлено
+- Вызов MCP дольше 100 мс внутри задачи завершался ошибкой «Connection timed out».
+
 ## Фаза 4 спецификации v4 — пайплайн задачи и `asgend.dispatch` (2026-12-01)
 
 ### Добавлено

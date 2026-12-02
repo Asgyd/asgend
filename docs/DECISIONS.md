@@ -54,7 +54,7 @@
 
 ## D-010. Версия спецификации MCP
 
-Реализация MCP использует протокол `2026-07-28` (заголовки `MCP-Protocol-Version`, `Mcp-Method`, `_meta`). Сверка с актуальной опубликованной версией и полное покрытие (resources/subscribe, sampling, roots, elicitation, OAuth) — фаза 5.
+**Проверено (фаза 5).** Сайт modelcontextprotocol.io из среды сборки недоступен; версия сверена по официальному Python SDK `mcp` 2.3.0 (PyPI, пакеты `mcp` и `mcp_types`). Актуальная ревизия — `2026-07-28`: stateless, `server/discover` вместо `initialize`, конверт `_meta` (`io.modelcontextprotocol/protocolVersion`, `clientCapabilities`, `clientInfo`) в каждом запросе, `ttlMs`/`cacheScope` у кэшируемых результатов, `resultType`, `input_required` вместо запросов сервера к клиенту, `subscriptions/listen`; `ping`, `initialize`, `logging/setLevel` удалены; sampling, roots и logging объявлены устаревшими (SEP-2577), HTTP+SSE — тоже. Ревизии рукопожатия `2025-11-25` … `2024-11-05` поддерживаются для старых серверов и клиентов. Conformance — против референсного сервера и клиента этого SDK (`tests/mcp_reference_server.py`, `test_mcp_conformance.py`, `test_asgend_mcp.py`); при отсутствии SDK тесты пропускаются (код 77), интерпретатор с SDK задаётся `ASGEND_MCP_PYTHON`.
 
 ## D-011. Определение UMA и переопределение режима GPU
 
@@ -115,4 +115,48 @@
 
 **Контекст.** §5.4: метод публикует встроенный MCP-сервер ASGEND (фаза 5) и Connector API (фаза 6).
 **Выбор.** Сейчас метод доступен через JSON-RPC (`asgend.dispatch`, операция `dispatch`). Вызов ставит задачу в общую очередь (события, отмена, повторы, рабочая папка как у любой задачи), оркестратор классифицирует её и собирает агента, но не декомпозирует: подзадача уже формализована контрактом. Вызов ждёт завершения до `timeout_seconds` (по умолчанию 600; 0 — сразу вернуть `task_id`), затем отдаёт `{solved, result, compaction, profile}`; задача, ждущая ответа пользователя, возвращается с вопросом. Агентам метод станет доступен как функция MCP-сервера ASGEND в фазе 5.
+
+## D-024. Клиентские примитивы через `input_required`
+
+**Контекст.** В `2026-07-28` сервер не шлёт клиенту запросов: `tools/call`, `resources/read`, `prompts/get` возвращают `{"resultType":"input_required","inputRequests":{...},"requestState":...}`, клиент повторяет запрос с `inputResponses` и тем же `requestState`.
+**Выбор.** До 10 раундов на запрос (как в SDK). Мьютекс сервера на время сбора ответов освобождается: elicitation может ждать человека минутами. Ответы:
+- `roots/list` — один корень: рабочая папка задачи (`file://`); вне задачи — пустой список;
+- `sampling/createMessage` — только текстовые сообщения, отвечает модель тира `fast` (выбор `models_choose_task_model`), событие `mcp_sampling`; отключается `allow_sampling = false`;
+- `elicitation/create` — форма (`mode: form`) попадает в брокер ожиданий: RPC `mcp.elicitations` показывает её клиенту, `mcp.elicitation.respond` принимает `accept`/`decline`/`cancel`; ответ проверяется по `requestedSchema` (required, типы, `enum`), неверный отклоняется с причиной и форма остаётся открытой. Таймаут `elicitation_timeout_seconds` (по умолчанию 300) → `cancel`. URL-режим не поддерживается (`decline`, событие `mcp_elicitation_declined`): открывать ссылки сервера от имени пользователя ядро не должно.
+Устаревшие запросы сервер→клиент старых ревизий обслуживаются тем же кодом.
+
+## D-025. Уведомления, подписки и живой каталог функций
+
+**Выбор.**
+- `notifications/progress` → событие задачи `mcp_progress` (токен `asgend-<server>-<id>` ставится на каждый `tools/call`);
+- `notifications/message` → stderr демона;
+- stdio-серверам после старта отправляется `subscriptions/listen` (`toolsListChanged`, `resourcesListChanged`, `promptsListChanged` и URI из `subscribe_resources`, до 8); супервизор раз в 300 мс вычитывает уведомления;
+- `tools/list_changed` или истёкший `ttlMs` каталога → перечитывание `tools/list`: новые функции дописываются в каталог, исчезнувшие помечаются `removed` (вызов отклоняется, профиль их не видит). Записи каталога не перемещаются и не освобождаются при работе демона, поэтому читатели обходятся без блокировок: счётчик публикуется release-записью после заполнения записи, дописывания сериализует `catalog_lock`;
+- `resources/updated` → счётчик в `mcp_status` и событие `mcp_resource_updated`;
+- отмена задачи → `notifications/cancelled` (stdio — строкой в канал, HTTP — отдельным POST, ответ 202).
+Для HTTP-серверов `subscriptions/listen` (долгий поток SSE) не открывается: каталог обновляется по `ttlMs`.
+
+## D-026. OAuth 2.x для Streamable HTTP
+
+**Выбор.** Конфигурация `mcp.servers[].oauth = {grant, client_id, client_secret_env, scope}`.
+- Обнаружение: ответ 401 → `resource_metadata` из `WWW-Authenticate` → метаданные защищённого ресурса (RFC 9728; затем `/.well-known/oauth-protected-resource<path>` и корень) → метаданные сервера авторизации (RFC 8414 с вставкой пути, затем OpenID). `issuer` обязан совпасть с объявленным; без `S256` в `code_challenge_methods_supported` authorization_code отклоняется.
+- Все запросы к токен-эндпоинту несут `resource` (RFC 8707), токен — только `Bearer`. Эндпоинты — только HTTPS; HTTP допускается, лишь если сам MCP-сервер настроен с `allow_insecure_http` (локальные тесты).
+- `client_credentials`: секрет — из переменной окружения (`client_secret_basic`), токен получается автоматически при первом 401, запрос повторяется один раз.
+- `authorization_code`: демон стартует, не дожидаясь согласия (сервер в `mcp_status` — `dead`, `last_error` просит авторизацию); RPC `mcp.authorize` открывает слушатель `127.0.0.1:<случайный порт>/callback`, при отсутствии `client_id` регистрирует клиента (RFC 7591, публичный клиент), возвращает URL с PKCE S256, `state` и `resource`. Слушатель ждёт до 600 с, проверяет `state` и `iss`, обменивает код, сохраняет токен и запускает сервер (каталог функций дописывается на ходу).
+- Токены — `<asgend_home>/oauth/<server>.json` (0600, каталог 0700, запись через временный файл); за 30 с до истечения — `refresh_token`.
+Ручной `bearer_token_env` остаётся и имеет приоритет.
+
+## D-027. Сервер `asgend-mcp`
+
+**Выбор.** Отдельный исполняемый файл (`asgend-mcp/`), зависит только от json-c и pthreads, к демону ходит его JSON-RPC по Unix-сокету или TCP с токеном из переменной окружения (не из командной строки).
+- Транспорты: stdio и Streamable HTTP (только POST с ответом JSON; GET → 405, своих потоков сервер не открывает). HTTP слушает 127.0.0.1; внешний адрес требует `--http-token-env` (Bearer). Заголовок `Origin` не-loopback → 403 (защита от DNS rebinding).
+- Протокол: `2026-07-28` (`server/discover`, проверка конверта `_meta` → -32602, расхождение заголовков `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` с телом → -32020, неизвестная версия → -32022 со списком `supported`) и `initialize` для ревизий рукопожатия.
+- Функции: `task_submit`, `task_status`, `task_events`, `task_answer`, `task_cancel`, `task_artifacts`, `asgend_dispatch`. Имена через подчёркивание: точка в имени (`asgend.dispatch`) допустима в MCP, но не в именах функций OpenAI-совместимых провайдеров, которыми модели вызывают MCP. Аргументы проверяются по схеме (обязательные, лишние ключи); ошибка демона — `isError: true` со структурой ответа.
+- Ресурсы: `asgend://health` (только очередь — реестр моделей может содержать ключи нод), `asgend://tasks`, `asgend://plans`, `asgend://mcp/servers`; шаблоны `asgend://task/{task_id}`, `…/events`, `…/artifacts`, `…/file/{path}`. Каталоги кэшируются минуту (`ttlMs = 60000`, `private`), содержимое ресурсов — нет (`ttlMs = 0`).
+- Память (`asgend_mem`) как ресурс — фаза 10: у демона пока нет RPC поиска по памяти.
+
+## D-028. Вызов MCP дольше 100 мс прерывался
+
+**Контекст.** Чтение ответа stdio-сервера опрашивает отмену каждые 100 мс; `read_line_timeout`/`write_all_timeout` возвращали `ETIMEDOUT` после первого такого опроса, и любой вызов дольше 100 мс внутри задачи падал с «Connection timed out».
+**Выбор.** Опрос отмены продолжает ожидание до настоящего дедлайна. Ошибка существовала до фазы 5; найдена conformance-тестом (функция с прогрессом).
 

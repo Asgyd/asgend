@@ -8,7 +8,7 @@
 | 2 | Nodes, рантайм, планировщик памяти (UMA) | **выполнена** (отчёт ниже) | memplan: KV по GGUF, единый пул UMA, LRU, авто-ctx/parallel по тирам, `[memory]`, SIGHUP | перезагрузка прочих секций и `nodes/*.toml` → фаза 12 (D-013) |
 | 3 | Оркестратор: 4 инструкции параллельно, классификация, гибкий агент | **выполнена** (отчёт ниже) | классификация класс/тип/тир, 4 параллельные выборки с `{{FILES}}` и JSON Schema, гибкий агент, «tools» и предсозданные агенты удалены | предотбор через `asgend_mem` → фаза 10; профили подзадач → фаза 4 |
 | 4 | Decomposition + Formalization, понижение мощности, `asgend.dispatch` | **выполнена** (отчёт ниже) | поток по классу, formalization loop с контрактами и агентом на подзадачу, `route_agent`, `check_downscale`, финальная проверка, `asgend.dispatch` (JSON-RPC) | dispatch в MCP-сервере → фаза 5; параллельное исполнение подзадач → после фазы 7 |
-| 5 | MCP полностью | частично | stdio + Streamable HTTP клиент, tools/resources/prompts, перезапуск | sampling/roots/elicitation, subscribe, OAuth, сервер `asgend-mcp`, conformance |
+| 5 | MCP полностью | **выполнена** (отчёт ниже) | клиент 2026-07-28: discover, input_required (roots/sampling/elicitation), progress, listen/list_changed, подписки на ресурсы, отмена, OAuth 2.x; сервер `asgend-mcp`; conformance с официальным SDK | listen по HTTP (долгий SSE); память как ресурс → фаза 10 |
 | 6 | Connector runtime + SDK + документация | нет | — | всё |
 | 6b | `asgend-mcp-ui` | нет | — | всё |
 | 7 | Песочница + чекпоинты/откаты | частично | изоляция MCP (seccomp, Landlock, rlimits) | чекпоинты CoW/git, журнал действий, откаты |
@@ -128,4 +128,34 @@
 - Решения модели (`route_agent`, выборки, планировщик) стримят события `orchestrator_model_delta` в журнал задачи; на задаче `high` их сотни. Фильтрация по режиму `ui.mode` (normal/debug) — фаза 8.
 
 **Следующий шаг.** Фаза 5: полная реализация MCP — sampling, roots, elicitation, resources/subscribe, OAuth, встроенный MCP-сервер `asgend-mcp` с `asgend.dispatch`, conformance-тесты.
+
+## Отчёт: фаза 5
+
+**Сделано.**
+- Версия MCP сверена по официальному SDK `mcp` 2.3.0: `2026-07-28` плюс ревизии рукопожатия для старых пиров (D-010).
+- Клиент (`src/mcp.c`, `src/mcp_input.c`):
+  - `input_required`: roots (рабочая папка задачи), sampling (модель тира `fast`), elicitation через брокер форм с проверкой ответа по схеме; RPC `mcp.elicitations`, `mcp.elicitation.respond` (D-024);
+  - `progressToken` на каждом вызове, `notifications/progress` → событие `mcp_progress`;
+  - `subscriptions/listen` для stdio-серверов, `tools/list_changed` и `ttlMs` → живое обновление каталога функций без перезапуска, `resources/updated` по `subscribe_resources` (D-025);
+  - отмена задачи → `notifications/cancelled` по stdio и HTTP;
+  - `mcp_status`: health, версия протокола, listening, число функций, счётчики изменений, перезапусков, последняя ошибка, состояние OAuth.
+- OAuth 2.x (`src/mcp_oauth.c`, D-026): обнаружение RFC 9728/8414, resource indicator, `client_credentials`, `authorization_code` с PKCE S256, динамической регистрацией и loopback-редиректом (RPC `mcp.authorize`), refresh, хранение токенов 0600. Демон не падает, пока сервер ждёт согласия пользователя.
+- Сервер `asgend-mcp` (D-027): stdio и Streamable HTTP, `2026-07-28` и `initialize`; функции задач и `asgend_dispatch`, ресурсы `asgend://…`; правила конверта, проверка `Origin`, Bearer для внешнего адреса.
+- Исправлена старая ошибка: любой вызов MCP дольше 100 мс внутри задачи падал по таймауту (D-028).
+
+**Проверено.**
+- Release с `-Werror` и Debug с ASan/UBSan — без предупреждений, полный `ctest` (69 тестов) зелёный в обеих сборках, отчётов санитайзеров нет.
+- `mcp_conformance` — клиент ASGEND против референсного сервера SDK, stdio и HTTP: discover, вызов, roots, sampling, elicitation (неверный ответ отклонён, верный принят, `requestState` сохранён), progress, resources/prompts/templates, list_changed с ростом каталога и вызовом новой функции, `resources/updated`, отмена доходит до сервера.
+- `asgend_mcp_conformance` — клиент SDK против `asgend-mcp` в четырёх комбинациях (stdio/HTTP × `2026-07-28`/`initialize`): задача до `completed`, события, `asgend_dispatch` по контракту, отказ на лишний аргумент, ресурсы и шаблоны; ошибки конверта -32020/-32022/-32602/-32601, 202 на уведомление, 403 на чужой `Origin`, 401 без Bearer; второй демон ASGEND вызывает `asgend-mcp` через свой MCP-клиент.
+- `mcp_oauth` — против мок-сервера авторизации: client_credentials при старте, файл токена 0600, authorization_code с регистрацией клиента, PKCE и запуском сервера после согласия, refresh, отказ на поддельный `state`, `resource` во всех запросах.
+- Бенчмарк `asgend-mcp` по HTTP (200 запросов): `tools/list` p50 0.4 мс, p95 0.5 мс; `resources/read asgend://health` (с походом в демон) p50 3.9 мс, p95 4.5 мс.
+
+**Отклонения.**
+- HTTP-серверам `subscriptions/listen` не открывается (долгий поток SSE); их каталог обновляется по `ttlMs`. Для stdio — полностью.
+- URL-режим elicitation отклоняется (D-024).
+- `asgend-mcp` не публикует память — нет RPC поиска по памяти до фазы 10.
+- Функция называется `asgend_dispatch`, не `asgend.dispatch` (D-027).
+- Схема `diagrams/asgend_architecture.drawio` обновлена: клиент MCP, OAuth, `asgend-mcp`.
+
+**Следующий шаг.** Фаза 6: Connector runtime + SDK + документация для агентов (§10).
 

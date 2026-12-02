@@ -69,7 +69,7 @@ static void set_error(char *dst, size_t cap, const char *message) {
 static _Thread_local Runtime *mcp_request_runtime;
 static _Thread_local char mcp_request_task_id[AO_MAX_ID];
 static _Thread_local bool mcp_cancel_observed;
-static _Thread_local char mcp_progress_token[48];   /* progressToken of the call in flight on this thread */
+static _Thread_local char mcp_progress_token[AO_MAX_NAME + 32];   /* progressToken of the call in flight on this thread */
 static Runtime *mcp_runtime;                        /* for notifications that arrive outside a call */
 
 static Runtime *current_runtime(void) { return mcp_request_runtime ? mcp_request_runtime : mcp_runtime; }
@@ -793,7 +793,7 @@ static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *mes
     char auth_err[512] = {0};
     if (mcp_oauth_on_unauthorized(server, challenge, auth_err, sizeof(auth_err)) != 0) {
         if (err && err_size) (void)snprintf(err, err_size, "MCP server '%s' requires authorization: %s", server->config.name, auth_err);
-        (void)snprintf(server->last_error, sizeof(server->last_error), "%s", auth_err);
+        (void)snprintf(server->last_error, sizeof(server->last_error), "%.250s", auth_err);
         return NULL;
     }
     challenge[0] = '\0';
