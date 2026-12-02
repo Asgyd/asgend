@@ -15,8 +15,9 @@
 - [recipes/orchestrator_hook.md](recipes/orchestrator_hook.md): Use when the task says: check, rewrite, re-route or block tasks; enforce a policy; add something to every result.
 - [recipes/output_sink.md](recipes/output_sink.md): Use when the task says: when a task finishes, send / save / post the result somewhere; chain tasks.
 - [recipes/panel_tab.md](recipes/panel_tab.md): Use when the task says: show something in a tab, panel or sidebar of ASGEND.
-- [recipes/selection_and_capture.md](recipes/selection_and_capture.md): Use when the task says: react to what the user selected, or capture how a panel looks.
+- [recipes/selection_and_capture.md](recipes/selection_and_capture.md): Use when the task says: react to what the user selected, or let ASGEND capture how a panel looks.
 - [recipes/task_source.md](recipes/task_source.md): Use when the task says: tasks come from a mailbox, a queue, a webhook, a chat, a file drop.
+- [recipes/visual_check.md](recipes/visual_check.md): Use when the task says: check how the tab looks, make the panel look right, verify the UI of a Connector.
 - [recipes/wrap_mcp.md](recipes/wrap_mcp.md): Use when the task says: an existing MCP server should become a Connector (to add a tab, hooks or a node around it).
 
 ## Reference

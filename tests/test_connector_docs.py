@@ -44,7 +44,7 @@ def main() -> int:
     assert agents_lines <= 200, agents_lines
     recipes = sorted((AGENTS / "recipes").glob("*.md"))
     expected = {"panel_tab", "file_open_handler", "orchestrator_hook", "node_provider", "task_source", "output_sink",
-                "agent_capability", "knowledge_provider", "selection_and_capture", "wrap_mcp"}
+                "agent_capability", "knowledge_provider", "selection_and_capture", "wrap_mcp", "visual_check"}
     assert {r.stem for r in recipes} == expected, sorted(r.stem for r in recipes)
     sdk = (PROJECT / "connector-sdk" / "python" / "asgend_connector.py").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="asgend-recipes-") as tmp_name:

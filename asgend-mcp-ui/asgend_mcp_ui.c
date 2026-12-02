@@ -679,7 +679,31 @@ static json_object *fn_diff(json_object *args) {
     int changed_cells = sa && sb ? ui_screen_diff_cells(sa, sb) : -1;
     /* changed rows of the text dump */
     json_object *rows = json_object_new_array();
-    if (text_a && text_b) {
+    if (text_a && text_b && sa && sb) {
+        /* rows where any cell differs (text or style), with both texts */
+        char *pa = text_a, *pb = text_b;
+        int max_rows = sa->rows > sb->rows ? sa->rows : sb->rows;
+        for (int row = 0; row < max_rows && json_object_array_length(rows) < 40; ++row) {
+            char *ea = *pa ? strchr(pa, '\n') : NULL, *eb = *pb ? strchr(pb, '\n') : NULL;
+            size_t la = ea ? (size_t)(ea - pa) : strlen(pa), lb = eb ? (size_t)(eb - pb) : strlen(pb);
+            bool cells_differ = row >= sa->rows || row >= sb->rows;
+            for (int x = 0; !cells_differ && x < sa->cols && x < sb->cols; ++x) {
+                const UiCell *ca = &sa->cells[row * sa->cols + x], *cb = &sb->cells[row * sb->cols + x];
+                cells_differ = ca->cp != cb->cp || ca->fg != cb->fg || ca->bg != cb->bg || ca->attrs != cb->attrs;
+            }
+            if (cells_differ) {
+                bool text_differs = la != lb || memcmp(pa, pb, la) != 0;
+                json_object *r = json_object_new_object();
+                json_object_object_add(r, "row", json_object_new_int(row));
+                json_object_object_add(r, "change", jstr(text_differs ? "text" : "style"));
+                json_object_object_add(r, "before", json_object_new_string_len(pa, (int)la));
+                json_object_object_add(r, "after", json_object_new_string_len(pb, (int)lb));
+                json_object_array_add(rows, r);
+            }
+            pa += la + (ea ? 1 : 0);
+            pb += lb + (eb ? 1 : 0);
+        }
+    } else if (text_a && text_b) {
         char *pa = text_a, *pb = text_b;
         for (int row = 0; (*pa || *pb) && json_object_array_length(rows) < 40; ++row) {
             char *ea = strchr(pa, '\n'), *eb = strchr(pb, '\n');

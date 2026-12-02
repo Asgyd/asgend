@@ -392,6 +392,8 @@ add_test(NAME connector_docs COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/t
 set_tests_properties(connector_docs PROPERTIES TIMEOUT 300)
 add_test(NAME asgend_mcp_ui COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_asgend_mcp_ui.py $<TARGET_FILE:agent-orchestrator> $<TARGET_FILE:asgend-mcp-ui> ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
 set_tests_properties(asgend_mcp_ui PROPERTIES TIMEOUT 300)
+add_test(NAME mcp_ui_agent_loop COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_mcp_ui_agent_loop.py ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set_tests_properties(mcp_ui_agent_loop PROPERTIES TIMEOUT 200)
 add_test(NAME mcp_oauth COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_mcp_oauth.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(mcp_oauth PROPERTIES TIMEOUT 120)
 add_test(NAME memory_eviction_e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_eviction.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})

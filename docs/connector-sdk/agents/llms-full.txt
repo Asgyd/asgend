@@ -29,6 +29,7 @@ You are writing a **Connector**: a small program that plugs into the ASGEND host
 | agents need a new function | capability | `recipes/agent_capability.md` |
 | agents need reference text or a skill | knowledge / skills | `recipes/knowledge_provider.md` |
 | react to the user's selection, capture the UI | selection and capture | `recipes/selection_and_capture.md` |
+| check how a tab looks, fix its layout | visual check | `recipes/visual_check.md` |
 | an existing MCP server should become a Connector | wrap MCP | `recipes/wrap_mcp.md` |
 
 Several types can live in one Connector: add each one's permissions.
@@ -40,9 +41,10 @@ Several types can live in one Connector: add each one's permissions.
 2. Edit `main.py` following the recipe. Keep the manifest's `permissions` exactly what the code uses.
 3. Check: `asgend-connector check <dir> --json` → fix every error; each has `path`, `message` and `hint`.
 4. Test: `asgend-connector test <dir> --json` → every check must be `"ok": true`.
-5. Tell the user to run `asgend-cli connector approve <id>`.
+5. See it (tabs only): `ui_render_headless {"connector_dir": "<dir>"}` of `asgend-mcp-ui` → fix `tree.issues` and what looks wrong → render again → `ui_capture_diff` the two `snapshot_id`s. Details: `recipes/visual_check.md`.
+6. Tell the user to run `asgend-cli connector approve <id>`.
 
-Repeat 3–4 after every change. `"ok": true` from both commands means the host will accept the Connector.
+Repeat 3–5 after every change. `"ok": true` from both commands means the host will accept the Connector.
 
 ## 4. The manifest
 
@@ -86,6 +88,7 @@ Raise `ConnectorError(code, message)` in a handler to answer with an error. Type
 | `ui.panel.register`, `ui.panel.update`, `ui.panel.unregister` | `ui.panel` |
 | `ui.command.register` | `ui.command` |
 | `ui.status.set` | `ui.status` |
+| answering `ui.surface.describe` / `ui.surface.capture` | `ui.surface` |
 | `file.open_handler.register` | `file.open_handler` |
 | `hooks.register` with hook H | `hooks.H`; answering `block` also needs `orchestrator.block` |
 | `node.provide` | `node.provide` |
@@ -109,6 +112,7 @@ Full table: `llms-full.txt`, section "Permissions".
 | `node.complete` | a task uses your model | `{"content": "..."}` |
 | `capability.invoke` | an agent calls your function | `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}` |
 | `sink.deliver` | a matching task finished | `{}` |
+| `ui.surface.describe` | a tab is rendered offscreen | `{"kind": "html", "html": "..."}` |
 | `connector.ping` | health check every 10 s | `{}` (the SDK answers) |
 | `connector.shutdown` | the host stops you | `{}` then exit (the SDK does it) |
 
@@ -151,6 +155,7 @@ All three speak the same messages, so the code moves between transports unchange
 |---|---|---|
 | Tabs of the right-hand panel | `ui.panel.register/update/unregister` | `ui.panel` |
 | Slash commands, status items | `ui.command.register`, `ui.status.set` | `ui.command`, `ui.status` |
+| Offscreen rendering and snapshots of tabs | host calls `ui.surface.describe` / `ui.surface.capture` | `ui.surface` |
 | Open files of its type | `file.open_handler.register` → host calls `file.open` | `file.open_handler` |
 | Orchestrator hooks | `hooks.register` → host calls `hook.invoke` | `hooks.<hook>`, to block also `orchestrator.block` |
 | Models | `node.provide` → host calls `node.complete` (or uses your OpenAI-compatible URL) | `node.provide` |
@@ -605,27 +610,25 @@ recipes/selection_and_capture.md
 ==============================================================================
 # Recipe: the user's selection and UI capture
 
-Use when the task says: react to what the user selected, or capture how a panel looks.
+Use when the task says: react to what the user selected, or let ASGEND capture how a panel looks.
 
-**Status in SDK 1.0:** `selection.*` events and `ui.surface.describe` / `ui.surface.capture` are not part of SDK 1.0. Selections arrive with the clients' Cowork features; panel snapshots arrive with `asgend-mcp-ui`. Do not call these methods: the host answers `-32601`.
+**Capture (SDK 1.0):** with the permission `ui.surface` your Connector answers two host requests:
+- `ui.surface.describe {panel_id, width, height, theme}` → `{"kind": "text" | "html", "text" | "html", "title"?}` — what the tab looks like, rendered offscreen by the host (`asgend-mcp-ui`). Needed for `url` tabs.
+- `ui.surface.capture {panel_id, width, height, theme}` → `{"mime_type": "image/png", "data": "<base64>", "tree"?}` — optional, your own image; nodes with `"masked": true` in `tree` are blacked out by the host.
 
-What works today:
+How the result is used to check a layout: recipe `visual_check.md`.
 
-- **The user opens a file** → `file.open` (recipe `file_open_handler.md`) gives you the path; read the file and show it.
-- **The user runs a command with an argument** → `ui.command.run` gives you `args`; use it as the "selection" the user passes explicitly (for example `/explain lines 10-20`).
-- **Follow what tasks do** → `events.subscribe` (permission `events.subscribe`) streams every event, including `connector.panel_*`.
-
-Minimal pattern (command arguments as the selection):
+**Selection (not in SDK 1.0):** `selection.*` events arrive with the clients' Cowork features; calling them answers `-32601`. Use command arguments as an explicit selection meanwhile (`/explain <text>`).
 
 ```json title=connector.json
 {
   "id": "example.explain-selection",
   "name": "Explain selection",
-  "description": "Explains the text the user passes to /explain in a tab.",
+  "description": "Explains the text the user passes to /explain in a tab, and describes the tab for snapshots.",
   "version": "1.0.0",
   "sdk_version": "1.0",
   "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
-  "permissions": ["ui.panel", "ui.command"]
+  "permissions": ["ui.panel", "ui.command", "ui.surface"]
 }
 ```
 
@@ -633,22 +636,29 @@ Minimal pattern (command arguments as the selection):
 from asgend_connector import Connector
 
 conn = Connector("example.explain-selection")
+shown = {"text": "Use /explain <text>"}
 
 
 @conn.on("ui.command.run")
 def explain(params):
     selection = params["args"].strip() or "(nothing selected)"
-    conn.call("ui.panel.update", {"panel_id": "explain", "text": f"Selected:\n{selection}\n\nWords: {len(selection.split())}"})
+    shown["text"] = f"Selected:\n{selection}\n\nWords: {len(selection.split())}"
+    conn.call("ui.panel.update", {"panel_id": "explain", "text": shown["text"]})
     return {"text": "shown in the Explain tab"}
 
 
+@conn.on("ui.surface.describe")
+def describe(params):
+    return {"kind": "text", "title": "Explain", "text": shown["text"]}
+
+
 conn.start()
-conn.call("ui.panel.register", {"panel_id": "explain", "title": "Explain", "kind": "text", "text": "Use /explain <text>"})
+conn.call("ui.panel.register", {"panel_id": "explain", "title": "Explain", "kind": "text", "text": shown["text"]})
 conn.call("ui.command.register", {"command": "/explain", "description": "Explain the given text", "args_hint": "<text>"})
 conn.wait()
 ```
 
-Expected `test` output includes `PASS ui.command.run /explain: shown in the Explain tab`.
+Expected `test` output includes `PASS ui.command.run /explain: shown in the Explain tab` and `PASS ui.surface.describe explain`.
 
 ==============================================================================
 recipes/task_source.md
@@ -713,6 +723,86 @@ Notes:
 Typical errors:
 - `-32004 source "x" is not registered` → call `source.register` with that `source_id` first.
 - `-32003 permission denied: this needs "task.submit"` → add `task.submit`.
+
+==============================================================================
+recipes/visual_check.md
+==============================================================================
+# Recipe: see your Connector's tab and fix the layout
+
+Use when the task says: check how the tab looks, make the panel look right, verify the UI of a Connector.
+
+You need the MCP server `asgend-mcp-ui` (functions `ui_render_headless`, `ui_capture`, `ui_snapshot_tree`, `ui_capture_diff`). It renders your tabs offscreen exactly as the clients lay them out, returns a PNG and a semantic tree, and lists layout problems.
+
+## The loop
+
+1. `asgend-connector check <dir> --json` → fix every error.
+2. Call `ui_render_headless` with `{"connector_dir": "<dir>"}` (add `"open_file": "<path>"` when your tab shows a file).
+   You get, per tab: an image, `tree.nodes` (role, text, x, y, w, h — in cells and `px`), `tree.issues`, and a `snapshot_id`.
+3. Read `tree.issues` first; it is cheaper than the image:
+   - `heading_order` — a heading level is skipped (h1 → h3): use the next level;
+   - `image_without_alt` — add `alt` to `<img>`;
+   - `link_without_text`, `input_without_label` — give them text / `aria-label`;
+   - `clipped` — content does not fit the viewport: shorten it or let it scroll;
+   - `removed_elements` — `<script>`, `<style>`, frames are dropped: do not rely on them.
+4. Look at the image for what the tree cannot say (alignment, wrapping, empty space).
+5. Fix the code, run `check` again, render again (step 2).
+6. Call `ui_capture_diff` with `{"before": "<old snapshot_id>", "after": "<new snapshot_id>"}`: `changed_rows` lists every row whose cells changed, with `"change": "text"` or `"style"` and both texts. Stop when the issues are gone and the diff shows only what you meant to change.
+
+Cheaper variant for a running host: `ui_snapshot_tree {"surface_id": "panel:<connector>/<panel>"}` returns the tree and the text without an image.
+
+## Example: a tab with two layout problems, fixed
+
+Before (problems: `h1` followed by `h3`, image without `alt`):
+
+```html
+<h1>Weather</h1><h3>Today</h3><img src="sun.png"><p>Sunny, 21°</p>
+```
+
+After (what this Connector does):
+
+```json title=connector.json
+{
+  "id": "example.weather-tab",
+  "name": "Weather tab",
+  "description": "A tab with today's weather; layout checked with asgend-mcp-ui.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["ui.panel", "ui.surface"]
+}
+```
+
+```python title=main.py
+from asgend_connector import Connector
+
+conn = Connector("example.weather-tab")
+HTML = "<h1>Weather</h1><h2>Today</h2><img src='sun.png' alt='Sun'><p>Sunny, 21°</p>"
+
+
+@conn.on("ui.surface.describe")
+def describe(params):
+    # The same content the tab shows, for offscreen rendering.
+    return {"kind": "html", "title": "Weather", "html": HTML}
+
+
+conn.start()
+conn.call("ui.panel.register", {"panel_id": "today", "title": "Weather", "kind": "html", "html": HTML})
+conn.wait()
+```
+
+Expected `test` output includes `PASS ui.surface.describe today` and `PASS ui.surface.capture today: not provided (optional)`.
+
+`ui_render_headless` on it returns `"issues": []`; the diff against the first version shows rows 5–6 changed: row 5 with `"change": "style"` ("Today" is now an h2 heading — same text, another style) and row 6 with `"change": "text"` (`[image: ?]` became `[image: Sun]`).
+
+Notes:
+- The renderer is deterministic: the same content gives the same pixels, so an identical diff (`"identical": true`) means nothing changed.
+- Secrets (`data-secret` elements, password inputs, values like `api_key=…`) are masked in images, trees and text.
+- `ui.surface.describe` matters for `url` tabs (the host cannot load your page offscreen) and for state that the tab gets later. `ui.surface.capture` lets you return your own PNG instead (for example a headless-browser screenshot); mark secret areas with `"masked": true` nodes in its `tree` and the host blacks them out.
+
+Typical errors:
+- `Connector … is not allowed: start asgend-mcp-ui with --allow …` → the user must allow your Connector id (deny by default).
+- `the surface is N pixels, above the limit` → pass a smaller `viewport` or a `region`.
+- `format "webp" is not available` → only PNG; use `scale` to make it smaller.
 
 ==============================================================================
 recipes/wrap_mcp.md
@@ -1738,4 +1828,5 @@ checklist.md
 - [ ] `node.provide`: model ids do not clash with common ids; `tier` fits the model.
 - [ ] Compiled Connectors: `integrity.sha256` matches the built file.
 - [ ] `version` bumped (semver); `sdk_version` is "1.0".
-- [ ] UI looks right (when `asgend-mcp-ui` is available: render the panel headless and compare snapshots).
+- [ ] Tabs look right: `ui_render_headless` of `asgend-mcp-ui` reports `"issues": []`, the image shows what you intended, and `ui_capture_diff` against the previous version changes only what you meant.
+- [ ] `url` tabs answer `ui.surface.describe` (or `ui.surface.capture`) so they can be checked offscreen.

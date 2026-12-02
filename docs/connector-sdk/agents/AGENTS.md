@@ -22,6 +22,7 @@ You are writing a **Connector**: a small program that plugs into the ASGEND host
 | agents need a new function | capability | `recipes/agent_capability.md` |
 | agents need reference text or a skill | knowledge / skills | `recipes/knowledge_provider.md` |
 | react to the user's selection, capture the UI | selection and capture | `recipes/selection_and_capture.md` |
+| check how a tab looks, fix its layout | visual check | `recipes/visual_check.md` |
 | an existing MCP server should become a Connector | wrap MCP | `recipes/wrap_mcp.md` |
 
 Several types can live in one Connector: add each one's permissions.
@@ -33,9 +34,10 @@ Several types can live in one Connector: add each one's permissions.
 2. Edit `main.py` following the recipe. Keep the manifest's `permissions` exactly what the code uses.
 3. Check: `asgend-connector check <dir> --json` → fix every error; each has `path`, `message` and `hint`.
 4. Test: `asgend-connector test <dir> --json` → every check must be `"ok": true`.
-5. Tell the user to run `asgend-cli connector approve <id>`.
+5. See it (tabs only): `ui_render_headless {"connector_dir": "<dir>"}` of `asgend-mcp-ui` → fix `tree.issues` and what looks wrong → render again → `ui_capture_diff` the two `snapshot_id`s. Details: `recipes/visual_check.md`.
+6. Tell the user to run `asgend-cli connector approve <id>`.
 
-Repeat 3–4 after every change. `"ok": true` from both commands means the host will accept the Connector.
+Repeat 3–5 after every change. `"ok": true` from both commands means the host will accept the Connector.
 
 ## 4. The manifest
 
@@ -79,6 +81,7 @@ Raise `ConnectorError(code, message)` in a handler to answer with an error. Type
 | `ui.panel.register`, `ui.panel.update`, `ui.panel.unregister` | `ui.panel` |
 | `ui.command.register` | `ui.command` |
 | `ui.status.set` | `ui.status` |
+| answering `ui.surface.describe` / `ui.surface.capture` | `ui.surface` |
 | `file.open_handler.register` | `file.open_handler` |
 | `hooks.register` with hook H | `hooks.H`; answering `block` also needs `orchestrator.block` |
 | `node.provide` | `node.provide` |
@@ -102,6 +105,7 @@ Full table: `llms-full.txt`, section "Permissions".
 | `node.complete` | a task uses your model | `{"content": "..."}` |
 | `capability.invoke` | an agent calls your function | `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}` |
 | `sink.deliver` | a matching task finished | `{}` |
+| `ui.surface.describe` | a tab is rendered offscreen | `{"kind": "html", "html": "..."}` |
 | `connector.ping` | health check every 10 s | `{}` (the SDK answers) |
 | `connector.shutdown` | the host stops you | `{}` then exit (the SDK does it) |
 

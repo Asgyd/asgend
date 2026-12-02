@@ -20,6 +20,7 @@ All three speak the same messages, so the code moves between transports unchange
 |---|---|---|
 | Tabs of the right-hand panel | `ui.panel.register/update/unregister` | `ui.panel` |
 | Slash commands, status items | `ui.command.register`, `ui.status.set` | `ui.command`, `ui.status` |
+| Offscreen rendering and snapshots of tabs | host calls `ui.surface.describe` / `ui.surface.capture` | `ui.surface` |
 | Open files of its type | `file.open_handler.register` → host calls `file.open` | `file.open_handler` |
 | Orchestrator hooks | `hooks.register` → host calls `hook.invoke` | `hooks.<hook>`, to block also `orchestrator.block` |
 | Models | `node.provide` → host calls `node.complete` (or uses your OpenAI-compatible URL) | `node.provide` |

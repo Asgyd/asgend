@@ -12,4 +12,5 @@
 - [ ] `node.provide`: model ids do not clash with common ids; `tier` fits the model.
 - [ ] Compiled Connectors: `integrity.sha256` matches the built file.
 - [ ] `version` bumped (semver); `sdk_version` is "1.0".
-- [ ] UI looks right (when `asgend-mcp-ui` is available: render the panel headless and compare snapshots).
+- [ ] Tabs look right: `ui_render_headless` of `asgend-mcp-ui` reports `"issues": []`, the image shows what you intended, and `ui_capture_diff` against the previous version changes only what you meant.
+- [ ] `url` tabs answer `ui.surface.describe` (or `ui.surface.capture`) so they can be checked offscreen.

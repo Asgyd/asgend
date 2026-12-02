@@ -34,3 +34,5 @@ conn.wait()
 - Update the panel at any time with `ui.panel.update` (title, content, badge).
 
 Examples: `examples/python/hello_panel`, `examples/c/hello_panel`, `examples/typescript/hello_panel`.
+
+Check how the tab looks without a client: `asgend-mcp-ui` renders it offscreen (`ui_render_headless` on the Connector directory, `ui_capture` on a running host) — see [../../MCP-UI.md](../../MCP-UI.md) and the agents' recipe `visual_check.md`. Add `ui.surface` and answer `ui.surface.describe` when the tab is a `url` page or shows state the panel content does not hold.

@@ -1,5 +1,16 @@
 # Журнал изменений
 
+## Фаза 6b спецификации v4 — asgend-mcp-ui (2026-12-02)
+
+### Добавлено
+- `asgend-mcp-ui`: снимки вкладок и строки статуса Connector'ов для моделей — `ui_list_surfaces`, `ui_capture`, `ui_capture_sequence`, `ui_capture_diff`, `ui_snapshot_tree`, `ui_render_headless`, `ui_interact`; `--allow`, маскирование, пределы, аудит.
+- Offscreen-рендер `src/ui_render` (подмножество HTML, сетка ячеек, Catppuccin, встроенный шрифт DejaVu Sans Mono, PNG, diff, семантическое дерево с проблемами доступности); генератор шрифта `scripts/gen_ui_font.py`.
+- Connector SDK: разрешение `ui.surface`, запросы хоста `ui.surface.describe` и `ui.surface.capture`; операция демона `ui_surface` (`ui.surface.get`); `asgend-connector panels`.
+- Документация `docs/MCP-UI.md`, рецепт `visual_check.md`; тесты `ui_render_unit`, `asgend_mcp_ui`, `mcp_ui_agent_loop`.
+
+### Изменено
+- `asgend-mcp` построен на общем протокольном ядре `asgend-mcp/mcp_server.c`.
+
 ## Фаза 6 спецификации v4 — Connector runtime и SDK (2026-12-02)
 
 ### Добавлено
