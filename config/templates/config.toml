@@ -3,6 +3,7 @@
 # Created by `agent-orchestrator --init-config`; edit freely.
 
 [server]
+mode = "local"                   # local: run models and sandboxed work here; relay: remote control only; both
 host = "127.0.0.1"
 port = 8765
 auth_token = ""                 # shared secret for TCP clients; empty = loopback-only trust
@@ -67,6 +68,16 @@ cpu_seconds = 120
 memory_mb = 512
 file_size_mb = 64
 open_files = 64
+# Shared execution library (checkpoints, rollbacks, isolated commands); see docs/SANDBOX.md.
+checkpoint_actions = true        # checkpoint the task workspace before and after every agent action
+checkpoint_retention = 50        # checkpoints kept per task (the base of a review is always kept)
+exec_timeout_ms = 60000
+max_processes = 128              # cgroup pids.max when a cgroup is delegated
+cgroup_parent = ""               # delegated cgroup directory; empty: detect
+allow_commands = []              # fnmatch patterns; empty: any command
+deny_commands = []               # wins over allow_commands
+read_paths = []                  # extra host paths commands may read
+import_roots = []                # host directories a task may import and apply changes back to
 
 [mcp]
 servers = []

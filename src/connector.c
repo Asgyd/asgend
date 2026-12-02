@@ -53,7 +53,7 @@ static const char *const PERMISSIONS[] = {
     "hooks.pre_classify", "hooks.post_classify", "hooks.pre_select", "hooks.post_select",
     "hooks.pre_dispatch", "hooks.post_agent", "hooks.on_error", "hooks.on_complete", "orchestrator.block",
     "node.provide", "capability.provide", "knowledge.provide", "skills.provide", "source.register", "sink.register",
-    "task.submit", "task.read", "task.control", "events.subscribe", "files.read", "files.write",
+    "task.submit", "task.read", "task.control", "events.subscribe", "files.read", "files.write", "sandbox.read", "sandbox.control",
     "plans.read", "plans.write", "system.read", "models.control", "config.read", "config.write", "mcp.control", "ui.client",
 };
 #define PERMISSION_COUNT (sizeof(PERMISSIONS) / sizeof(PERMISSIONS[0]))
@@ -84,6 +84,12 @@ static const struct { const char *method; const char *op; const char *permission
     {"workspace.list", "workspace_list", "files.read"}, {"workspace.read", "workspace_read", "files.read"},
     {"workspace.read_chunk", "workspace_read_chunk", "files.read"}, {"workspace.read_bytes", "workspace_read_bytes", "files.read"},
     {"workspace.write", "workspace_write", "files.write"},
+    {"sandbox.status", "sandbox_status", "sandbox.read"}, {"checkpoint.list", "checkpoint_list", "sandbox.read"},
+    {"checkpoint.diff", "checkpoint_diff", "sandbox.read"}, {"changes.review", "changes_review", "sandbox.read"},
+    {"checkpoint.create", "checkpoint_create", "sandbox.control"}, {"checkpoint.rollback", "checkpoint_rollback", "sandbox.control"},
+    {"action.revert", "action_revert", "sandbox.control"}, {"sandbox.exec", "sandbox_exec", "sandbox.control"},
+    {"changes.import", "changes_import", "sandbox.control"}, {"changes.apply", "changes_apply", "sandbox.control"},
+    {"changes.reject", "changes_reject", "sandbox.control"},
     {"plan.list", "plan_list", "plans.read"}, {"plan.wait", "plan_wait", "plans.read"},
     {"plan.add", "plan_add", "plans.write"}, {"plan.update", "plan_update", "plans.write"}, {"plan.delete", "plan_delete", "plans.write"},
     {"model.enable", "model_enable", "models.control"}, {"model.disable", "model_disable", "models.control"},

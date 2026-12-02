@@ -1,5 +1,20 @@
 # Журнал изменений
 
+## Фаза 7 спецификации v4 — песочница, чекпоинты и откаты (2026-12-02)
+
+### Добавлено
+- Общая библиотека исполнения `src/sandbox` (`include/asgend_sandbox.h`): чекпоинты (reflink-клоны или объекты по SHA-256 с дедупликацией, выбор по ФС), журнал действий, откат к чекпоинту (отменяемый), откат одного действия с конфликтами, импорт / review с текстовым diff / apply / reject, изолированный запуск команд (user/mount/PID/IPC/UTS/network namespaces, свой `/proc`, Landlock, seccomp, rlimits, cgroup), политика команд и аудит, сборка мусора.
+- Программа `asgend-sandbox` (песочница без демона) и бенчмарк `asgend-sandbox bench`.
+- Операции демона и JSON-RPC: `sandbox.status`, `checkpoint.create|list|diff|rollback`, `action.revert`, `sandbox.exec`, `changes.import|review|apply|reject`; события `sandbox_*`; `workspace.write` возвращает `action_id`.
+- `asgend-cli sandbox …`; разрешения Connector'ов `sandbox.read` и `sandbox.control`.
+- Конфигурация: `[server] mode = local|relay|both`; `[sandbox] checkpoint_actions`, `checkpoint_retention`, `exec_timeout_ms`, `max_processes`, `cgroup_parent`, `allow_commands`, `deny_commands`, `read_paths`, `import_roots`.
+- Документация `docs/SANDBOX.md`; тесты `sandbox_unit`, `sandbox_acceptance`, `performance_sandbox_checkpoint_smoke`.
+
+### Изменено
+- Каждое действие агента (вызов MCP-функции или возможности Connector'а) и каждая запись в рабочую папку задачи чекпоинтятся до и после.
+- MCP-лаунчер использует Landlock и seccomp из общей библиотеки.
+- В режиме `relay` демон не исполняет команды и не меняет песочницы.
+
 ## Фаза 6b спецификации v4 — asgend-mcp-ui (2026-12-02)
 
 ### Добавлено

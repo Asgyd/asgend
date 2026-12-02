@@ -6,6 +6,7 @@
   "sdk_version": "1.0",
   "transport": {"type": "external"},
   "permissions": ["task.submit", "task.read", "task.control", "events.subscribe", "files.read", "files.write",
+                  "sandbox.read", "sandbox.control",
                   "plans.read", "plans.write", "system.read", "models.control", "config.read", "config.write",
                   "mcp.control", "ui.client"]
 }

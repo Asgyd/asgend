@@ -30,6 +30,8 @@
 #define AO_MAX_NAME 96
 #define AO_MAX_CONNECTORS 32
 #define AO_MAX_CONNECTOR_DIRS 4
+#define AO_MAX_SANDBOX_PATTERNS 16
+#define AO_MAX_SANDBOX_PATHS 8
 #define AO_MAX_ID 128
 #define AO_MAX_PATH 1024
 #define AO_MAX_TEXT 16384
@@ -281,6 +283,21 @@ typedef struct {
     int sandbox_memory_mb;
     int sandbox_file_size_mb;
     int sandbox_open_files;
+    /* phase 7: shared execution library (src/sandbox) */
+    char server_mode[16];                 /* local | relay | both */
+    bool sandbox_checkpoint_actions;      /* checkpoint the task workspace around every agent action */
+    int sandbox_checkpoint_retention;
+    int sandbox_exec_timeout_ms;
+    int sandbox_max_processes;
+    char sandbox_cgroup_parent[AO_MAX_PATH];
+    char sandbox_allow_commands[AO_MAX_SANDBOX_PATTERNS][128];
+    size_t sandbox_allow_command_count;
+    char sandbox_deny_commands[AO_MAX_SANDBOX_PATTERNS][128];
+    size_t sandbox_deny_command_count;
+    char sandbox_read_paths[AO_MAX_SANDBOX_PATHS][AO_MAX_PATH];
+    size_t sandbox_read_path_count;
+    char sandbox_import_roots[AO_MAX_SANDBOX_PATHS][AO_MAX_PATH];
+    size_t sandbox_import_root_count;
     char database_path[AO_MAX_PATH];
     char asgend_home[AO_MAX_PATH];
     char main_config_path[AO_MAX_PATH];

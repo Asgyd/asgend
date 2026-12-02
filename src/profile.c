@@ -9,6 +9,7 @@
  * is then assembled from the selected files; nothing is created in advance.
  */
 #include "connector.h"
+#include "sandbox_ops.h"
 #include "orchestration.h"
 
 #include <stdio.h>
@@ -442,6 +443,12 @@ char *agent_function_call(Runtime *rt, const Agent *agent, const char *name, jso
         return error_json("function is not in the agent profile");
     }
     if (!json_object_is_type(arguments, json_type_object)) return error_json("function arguments must be a JSON object");
-    if (!strncmp(name, "cap__", 5)) return connectors_capability_invoke(rt, name, arguments, llm_get_active_task(), err, err_size);
-    return mcp_call_tool(rt, name, arguments, err, err_size);
+    /* every agent action is checkpointed (spec §13.2): it can be reverted on its own */
+    const char *task_id = llm_get_active_task();
+    char action[32];
+    sandbox_agent_action_begin(rt, task_id, strncmp(name, "cap__", 5) ? "mcp" : "capability", name, action);
+    char *result = !strncmp(name, "cap__", 5) ? connectors_capability_invoke(rt, name, arguments, task_id, err, err_size)
+                                             : mcp_call_tool(rt, name, arguments, err, err_size);
+    sandbox_agent_action_end(rt, task_id, action, result && !strstr(result, "\"isError\":true") ? 0 : 1);
+    return result;
 }

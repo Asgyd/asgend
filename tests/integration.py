@@ -560,7 +560,7 @@ def start_server(port, db_path, token="integration-secret", mcp_servers=None, ll
                  agents_dir=None, ui_enabled=False, model_registry=None, agent_model_id=None, resource_dirs=None,
                  removed_cwd=False, lsp_servers=None, mcp_modern=False, llm_timeout_seconds=5, sandbox_enabled=True,
                  project_root=None, sandbox_require_landlock=False, runtime_workers=1, memory=None, orchestrator=None,
-                 connectors=None):
+                 connectors=None, extra_config=None):
     config_path = db_path.parent / "config.json"
     effective_mcp_servers = copy.deepcopy(mcp_servers or [])
     if mcp_modern:
@@ -618,6 +618,8 @@ def start_server(port, db_path, token="integration-secret", mcp_servers=None, ll
         config["orchestrator"] = orchestrator
     if connectors is not None:
         config["connectors"] = connectors
+    for section, values in (extra_config or {}).items():
+        config.setdefault(section, {}).update(values)
     config_path.write_text(json.dumps(config), encoding="utf-8")
     launch = [str(BINARY), "-c", str(config_path)]
     launch_cwd = None

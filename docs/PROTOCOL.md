@@ -30,6 +30,9 @@
 | `mcp.authorize` | `mcp_authorize` | | |
 | `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
 | `queue.dead_letters` | `dead_letters` | `asgend.dispatch` | `dispatch` |
+| `sandbox.status` | `sandbox_status` | `sandbox.exec` | `sandbox_exec` |
+| `checkpoint.create` / `checkpoint.list` / `checkpoint.diff` / `checkpoint.rollback` | `checkpoint_*` | `action.revert` | `action_revert` |
+| `changes.import` / `changes.review` / `changes.apply` / `changes.reject` | `changes_*` | | |
 
 Параметры методов совпадают с полями операций, описанными ниже. Результат — объект ответа операции без поля `ok`.
 
@@ -69,13 +72,22 @@ One UTF-8 JSON object per TCP connection, terminated with `\n`. The server retur
 
 ### Complete TCP/Unix RPC operation inventory
 
-The inventory below is machine-checked against the dispatch branches in `server_handle_request()` by `tests/test_core_rpc_contract_inventory.py`. It describes only the newline-delimited JSON RPC exposed on the configured TCP listener and Unix socket. It is **not** the separate loopback HTTP browser API documented below.
+The inventory below is machine-checked against the dispatch branches in `server_handle_request()` by `tests/test_core_rpc_contract_inventory.py` (it also reads the Connector runtime's `connectors_handle_op()` and the sandbox table `SANDBOX_OPS` in `src/sandbox_ops.c`). It describes only the newline-delimited JSON RPC exposed on the configured TCP listener and Unix socket. It is **not** the separate loopback HTTP browser API documented below.
 
 <!-- ASGEND_CORE_RPC_INVENTORY_BEGIN -->
 ```text
+action_revert
 answer
 artifact_list
 cancel
+changes_apply
+changes_import
+changes_reject
+changes_review
+checkpoint_create
+checkpoint_diff
+checkpoint_list
+checkpoint_rollback
 config_get
 config_save
 config_update_settings
@@ -106,6 +118,8 @@ plan_update
 plan_wait
 resources
 retry_task
+sandbox_exec
+sandbox_status
 status
 submit
 ui_command_execute
@@ -121,6 +135,25 @@ workspace_read_chunk
 workspace_write
 ```
 <!-- ASGEND_CORE_RPC_INVENTORY_END -->
+
+### Sandbox, checkpoints and rollbacks
+
+Every task workspace is guarded by the shared execution library (see [SANDBOX.md](SANDBOX.md)). All ops take `task_id`; in `server.mode = relay` only `sandbox_status`, `checkpoint_list`, `checkpoint_diff` and `changes_review` answer, the rest fail with an error naming relay mode.
+
+| Operation | Request | Response |
+|---|---|---|
+| `sandbox_status` | — | `mode`, `execution`, `capabilities {backend, userns, landlock_abi, seccomp, cgroup}`, `policy` |
+| `checkpoint_create` | `task_id`, optional `label` | `id`, `stats`, `new_objects`, `ms` |
+| `checkpoint_list` | `task_id` | `backend`, `head`, `base`, `source`, `checkpoints[]`, `actions[]`, `disk` |
+| `checkpoint_diff` | `task_id`, `from`, optional `to` (default: the workspace now), `text` | `changes[] {path, change, kind, diff?}`, `stats` |
+| `checkpoint_rollback` | `task_id`, `checkpoint_id` | `identical`, `safety_checkpoint`, `changes[]`, `context`, `ms` |
+| `action_revert` | `task_id`, `action_id`, optional `force` | `reverted[]`, `conflicts[]`, `revert_action` |
+| `sandbox_exec` | `task_id`, `argv[]`, optional `timeout_ms` (at most `sandbox.exec_timeout_ms`) | `action`, `exit_code`, `stdout`, `stderr`, `timed_out`, `isolation` |
+| `changes_import` | `task_id`, `source` (inside `sandbox.import_roots`) | `base`, `files` |
+| `changes_review` | `task_id` | diff of the base against the workspace with text |
+| `changes_apply` / `changes_reject` | `task_id`, optional `paths[]`, `force` (apply) | `applied[]` / `rejected[]`, `conflicts[]` |
+
+`workspace_write` is itself an action: its reply carries `action_id`. Events: `sandbox_action`, `sandbox_checkpoint`, `sandbox_rollback`, `sandbox_action_reverted`, `sandbox_exec`, `sandbox_changes_imported`, `sandbox_changes_applied`, `sandbox_changes_rejected`.
 
 ### Request and response contracts
 

@@ -171,11 +171,36 @@ static double get_double(json_object *obj, const char *key, double fallback) {
     return fallback;
 }
 
+static int resolve_path(char *dst, size_t dst_size, const char *root, const char *p);
 static bool get_bool(json_object *obj, const char *key, bool fallback) {
     json_object *v = NULL;
     if (!obj || !json_object_object_get_ex(obj, key, &v) || !v) return fallback;
     if (json_object_get_type(v) == json_type_boolean) return json_object_get_boolean(v) != 0;
     return fallback;
+}
+
+/* An optional array of strings; paths are resolved against root when root != NULL. */
+static int get_string_list(json_object *obj, const char *key, char *out, size_t width, size_t max,
+                           size_t *count, const char *root, char *err, size_t err_size) {
+    *count = 0;
+    json_object *arr = NULL;
+    if (!obj || !json_object_object_get_ex(obj, key, &arr)) return 0;
+    if (!json_object_is_type(arr, json_type_array) || json_object_array_length(arr) > max) {
+        if (err && err_size) (void)snprintf(err, err_size, "sandbox.%s must be an array of at most %zu strings", key, max);
+        return -1;
+    }
+    for (size_t k = 0; k < json_object_array_length(arr); ++k) {
+        json_object *item = json_object_array_get_idx(arr, k);
+        const char *text = json_object_is_type(item, json_type_string) ? json_object_get_string(item) : NULL;
+        char *slot = out + *count * width;
+        if (!text || !*text || strlen(text) >= width ||
+            (root ? resolve_path(slot, width, root, text) != 0 : snprintf(slot, width, "%s", text) < 0)) {
+            if (err && err_size) (void)snprintf(err, err_size, "sandbox.%s items must be non-empty strings", key);
+            return -1;
+        }
+        ++*count;
+    }
+    return 0;
 }
 
 static _Thread_local char config_invalid_string_field[128];
@@ -397,6 +422,33 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     cfg->sandbox_memory_mb = (int)get_long(sandbox, "memory_mb", 512);
     cfg->sandbox_file_size_mb = (int)get_long(sandbox, "file_size_mb", 64);
     cfg->sandbox_open_files = (int)get_long(sandbox, "open_files", 64);
+    get_string_or(server, "mode", "server.mode", cfg->server_mode, sizeof(cfg->server_mode), "local");
+    if (strcmp(cfg->server_mode, "local") && strcmp(cfg->server_mode, "relay") && strcmp(cfg->server_mode, "both")) {
+        json_object_put(root_json); set_error(err, err_size, "server.mode must be local, relay or both"); return -1;
+    }
+    cfg->sandbox_checkpoint_actions = get_bool(sandbox, "checkpoint_actions", true);
+    cfg->sandbox_checkpoint_retention = (int)get_long(sandbox, "checkpoint_retention", 50);
+    cfg->sandbox_exec_timeout_ms = (int)get_long(sandbox, "exec_timeout_ms", 60000);
+    cfg->sandbox_max_processes = (int)get_long(sandbox, "max_processes", 128);
+    get_string_or(sandbox, "cgroup_parent", "sandbox.cgroup_parent", cfg->sandbox_cgroup_parent, sizeof(cfg->sandbox_cgroup_parent), "");
+    if (cfg->sandbox_checkpoint_retention < 0 || cfg->sandbox_checkpoint_retention > 100000 ||
+        cfg->sandbox_exec_timeout_ms < 100 || cfg->sandbox_exec_timeout_ms > 86400000 ||
+        cfg->sandbox_max_processes < 0 || cfg->sandbox_max_processes > 65536) {
+        json_object_put(root_json);
+        set_error(err, err_size, "sandbox: checkpoint_retention 0..100000, exec_timeout_ms 100..86400000, max_processes 0..65536");
+        return -1;
+    }
+    if (get_string_list(sandbox, "allow_commands", &cfg->sandbox_allow_commands[0][0], 128, AO_MAX_SANDBOX_PATTERNS,
+                        &cfg->sandbox_allow_command_count, NULL, err, err_size) != 0 ||
+        get_string_list(sandbox, "deny_commands", &cfg->sandbox_deny_commands[0][0], 128, AO_MAX_SANDBOX_PATTERNS,
+                        &cfg->sandbox_deny_command_count, NULL, err, err_size) != 0 ||
+        get_string_list(sandbox, "read_paths", &cfg->sandbox_read_paths[0][0], AO_MAX_PATH, AO_MAX_SANDBOX_PATHS,
+                        &cfg->sandbox_read_path_count, cfg->root_dir, err, err_size) != 0 ||
+        get_string_list(sandbox, "import_roots", &cfg->sandbox_import_roots[0][0], AO_MAX_PATH, AO_MAX_SANDBOX_PATHS,
+                        &cfg->sandbox_import_root_count, cfg->root_dir, err, err_size) != 0) {
+        json_object_put(root_json);
+        return -1;
+    }
 
     get_string_or(llm, "base_url", "local_llm.base_url", cfg->llm_base_url, sizeof(cfg->llm_base_url), "http://127.0.0.1:11434/v1");
     get_string_or(llm, "model", "local_llm.model", cfg->llm_model, sizeof(cfg->llm_model), "qwen2.5:7b");

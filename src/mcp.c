@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "mcp_input.h"
 #include "mcp_oauth.h"
+#include "asgend_sandbox.h"
 
 #include <curl/curl.h>
 
@@ -9,10 +10,6 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <grp.h>
-#include <linux/audit.h>
-#include <linux/filter.h>
-#include <linux/landlock.h>
-#include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
@@ -31,23 +28,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__x86_64__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_X86_64
-#elif defined(__i386__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_I386
-#elif defined(__aarch64__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_AARCH64
-#elif defined(__arm__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_ARM
-#elif defined(__riscv) && __riscv_xlen == 64
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_RISCV64
-#elif defined(__powerpc64__) && defined(__LITTLE_ENDIAN__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_PPC64LE
-#elif defined(__powerpc64__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_PPC64
-#elif defined(__s390x__)
-#define AO_SECCOMP_AUDIT_ARCH AUDIT_ARCH_S390X
-#endif
 
 static int time_left_ms(const struct timespec *deadline) {
     struct timespec now;
@@ -1398,11 +1378,6 @@ static int register_virtual_mcp_tools(Runtime *rt, size_t server_index, char *er
     return rc == 0 ? 0 : -1;
 }
 
-typedef struct {
-    char path[AO_MAX_PATH];
-    uint64_t access;
-} LandlockPathRule;
-
 /* Bounded internal handoff between the service and its single-threaded MCP
    launcher. Deliberately excludes service-wide credentials and unrelated
    configuration; only the effective MCP allow-list and sandbox limits cross
@@ -1434,290 +1409,36 @@ typedef struct {
 #define AO_MCP_LAUNCH_MAGIC UINT32_C(0x414f4d43)
 #define AO_MCP_LAUNCH_VERSION UINT32_C(2)
 
-#define AO_MAX_LANDLOCK_RULES 512
-
-static int landlock_add_policy_path(LandlockPathRule *rules, size_t *count,
-                                    const char *path, uint64_t access) {
-    char resolved[PATH_MAX];
-    struct stat st;
-    if (!path || !*path || !realpath(path, resolved) || stat(resolved, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode)) return 0;
-    for (size_t i = 0; i < *count; ++i) {
-        if (strcmp(rules[i].path, resolved) == 0) {
-            rules[i].access |= access;
-            return 0;
-        }
-    }
-    if (*count >= AO_MAX_LANDLOCK_RULES) { errno = ENOSPC; return -1; }
-    size_t resolved_len = strlen(resolved);
-    if (resolved_len >= sizeof(rules[0].path)) { errno = ENAMETOOLONG; return -1; }
-    memcpy(rules[*count].path, resolved, resolved_len + 1);
-    rules[*count].access = access;
-    ++*count;
-    return 0;
-}
-
-static int landlock_add_read_path(LandlockPathRule *rules, size_t *count,
-                                  const char *path, uint64_t read_dir,
-                                  uint64_t read_file, uint64_t execute,
-                                  bool allow_execute) {
-    char resolved[PATH_MAX];
-    struct stat st;
-    if (!path || !*path || !realpath(path, resolved) || stat(resolved, &st) != 0) return -1;
-
-    /* Path lookup needs directory traversal; grant listing rights only to ancestors. */
-    char parent[PATH_MAX];
-    if (strlen(resolved) >= sizeof(parent)) { errno = ENAMETOOLONG; return -1; }
-    (void)snprintf(parent, sizeof(parent), "%s", resolved);
-    for (;;) {
-        char *slash = strrchr(parent, '/');
-        if (!slash || slash == parent) {
-            if (landlock_add_policy_path(rules, count, "/", read_dir) != 0) return -1;
-            break;
-        }
-        *slash = '\0';
-        if (landlock_add_policy_path(rules, count, parent, read_dir) != 0) return -1;
-    }
-    uint64_t target_access = S_ISDIR(st.st_mode)
-        ? (read_dir | read_file | (allow_execute ? execute : 0))
-        : (read_file | (allow_execute ? execute : 0));
-    if (landlock_add_policy_path(rules, count, resolved, target_access) != 0) return -1;
-    return 0;
-}
-
+/* Landlock and seccomp come from the shared execution library (src/sandbox). */
 static int apply_landlock_workspace(Runtime *rt, MCPServer *server) {
-#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && defined(SYS_landlock_restrict_self)
-    int abi = (int)syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
-    if (abi < 1) { errno = ENOSYS; return -1; }
-
-    uint64_t read_file = LANDLOCK_ACCESS_FS_READ_FILE;
-    uint64_t read_dir = LANDLOCK_ACCESS_FS_READ_DIR;
-    uint64_t execute = LANDLOCK_ACCESS_FS_EXECUTE;
-    uint64_t write_access = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
-        LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
-        LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
-        LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO |
-        LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM;
-    if (abi >= 2) write_access |= LANDLOCK_ACCESS_FS_REFER;
-#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
-    if (abi >= 3) write_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
-#endif
-#ifdef LANDLOCK_ACCESS_FS_IOCTL_DEV
-    if (abi >= 5) write_access |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-#endif
-    uint64_t handled = read_file | read_dir | execute | write_access;
-
-    LandlockPathRule *rules = calloc(AO_MAX_LANDLOCK_RULES, sizeof(*rules));
-    if (!rules) return -1;
-    size_t rule_count = 0;
-
-    /* The root may be traversed/listed, but arbitrary files are not readable by default. */
-    if (landlock_add_policy_path(rules, &rule_count, "/", read_dir) != 0) goto policy_error;
-    const char *system_dirs[] = {
-        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ssl/certs",
-        "/usr/share/ca-certificates", NULL
-    };
-    for (size_t i = 0; system_dirs[i]; ++i) {
-        if (access(system_dirs[i], F_OK) == 0 &&
-            landlock_add_read_path(rules, &rule_count, system_dirs[i], read_dir, read_file, execute, true) != 0)
-            goto policy_error;
-    }
-    const char *system_files[] = {
-        "/etc/ld.so.cache", "/etc/ld.so.preload", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf",
-        "/etc/hosts", "/etc/resolv.conf", "/etc/localtime", "/dev/urandom",
-        "/dev/random", "/dev/zero", "/dev/null", NULL
-    };
-    for (size_t i = 0; system_files[i]; ++i) {
-        if (access(system_files[i], F_OK) == 0) {
-            if (landlock_add_read_path(rules, &rule_count, system_files[i], read_dir, read_file, execute, false) != 0)
-                goto policy_error;
-        }
-    }
-    /* Allow the conventional discard device without granting general device writes. */
-    if (access("/dev/null", F_OK) == 0 &&
-        landlock_add_policy_path(rules, &rule_count, "/dev/null", LANDLOCK_ACCESS_FS_WRITE_FILE) != 0)
-        goto policy_error;
-
-    /* Allow the configured executable and absolute file arguments needed by trusted MCP definitions. */
-    if (server->config.command[0] == '/') {
-        if (landlock_add_read_path(rules, &rule_count, server->config.command,
-                                   read_dir, read_file, execute, true) != 0) goto policy_error;
-    }
-    for (size_t i = 0; i < server->config.arg_count; ++i) {
-        const char *arg = server->config.args[i];
-        if (arg[0] == '/' && access(arg, F_OK) == 0) {
-            if (landlock_add_read_path(rules, &rule_count, arg, read_dir, read_file, execute, false) != 0) goto policy_error;
-        }
-    }
-    for (size_t i = 0; i < server->config.read_only_path_count; ++i) {
-        if (landlock_add_read_path(rules, &rule_count, server->config.read_only_paths[i],
-                                   read_dir, read_file, execute, false) != 0) goto policy_error;
-    }
-    for (size_t i = 0; i < server->config.write_path_count; ++i) {
-        if (landlock_add_read_path(rules, &rule_count, server->config.write_paths[i],
-                                   read_dir, read_file, execute, false) != 0 ||
-            landlock_add_policy_path(rules, &rule_count, server->config.write_paths[i], handled) != 0)
-            goto policy_error;
-    }
-    if (!server->sandbox_dir[0] ||
-        landlock_add_policy_path(rules, &rule_count, server->sandbox_dir, handled) != 0) goto policy_error;
-
-    struct landlock_ruleset_attr attr = { .handled_access_fs = handled };
-    int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0);
-    if (ruleset < 0) goto policy_error;
-    for (size_t i = 0; i < rule_count; ++i) {
-        int pathfd = open(rules[i].path, O_PATH | O_CLOEXEC);
-        if (pathfd < 0) { int saved = errno; close(ruleset); free(rules); errno = saved; return -1; }
-        struct landlock_path_beneath_attr beneath = {
-            .allowed_access = rules[i].access & handled,
-            .parent_fd = pathfd
-        };
-        int add_result = (int)syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0);
-        int saved = errno;
-        close(pathfd);
-        if (add_result < 0) { close(ruleset); free(rules); errno = saved; return -1; }
-    }
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        int saved = errno; close(ruleset); free(rules); errno = saved; return -1;
-    }
-    int restricted = (int)syscall(SYS_landlock_restrict_self, ruleset, 0);
-    int saved = errno;
-    close(ruleset);
-    free(rules);
-    errno = saved;
     (void)rt;
-    return restricted;
-policy_error:
-    {
-        int policy_errno = errno;
-        free(rules);
-        errno = policy_errno;
-        return -1;
-    }
-#else
-    (void)rt; (void)server; errno = ENOSYS; return -1;
-#endif
+    if (sb_landlock_abi() < 1) { errno = ENOSYS; return -1; }
+    SbLandlock *rules = sb_landlock_new();
+    if (!rules) return -1;
+    /* the root stays listable for MCP servers (directory walkers expect it); files are not readable */
+    int rc = sb_landlock_allow(rules, "/", SB_ACCESS_TRAVERSE, false);
+    if (rc == 0) rc = sb_landlock_allow_system(rules);
+    if (rc == 0 && server->config.command[0] == '/')
+        rc = sb_landlock_allow(rules, server->config.command, SB_ACCESS_READ | SB_ACCESS_EXEC, false);
+    for (size_t i = 0; rc == 0 && i < server->config.arg_count; ++i)
+        if (server->config.args[i][0] == '/') rc = sb_landlock_allow(rules, server->config.args[i], SB_ACCESS_READ, true);
+    for (size_t i = 0; rc == 0 && i < server->config.read_only_path_count; ++i)
+        rc = sb_landlock_allow(rules, server->config.read_only_paths[i], SB_ACCESS_READ, false);
+    for (size_t i = 0; rc == 0 && i < server->config.write_path_count; ++i)
+        rc = sb_landlock_allow(rules, server->config.write_paths[i], SB_ACCESS_WRITE, false);
+    if (rc == 0) rc = server->sandbox_dir[0] ? sb_landlock_allow(rules, server->sandbox_dir, SB_ACCESS_WRITE, false) : -1;
+    int ruleset = rc == 0 ? sb_landlock_build(rules) : -1;
+    int saved = errno;
+    sb_landlock_free(rules);
+    if (ruleset < 0) { errno = saved; return -1; }
+    rc = sb_landlock_enforce(ruleset);
+    saved = errno;
+    close(ruleset);
+    errno = saved;
+    return rc;
 }
 
-static int apply_no_network_filter(void) {
-#ifdef SYS_seccomp
-    struct sock_filter filter[] = {
-#ifdef AO_SECCOMP_AUDIT_ARCH
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned int)offsetof(struct seccomp_data,arch)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AO_SECCOMP_AUDIT_ARCH, 1, 0),
-        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
-#endif
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned int)offsetof(struct seccomp_data,nr)),
-#if defined(__x86_64__) && defined(__X32_SYSCALL_BIT)
-        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K, __X32_SYSCALL_BIT, 0, 1),
-        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-/* Local AF_UNIX socketpairs are required by multi-process renderers such as
- * Chromium. IP sockets remain forbidden, and connect/bind/listen are denied
- * below so a renderer cannot acquire an external network connection. */
-#ifdef __NR_socket
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_socket,0,3),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned int)(offsetof(struct seccomp_data,args) + 0U)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AF_UNIX, 1, 0),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_socketpair
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_socketpair,0,3),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, (unsigned int)(offsetof(struct seccomp_data,args) + 0U)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, AF_UNIX, 1, 0),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_connect
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_connect,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_bind
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_bind,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_listen
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_listen,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_accept
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_accept,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_accept4
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_accept4,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-/* send/recv syscalls remain available for already-created AF_UNIX socketpairs.
- * The launcher closes inherited descriptors, and the filter above forbids
- * creating IP sockets; connect/bind/listen/accept remain blocked. */
-#ifdef __NR_socketcall
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_socketcall,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-/* io_uring can submit socket operations indirectly, so block it with networking disabled. */
-#ifdef __NR_io_uring_setup
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_io_uring_setup,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_io_uring_enter
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_io_uring_enter,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_io_uring_register
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_io_uring_register,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_ptrace
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_ptrace,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_mount
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_mount,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_umount2
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_umount2,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_pivot_root
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_pivot_root,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_setns
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_setns,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_unshare
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_unshare,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_bpf
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_bpf,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_kexec_load
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_kexec_load,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_init_module
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_init_module,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_finit_module
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_finit_module,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_delete_module
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_delete_module,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_reboot
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_reboot,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_swapon
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_swapon,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_swapoff
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_swapoff,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_perf_event_open
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_perf_event_open,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_process_vm_writev
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_process_vm_writev,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-#ifdef __NR_open_by_handle_at
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_open_by_handle_at,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
-#endif
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
-    };
-    struct sock_fprog prog={.len=(unsigned short)(sizeof(filter)/sizeof(filter[0])),.filter=filter};
-    if(prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)!=0)return -1;
-    return prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&prog);
-#else
-    errno=ENOSYS;return -1;
-#endif
-}
+static int apply_no_network_filter(void) { return sb_seccomp_apply(true); }
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)

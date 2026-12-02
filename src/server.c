@@ -3,6 +3,7 @@
 #include "mcp_input.h"
 #include "mcp_oauth.h"
 #include "connector.h"
+#include "sandbox_ops.h"
 #include "artifacts.h"
 
 #include <errno.h>
@@ -731,7 +732,8 @@ static json_object *server_execute(Runtime *rt, json_object *request) {
         strcmp(op, "cancel") == 0 || strcmp(op, "answer") == 0 ||
         strcmp(op, "retry_task") == 0 ||
         strcmp(op, "workspace_list") == 0 || strcmp(op, "workspace_read") == 0 || strcmp(op, "workspace_write") == 0 ||
-        strcmp(op, "workspace_read_bytes") == 0 || strcmp(op, "artifact_list") == 0) {
+        strcmp(op, "workspace_read_bytes") == 0 || strcmp(op, "artifact_list") == 0 ||
+        (strcmp(op, "sandbox_status") != 0 && sandbox_handles(op))) {
         const char *requested_id = NULL;
         if (json_get_string(request, "task_id", &requested_id) != 0 || !requested_id || !*requested_id)
             return make_reply(false, "task_id is required");
@@ -745,6 +747,8 @@ static json_object *server_execute(Runtime *rt, json_object *request) {
 resolved:;
     json_object *connector_reply = connectors_handle_op(rt, op, request);
     if (connector_reply) return connector_reply;
+    json_object *sandbox_reply = sandbox_handle_op(rt, op, request);
+    if (sandbox_reply) return sandbox_reply;
     if (strcmp(op, "ping") == 0) {
         json_object *out = make_reply(true, NULL);
         json_add_string(out, "service", "agent-orchestrator-c");
@@ -1054,7 +1058,16 @@ resolved:;
             return make_reply(false, "path is required");
         if (!request_string_length(request, "content", &content, &content_size))
             return make_reply(false, "content must be a string without embedded NUL bytes");
-        return workspace_write_reply(rt, task_id, path, content, content_size);
+        /* a write is an action: checkpointed before and after, revertible */
+        char action[32], summary[AO_MAX_PATH + 16];
+        (void)snprintf(summary, sizeof(summary), "write %s", path);
+        sandbox_agent_action_begin(rt, task_id, "workspace_write", summary, action);
+        json_object *written = workspace_write_reply(rt, task_id, path, content, content_size);
+        json_object *ok_value = NULL;
+        bool ok = json_object_object_get_ex(written, "ok", &ok_value) && json_object_get_boolean(ok_value);
+        sandbox_agent_action_end(rt, task_id, action, ok ? 0 : 1);
+        if (action[0]) json_add_string(written, "action_id", action);
+        return written;
     }
     if (strcmp(op, "submit") == 0) return submit_task(rt, request);
     if (strcmp(op, "dispatch") == 0) return dispatch_task(rt, request);
@@ -2034,7 +2047,11 @@ static const char *const RPC_METHODS[][2] = {
     {"mcp.authorize", "mcp_authorize"}, {"mcp.elicitations", "mcp_elicitations"},
     {"connector.list", "connector_list"}, {"connector.approve", "connector_approve"}, {"connector.revoke", "connector_revoke"},
     {"connector.reload", "connector_reload"}, {"ui.panels.list", "ui_panels"}, {"ui.commands.list", "ui_commands"},
-    {"ui.status.list", "ui_status_items"}, {"ui.file.open", "ui_file_open"}, {"ui.command.execute", "ui_command_execute"}, {"ui.surface.get", "ui_surface"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
+    {"ui.status.list", "ui_status_items"}, {"ui.file.open", "ui_file_open"}, {"ui.command.execute", "ui_command_execute"}, {"ui.surface.get", "ui_surface"},
+    {"sandbox.status", "sandbox_status"}, {"checkpoint.list", "checkpoint_list"}, {"checkpoint.create", "checkpoint_create"},
+    {"checkpoint.diff", "checkpoint_diff"}, {"checkpoint.rollback", "checkpoint_rollback"}, {"action.revert", "action_revert"},
+    {"sandbox.exec", "sandbox_exec"}, {"changes.import", "changes_import"}, {"changes.review", "changes_review"},
+    {"changes.apply", "changes_apply"}, {"changes.reject", "changes_reject"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
 
 };
 

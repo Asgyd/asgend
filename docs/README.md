@@ -10,6 +10,7 @@
 | [PROTOCOL.md](PROTOCOL.md) | TCP/Unix JSON-RPC: операции и контракты; HTTP API веб-панели |
 | [connector-sdk/README.md](connector-sdk/README.md) | Connector SDK: concepts, quickstart, protocol reference, guides; `connector-sdk/agents/` for LLM agents |
 | [MCP-UI.md](MCP-UI.md) | `asgend-mcp-ui`: снимки и семантическое дерево вкладок Connector'ов для моделей |
+| [SANDBOX.md](SANDBOX.md) | Песочница: чекпоинты, журнал действий, откаты, review/apply, изоляция команд, режимы сервера |
 | [MCP.md](MCP.md) | MCP: настройка серверов, формы, OAuth 2.x; сервер `asgend-mcp` для внешних клиентов |
 | [MODELS.md](MODELS.md) | Реестр LLM, decision-модели, узлы, управляемые процессы |
 | [MEMORY_INDEX.md](MEMORY_INDEX.md) | Индекс памяти проекта `asgend-memory` |

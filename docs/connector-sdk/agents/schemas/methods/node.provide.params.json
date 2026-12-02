@@ -130,6 +130,8 @@
         "events.subscribe",
         "files.read",
         "files.write",
+        "sandbox.read",
+        "sandbox.control",
         "plans.read",
         "plans.write",
         "system.read",

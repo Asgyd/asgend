@@ -3282,9 +3282,96 @@ static int connector_command(Client *client, int argc, char **argv, const char *
     return success ? 0 : 1;
 }
 
+/* asgend-cli sandbox ...: checkpoints, rollbacks, reverts and change review of a task (spec §13.2). */
+static int sandbox_command(Client *client, int argc, char **argv, const char *program) {
+    const char *sub = argc > 0 ? argv[0] : "status";
+    static const char *const map[][3] = {
+        {"status", "sandbox_status", ""}, {"checkpoints", "checkpoint_list", "t"}, {"checkpoint", "checkpoint_create", "t"},
+        {"diff", "checkpoint_diff", "t"}, {"rollback", "checkpoint_rollback", "t"}, {"revert", "action_revert", "t"},
+        {"exec", "sandbox_exec", "t"}, {"import", "changes_import", "t"}, {"review", "changes_review", "t"},
+        {"apply", "changes_apply", "t"}, {"reject", "changes_reject", "t"}};
+    const char *op = NULL;
+    bool needs_task = false;
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
+        if (!strcmp(sub, map[i][0])) { op = map[i][1]; needs_task = map[i][2][0] != '\0'; }
+    if (!op || (needs_task && argc < 2) ||
+        ((!strcmp(sub, "diff") || !strcmp(sub, "rollback") || !strcmp(sub, "revert") || !strcmp(sub, "import")) && argc < 3)) {
+        fprintf(stderr, "usage: %s sandbox status | checkpoints <task> | checkpoint <task> [label] | diff <task> <from> [to]\n"
+                        "       | rollback <task> <checkpoint> | revert <task> <action> [--force] | exec <task> -- <argv...>\n"
+                        "       | import <task> <dir> | review <task> | apply <task> [paths...] [--force] | reject <task> [paths...]\n", program);
+        return 2;
+    }
+    json_object *request = json_object_new_object();
+    json_object_object_add(request, "op", json_object_new_string(op));
+    if (needs_task) json_object_object_add(request, "task_id", json_object_new_string(argv[1]));
+    json_object *paths = NULL;
+    for (int i = 2; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--force")) { json_object_object_add(request, "force", json_object_new_boolean(true)); continue; }
+        if (!strcmp(sub, "checkpoint")) json_object_object_add(request, "label", json_object_new_string(arg));
+        else if (!strcmp(sub, "diff")) { json_object_object_add(request, i == 2 ? "from" : "to", json_object_new_string(arg)); json_object_object_add(request, "text", json_object_new_boolean(true)); }
+        else if (!strcmp(sub, "rollback")) json_object_object_add(request, "checkpoint_id", json_object_new_string(arg));
+        else if (!strcmp(sub, "revert")) json_object_object_add(request, "action_id", json_object_new_string(arg));
+        else if (!strcmp(sub, "import")) json_object_object_add(request, "source", json_object_new_string(arg));
+        else if (!strcmp(sub, "exec")) {
+            if (!strcmp(arg, "--")) continue;
+            if (!paths) paths = json_object_new_array();
+            json_object_array_add(paths, json_object_new_string(arg));
+        } else if (!strcmp(sub, "apply") || !strcmp(sub, "reject")) {
+            if (!paths) paths = json_object_new_array();
+            json_object_array_add(paths, json_object_new_string(arg));
+        }
+    }
+    if (paths) json_object_object_add(request, !strcmp(sub, "exec") ? "argv" : "paths", paths);
+    json_object *answer = rpc(client, request);
+    json_object_put(request);
+    if (!answer) return 1;
+    json_object *ok = json_object_object_get(answer, "ok");
+    bool success = ok && json_object_get_boolean(ok);
+    if (!success) fprintf(stderr, "error: %s\n", json_object_get_string(json_object_object_get(answer, "error")));
+    if (success && !strcmp(sub, "checkpoints")) {
+        json_object *cps = json_object_object_get(answer, "checkpoints"), *acts = json_object_object_get(answer, "actions");
+        printf("checkpoints (backend %s, head %s):\n", json_object_get_string(json_object_object_get(answer, "backend")),
+               json_object_get_string(json_object_object_get(answer, "head")));
+        for (size_t i = 0; i < json_object_array_length(cps); ++i) {
+            json_object *c = json_object_array_get_idx(cps, i);
+            printf("  %-10s %-20s %-22s %s\n", json_object_get_string(json_object_object_get(c, "id")),
+                   json_object_get_string(json_object_object_get(c, "created_at")),
+                   json_object_get_string(json_object_object_get(c, "actor")), json_object_get_string(json_object_object_get(c, "label")));
+        }
+        printf("actions:\n");
+        for (size_t i = 0; i < json_object_array_length(acts); ++i) {
+            json_object *a = json_object_array_get_idx(acts, i);
+            printf("  %-10s %-16s %-8s %s%s\n", json_object_get_string(json_object_object_get(a, "id")),
+                   json_object_get_string(json_object_object_get(a, "kind")), json_object_get_string(json_object_object_get(a, "status")),
+                   json_object_get_string(json_object_object_get(a, "summary")),
+                   json_object_object_get(a, "reverted_by") ? " (reverted)" : "");
+        }
+    } else if (success && (!strcmp(sub, "diff") || !strcmp(sub, "review"))) {
+        json_object *changes = json_object_object_get(answer, "changes");
+        for (size_t i = 0; i < json_object_array_length(changes); ++i) {
+            json_object *c = json_object_array_get_idx(changes, i);
+            json_object *d = json_object_object_get(c, "diff");
+            if (d) fputs(json_object_get_string(d), stdout);
+            else printf("%s %s\n", json_object_get_string(json_object_object_get(c, "change")), json_object_get_string(json_object_object_get(c, "path")));
+        }
+    } else if (success && !strcmp(sub, "exec")) {
+        fputs(json_object_get_string(json_object_object_get(answer, "stdout")), stdout);
+        fputs(json_object_get_string(json_object_object_get(answer, "stderr")), stderr);
+        printf("[action %s, exit %d]\n", json_object_get_string(json_object_object_get(answer, "action")),
+               json_object_get_int(json_object_object_get(answer, "exit_code")));
+    } else if (!json_object_object_get(answer, "error")) {
+        json_object_object_del(answer, "ok");
+        puts(json_object_to_json_string_ext(answer, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
+    }
+    json_object_put(answer);
+    return success ? 0 : 1;
+}
+
 static void usage(const char *program) {
     printf("%s [--host HOST] [--port PORT] [--token TOKEN] [--no-tui]\n", program);
     printf("%s [options] connector list | approve <id> | revoke <id> | reload <id> | new | check | test\n", program);
+    printf("%s [options] sandbox status | checkpoints <task> | checkpoint <task> | diff | rollback | revert | exec | import | review | apply | reject\n", program);
     puts("TTY starts the full-screen TUI; --no-tui keeps the line-oriented client.");
     puts("For secrets, prefer ASGEND_TOKEN or the hidden interactive prompt; --token may be visible in process listings.");
 }
@@ -3297,7 +3384,7 @@ int main(int argc, char **argv) {
     char port_buf[16]; (void)snprintf(port_buf, sizeof(port_buf), "%d", DEFAULT_PORT);
     const char *port = getenv("ASGEND_PORT"); if (!port || !*port) port = port_buf;
     bool force_no_tui = false;
-    int connector_index = 0;
+    int connector_index = 0, sandbox_index = 0;
     for (int i = 1; i < argc; ++i) {
         if ((strcmp(argv[i], "--host") == 0 || strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "--token") == 0) && i + 1 < argc) {
             const char *flag = argv[i++];
@@ -3307,11 +3394,16 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--no-tui") == 0) { force_no_tui = true; }
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "connector") == 0) { connector_index = i; break; }
+        else if (strcmp(argv[i], "sandbox") == 0) { sandbox_index = i; break; }
         else { usage(argv[0]); return 2; }
     }
     if (connector_index > 0) {
         Client connector_client = {.host = host, .port = port, .token = token};
         return connector_command(&connector_client, argc - connector_index - 1, argv + connector_index + 1, argv[0]);
+    }
+    if (sandbox_index > 0) {
+        Client sandbox_client = {.host = host, .port = port, .token = token};
+        return sandbox_command(&sandbox_client, argc - sandbox_index - 1, argv + sandbox_index + 1, argv[0]);
     }
     char *owned_token = NULL;
     if (!token[0] && isatty(STDIN_FILENO)) {
