@@ -20,6 +20,9 @@ pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
+
+# libtui: the terminal / GPU UI library (spec §14).
+add_subdirectory(libtui)
 set(ASGEND_TEMPLATE_NAMES TEMPLATE_CONFIG_TOML TEMPLATE_MODELS_TOML)
 set(ASGEND_TEMPLATE_FILES
     ${CMAKE_SOURCE_DIR}/config/templates/config.toml
@@ -112,9 +115,9 @@ target_compile_options(test-jsonschema PRIVATE -Wall -Wextra -Wpedantic -Wshadow
 add_test(NAME jsonschema_unit COMMAND $<TARGET_FILE:test-jsonschema> ${CMAKE_SOURCE_DIR}/connector-sdk/schemas)
 set_tests_properties(jsonschema_unit PROPERTIES TIMEOUT 20)
 # Offscreen renderer of Connector surfaces (asgend-mcp-ui, libtui soft backend).
-add_library(asgend_ui_render STATIC src/ui_render/ui_render.c src/ui_render/font_data.c)
-target_include_directories(asgend_ui_render PUBLIC src/ui_render)
-target_link_libraries(asgend_ui_render PUBLIC PkgConfig::JSONC ZLIB::ZLIB OpenSSL::Crypto Threads::Threads)
+add_library(asgend_ui_render STATIC src/ui_render/ui_render.c)
+target_include_directories(asgend_ui_render PUBLIC src/ui_render libtui/src)
+target_link_libraries(asgend_ui_render PUBLIC libtui PkgConfig::JSONC ZLIB::ZLIB OpenSSL::Crypto Threads::Threads)
 target_compile_definitions(asgend_ui_render PRIVATE _GNU_SOURCE)
 target_compile_options(asgend_ui_render PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
 add_executable(test-ui-render tests/test_ui_render.c)
@@ -122,6 +125,8 @@ target_link_libraries(test-ui-render PRIVATE asgend_ui_render)
 target_compile_options(test-ui-render PRIVATE -Wall -Wextra -Wpedantic -Wshadow -UNDEBUG)
 add_test(NAME ui_render_unit COMMAND $<TARGET_FILE:test-ui-render>)
 set_tests_properties(ui_render_unit PROPERTIES TIMEOUT 60)
+add_test(NAME libtui_unit COMMAND $<TARGET_FILE:test-libtui>)
+set_tests_properties(libtui_unit PROPERTIES TIMEOUT 120)
 # Shared execution library: sandbox, checkpoints, rollbacks (spec §13.2).
 add_library(asgend_sandbox STATIC src/sandbox/store.c src/sandbox/exec.c src/sandbox/isolate.c src/sandbox/textdiff.c)
 target_include_directories(asgend_sandbox PUBLIC include)

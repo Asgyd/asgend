@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the bitmap font of the offscreen renderer (src/ui_render/font_data.c).
+"""Generate the bitmap font of the offscreen renderer (libtui/src/font_data.c).
 
 Run once by a developer (needs Pillow and the DejaVu Sans Mono fonts); the
 generated C file is committed, so builds and renders have no font dependency
@@ -72,7 +72,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--regular", default="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
     parser.add_argument("--bold", default="/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf")
-    parser.add_argument("--output", default=str(Path(__file__).resolve().parents[1] / "src" / "ui_render" / "font_data.c"))
+    parser.add_argument("--output", default=str(Path(__file__).resolve().parents[1] / "libtui" / "src" / "font_data.c"))
     args = parser.parse_args()
     regular, bold = glyphs(args.regular), glyphs(args.bold)
     codes = sorted(set(regular) | set(bold))
