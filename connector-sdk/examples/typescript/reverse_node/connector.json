@@ -1,0 +1,9 @@
+{
+  "id": "example.ts-reverse-node",
+  "name": "Reverse node (TypeScript)",
+  "description": "A node whose model answers with the last user message reversed.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "node", "args": ["main.ts"]},
+  "permissions": ["node.provide"]
+}

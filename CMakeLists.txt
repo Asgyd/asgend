@@ -131,6 +131,28 @@ target_compile_options(asgend-cli PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wfo
 add_executable(asgend-mcp asgend-mcp/asgend_mcp.c)
 target_link_libraries(asgend-mcp PRIVATE PkgConfig::JSONC Threads::Threads)
 target_compile_options(asgend-mcp PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
+# Connector SDK for C and its examples. Example Connectors are built next to
+# copies of their manifests in connector-examples/c/<name>/.
+add_library(asgend_connector_client STATIC connector-sdk/c/asgend_connector_client.c)
+target_include_directories(asgend_connector_client PUBLIC connector-sdk/c connector-sdk/include)
+target_link_libraries(asgend_connector_client PUBLIC PkgConfig::JSONC)
+target_compile_options(asgend_connector_client PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
+set(ASGEND_C_EXAMPLES_DIR ${CMAKE_BINARY_DIR}/connector-examples/c)
+foreach(example hello_panel upper_node)
+  add_executable(connector-example-${example} connector-sdk/examples/c/${example}/main.c)
+  target_link_libraries(connector-example-${example} PRIVATE asgend_connector_client)
+  target_compile_options(connector-example-${example} PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+  set_target_properties(connector-example-${example} PROPERTIES OUTPUT_NAME ${example}
+                        RUNTIME_OUTPUT_DIRECTORY ${ASGEND_C_EXAMPLES_DIR}/${example})
+  configure_file(connector-sdk/examples/c/${example}/connector.json ${ASGEND_C_EXAMPLES_DIR}/${example}/connector.json COPYONLY)
+endforeach()
+add_library(connector-example-signature_hook MODULE connector-sdk/examples/c/signature_hook/signature_hook.c)
+target_include_directories(connector-example-signature_hook PRIVATE connector-sdk/include)
+target_link_libraries(connector-example-signature_hook PRIVATE PkgConfig::JSONC)
+target_compile_options(connector-example-signature_hook PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+set_target_properties(connector-example-signature_hook PROPERTIES OUTPUT_NAME signature_hook PREFIX lib
+                      LIBRARY_OUTPUT_DIRECTORY ${ASGEND_C_EXAMPLES_DIR}/signature_hook)
+configure_file(connector-sdk/examples/c/signature_hook/connector.json ${ASGEND_C_EXAMPLES_DIR}/signature_hook/connector.json COPYONLY)
 add_executable(test-asgend-tui tests/test_tui_library.c)
 target_include_directories(test-asgend-tui PRIVATE include)
 target_link_libraries(test-asgend-tui PRIVATE asgend_tui)

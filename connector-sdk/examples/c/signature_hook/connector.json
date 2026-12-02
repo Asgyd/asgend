@@ -1,0 +1,9 @@
+{
+  "id": "example.c-signature-hook",
+  "name": "Signature hook (C library)",
+  "description": "An in-process Connector (C ABI): a post_agent hook that signs agent results.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "library", "library": "libsignature_hook.so"},
+  "permissions": ["hooks.post_agent"]
+}

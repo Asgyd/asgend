@@ -1,0 +1,9 @@
+{
+  "id": "example.c-hello-panel",
+  "name": "Hello panel (C)",
+  "description": "A tab that shows .chello files and a /chello command, written in C with the SDK client library.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "./hello_panel"},
+  "permissions": ["ui.panel", "ui.command", "file.open_handler"]
+}

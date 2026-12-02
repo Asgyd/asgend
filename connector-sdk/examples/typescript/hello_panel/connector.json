@@ -1,0 +1,9 @@
+{
+  "id": "example.ts-hello-panel",
+  "name": "Hello panel (TypeScript)",
+  "description": "A tab that renders .tshello files as HTML, and a /tshello command.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "node", "args": ["main.ts"]},
+  "permissions": ["ui.panel", "ui.command", "file.open_handler"]
+}

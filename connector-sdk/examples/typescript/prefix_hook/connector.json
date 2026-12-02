@@ -1,0 +1,9 @@
+{
+  "id": "example.ts-prefix-hook",
+  "name": "Prefix hook (TypeScript)",
+  "description": "A pre_dispatch hook: subtasks that mention TS_PREFIX get a note for the agent.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "node", "args": ["main.ts"]},
+  "permissions": ["hooks.pre_dispatch"]
+}

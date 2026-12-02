@@ -1,0 +1,6 @@
+{
+  "name": "asgend-connector-sdk",
+  "private": true,
+  "type": "module",
+  "description": "ASGEND Connector SDK: TypeScript library and examples run as ES modules (node main.ts)."
+}

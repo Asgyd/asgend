@@ -1,0 +1,9 @@
+{
+  "id": "example.c-upper-node",
+  "name": "Upper node (C)",
+  "description": "A node whose model answers with the last user message in upper case.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "./upper_node"},
+  "permissions": ["node.provide"]
+}
