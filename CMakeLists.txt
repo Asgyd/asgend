@@ -153,6 +153,26 @@ target_compile_options(connector-example-signature_hook PRIVATE -Wall -Wextra -W
 set_target_properties(connector-example-signature_hook PROPERTIES OUTPUT_NAME signature_hook PREFIX lib
                       LIBRARY_OUTPUT_DIRECTORY ${ASGEND_C_EXAMPLES_DIR}/signature_hook)
 configure_file(connector-sdk/examples/c/signature_hook/connector.json ${ASGEND_C_EXAMPLES_DIR}/signature_hook/connector.json COPYONLY)
+# asgend-connector: new / check / test (mock host). Embeds the SDK files it
+# vendors into new Connectors and the same schemas as the host.
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/generated/connector_sdk_files.h
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${CMAKE_BINARY_DIR}/generated/connector_sdk_files.h
+            "-DNAMES=SDK_PYTHON|SDK_TYPESCRIPT|SDK_C_SOURCE|SDK_C_HEADER"
+            "-DFILES=${CMAKE_SOURCE_DIR}/connector-sdk/python/asgend_connector.py|${CMAKE_SOURCE_DIR}/connector-sdk/typescript/asgend_connector.ts|${CMAKE_SOURCE_DIR}/connector-sdk/c/asgend_connector_client.c|${CMAKE_SOURCE_DIR}/connector-sdk/c/asgend_connector_client.h"
+            -P ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/connector-sdk/python/asgend_connector.py ${CMAKE_SOURCE_DIR}/connector-sdk/typescript/asgend_connector.ts
+            ${CMAKE_SOURCE_DIR}/connector-sdk/c/asgend_connector_client.c ${CMAKE_SOURCE_DIR}/connector-sdk/c/asgend_connector_client.h
+            ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    COMMENT "Embedding Connector SDK files" VERBATIM)
+add_custom_target(asgend-connector-sdk-files DEPENDS ${CMAKE_BINARY_DIR}/generated/connector_sdk_files.h)
+add_executable(asgend-connector connector-sdk/cli/asgend_connector_cli.c src/toml.c)
+target_include_directories(asgend-connector PRIVATE include connector-sdk/include ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(asgend-connector asgend-connector-embeds asgend-connector-sdk-files)
+target_link_libraries(asgend-connector PRIVATE asgend_schema OpenSSL::Crypto ${CMAKE_DL_LIBS})
+target_compile_definitions(asgend-connector PRIVATE _GNU_SOURCE)
+target_compile_options(asgend-connector PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
+install(TARGETS asgend-connector RUNTIME DESTINATION bin)
 add_executable(test-asgend-tui tests/test_tui_library.c)
 target_include_directories(test-asgend-tui PRIVATE include)
 target_link_libraries(test-asgend-tui PRIVATE asgend_tui)
@@ -337,6 +357,12 @@ add_test(NAME mcp_conformance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/
 set_tests_properties(mcp_conformance PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 add_test(NAME asgend_mcp_conformance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_asgend_mcp.py $<TARGET_FILE:agent-orchestrator> $<TARGET_FILE:asgend-mcp> ${CMAKE_SOURCE_DIR})
 set_tests_properties(asgend_mcp_conformance PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+add_test(NAME connector_runtime_acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_connectors.py $<TARGET_FILE:agent-orchestrator> $<TARGET_FILE:asgend-cli> ${CMAKE_SOURCE_DIR})
+set_tests_properties(connector_runtime_acceptance PROPERTIES TIMEOUT 300)
+add_test(NAME connector_sdk_examples COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_connector_sdk_examples.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set_tests_properties(connector_sdk_examples PROPERTIES TIMEOUT 300)
+add_test(NAME connector_tool COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_connector_tool.py ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set_tests_properties(connector_tool PROPERTIES TIMEOUT 600)
 add_test(NAME mcp_oauth COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_mcp_oauth.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(mcp_oauth PROPERTIES TIMEOUT 120)
 add_test(NAME memory_eviction_e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_eviction.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})

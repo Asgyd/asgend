@@ -46,24 +46,30 @@ class ConnectorError(Exception):
 
 
 class _StdioStream:
-    """stdin/stdout as one line-oriented connection."""
+    """stdin/stdout as one line-oriented connection (raw file descriptors:
+    no buffered-reader lock is held by the reader thread at exit)."""
 
     def __init__(self) -> None:
-        self._in = sys.stdin.buffer
-        self._out = sys.stdout.buffer
+        self._pending = b""
 
     def readline(self) -> bytes:
-        return self._in.readline()
+        while b"\n" not in self._pending:
+            chunk = os.read(0, 65536)
+            if not chunk:
+                line, self._pending = self._pending, b""
+                return line
+            self._pending += chunk
+        line, _, self._pending = self._pending.partition(b"\n")
+        return line + b"\n"
 
     def write(self, data: bytes) -> None:
-        self._out.write(data)
-        self._out.flush()
+        view = memoryview(data)
+        while view:
+            written = os.write(1, view)
+            view = view[written:]
 
     def close(self) -> None:
-        try:
-            self._out.close()
-        except OSError:
-            pass
+        pass
 
 
 class _SocketStream:
