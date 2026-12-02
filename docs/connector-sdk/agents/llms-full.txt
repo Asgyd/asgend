@@ -826,6 +826,7 @@ Messages: JSON-RPC 2.0, one JSON object per line, UTF-8. Requests carry an `id` 
 | `ui.panel` | Register tabs of the right-hand panel (ui.panel.register, ui.panel.update, ui.panel.unregister). |
 | `ui.command` | Register slash commands (ui.command.register). |
 | `ui.status` | Set status-bar items (ui.status.set). |
+| `ui.surface` | Answer ui.surface.describe and ui.surface.capture for your panels, so they can be rendered and captured offscreen (asgend-mcp-ui). |
 | `file.open_handler` | Open files of given extensions or MIME types in a panel (file.open_handler.register). |
 | `hooks.pre_classify` | Hook before task classification: rewrite or block the task. |
 | `hooks.post_classify` | Hook after classification: override class, type or tier. |
@@ -855,7 +856,7 @@ Messages: JSON-RPC 2.0, one JSON object per line, UTF-8. Requests carry an `id` 
 | `config.read` | Read the configuration: config.get. |
 | `config.write` | Change the configuration: config.save, config.update_settings. |
 | `mcp.control` | MCP authorization and forms: mcp.authorize, mcp.elicitations, mcp.elicitation.respond. |
-| `ui.client` | Act as a user interface: list panels, commands and status items, open files in handlers, run slash commands (ui.panels.list, ui.commands.list, ui.status.list, ui.file.open, ui.command.execute). |
+| `ui.client` | Act as a user interface: list panels, commands and status items, open files in handlers, run slash commands, get offscreen descriptions or snapshots of panels (ui.panels.list, ui.commands.list, ui.status.list, ui.file.open, ui.command.execute, ui.surface.get). |
 
 ## Methods the Connector calls
 
@@ -1288,6 +1289,53 @@ A task matching your sink finished.
 **Result**
 
 _none_
+
+### `ui.surface.describe`
+
+Permission: `ui.surface`
+
+Describe how a panel looks without a client: the host renders the description offscreen (asgend-mcp-ui). Needed for url panels; for text and html panels it lets you show state that is not in the panel yet.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `panel_id` | string | yes |  |
+| `width` | integer |  | Viewport width in pixels. |
+| `height` | integer |  |  |
+| `theme` | `"dark"` \\| `"light"` |  |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `kind` | `"text"` \\| `"html"` | yes |  |
+| `title` | string |  | max length 60 |
+| `text` | string |  | max length 200000 |
+| `html` | string |  | max length 200000 |
+
+### `ui.surface.capture`
+
+Permission: `ui.surface`
+
+Return your own image of a panel (for example a headless browser screenshot of a url panel). The host prefers it to rendering ui.surface.describe.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `panel_id` | string | yes |  |
+| `width` | integer | yes |  |
+| `height` | integer | yes |  |
+| `theme` | `"dark"` \\| `"light"` |  |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `mime_type` | `"image/png"` | yes |  |
+| `data` | string | yes | Base64 of the image. max length 8000000 |
+| `tree` | object |  | Optional semantic tree: {nodes: [{role, text, x, y, w, h}]} in pixels. |
 
 ### `connector.ping`
 

@@ -49,7 +49,7 @@
 /* ---------- permissions ---------- */
 
 static const char *const PERMISSIONS[] = {
-    "ui.panel", "ui.command", "ui.status", "file.open_handler",
+    "ui.panel", "ui.command", "ui.status", "ui.surface", "file.open_handler",
     "hooks.pre_classify", "hooks.post_classify", "hooks.pre_select", "hooks.post_select",
     "hooks.pre_dispatch", "hooks.post_agent", "hooks.on_error", "hooks.on_complete", "orchestrator.block",
     "node.provide", "capability.provide", "knowledge.provide", "skills.provide", "source.register", "sink.register",
@@ -94,7 +94,7 @@ static const struct { const char *method; const char *op; const char *permission
     {"mcp.elicitation.respond", "mcp_elicitation_respond", "mcp.control"},
     {"ui.panels.list", "ui_panels", "ui.client"}, {"ui.commands.list", "ui_commands", "ui.client"},
     {"ui.status.list", "ui_status_items", "ui.client"}, {"ui.file.open", "ui_file_open", "ui.client"},
-    {"ui.command.execute", "ui_command_execute", "ui.client"},
+    {"ui.command.execute", "ui_command_execute", "ui.client"}, {"ui.surface.get", "ui_surface", "ui.client"},
 };
 #define DAEMON_METHOD_COUNT (sizeof(DAEMON_METHODS) / sizeof(DAEMON_METHODS[0]))
 
@@ -1466,6 +1466,44 @@ json_object *connectors_handle_op(Runtime *rt, const char *op, json_object *requ
         pthread_mutex_unlock(&reg.mutex);
         json_object_put(result);
         return out ? out : reply(false, "the panel disappeared");
+    }
+    if (!strcmp(op, "ui_surface")) {
+        /* Offscreen description or snapshot of a panel from its Connector. */
+        const char *panel_id = get_str(request, "panel_id"), *mode = get_str(request, "mode");
+        if (!panel_id || !strchr(panel_id, '/')) return reply(false, "panel_id <connector>/<panel> is required");
+        if (!mode) mode = "describe";
+        if (strcmp(mode, "describe") != 0 && strcmp(mode, "capture") != 0) return reply(false, "mode is describe or capture");
+        char connector_id[ID_LEN];
+        const char *slash = strchr(panel_id, '/');
+        (void)snprintf(connector_id, sizeof(connector_id), "%.*s", (int)(slash - panel_id), panel_id);
+        pthread_mutex_lock(&reg.mutex);
+        int owner = find_connector_locked(connector_id);
+        bool exists = owner >= 0 && find_panel_locked(owner, slash + 1) != NULL;
+        bool supports = owner >= 0 && has_permission_locked(owner, "ui.surface");
+        pthread_mutex_unlock(&reg.mutex);
+        if (!exists) return reply(false, "no such panel");
+        if (!supports) return reply(false, "the Connector does not provide ui.surface");
+        ConnectorSession *s = session_of(owner);
+        if (!s) return reply(false, "the Connector is not connected");
+        json_object *params = json_object_new_object();
+        json_object_object_add(params, "panel_id", jstr(slash + 1));
+        json_object *v = NULL;
+        int width = json_object_object_get_ex(request, "width", &v) ? json_object_get_int(v) : 800;
+        int height = json_object_object_get_ex(request, "height", &v) ? json_object_get_int(v) : 600;
+        if (width < 64 || width > 4096 || height < 64 || height > 4096) { json_object_put(params); session_unref(s); return reply(false, "width and height must be 64..4096"); }
+        json_object_object_add(params, "width", json_object_new_int(width));
+        json_object_object_add(params, "height", json_object_new_int(height));
+        const char *theme = get_str(request, "theme");
+        json_object_object_add(params, "theme", jstr(theme && !strcmp(theme, "light") ? "light" : "dark"));
+        char err[300] = "";
+        json_object *result = session_request(s, !strcmp(mode, "capture") ? "ui.surface.capture" : "ui.surface.describe", params, 15000, err, sizeof(err));
+        json_object_put(params);
+        session_unref(s);
+        if (!result) return reply(false, err);
+        json_object *out = reply(true, NULL);
+        json_object_object_add(out, !strcmp(mode, "capture") ? "capture" : "description", result);
+        audit(connector_id, "surface", mode, panel_id);
+        return out;
     }
     if (!strcmp(op, "ui_command_execute")) {
         const char *command = get_str(request, "command"), *args = get_str(request, "args");

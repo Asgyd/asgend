@@ -2034,7 +2034,7 @@ static const char *const RPC_METHODS[][2] = {
     {"mcp.authorize", "mcp_authorize"}, {"mcp.elicitations", "mcp_elicitations"},
     {"connector.list", "connector_list"}, {"connector.approve", "connector_approve"}, {"connector.revoke", "connector_revoke"},
     {"connector.reload", "connector_reload"}, {"ui.panels.list", "ui_panels"}, {"ui.commands.list", "ui_commands"},
-    {"ui.status.list", "ui_status_items"}, {"ui.file.open", "ui_file_open"}, {"ui.command.execute", "ui_command_execute"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
+    {"ui.status.list", "ui_status_items"}, {"ui.file.open", "ui_file_open"}, {"ui.command.execute", "ui_command_execute"}, {"ui.surface.get", "ui_surface"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
 
 };
 

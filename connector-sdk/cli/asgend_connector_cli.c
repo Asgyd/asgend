@@ -713,6 +713,27 @@ static void exercise(Mock *m, Report *r, const char *dir) {
         report_check(r, name, answer != NULL, answer ? "" : why);
         json_object_put(answer);
     }
+    if (permission_requested(m->manifest, "ui.surface")) {
+        json_object *panels = json_object_object_get(m->registered, "ui.panel.register");
+        for (size_t i = 0; i < alen(panels); ++i) {
+            const char *panel = get_str(json_object_array_get_idx(panels, i), "panel_id");
+            const char *methods[] = {"ui.surface.describe", "ui.surface.capture"};
+            for (int k = 0; k < 2; ++k) {
+                json_object *params = json_object_new_object();
+                json_object_object_add(params, "panel_id", json_object_new_string(panel));
+                json_object_object_add(params, "width", json_object_new_int(800));
+                json_object_object_add(params, "height", json_object_new_int(600));
+                json_object_object_add(params, "theme", json_object_new_string("dark"));
+                json_object *answer = mock_request(m, methods[k], params, 10000, why, sizeof(why));
+                char name[120];
+                (void)snprintf(name, sizeof(name), "%s %s", methods[k], panel);
+                /* capture is optional: a Connector may leave it to the host's renderer */
+                bool optional_missing = !answer && k == 1 && strstr(why, "no handler");
+                report_check(r, name, answer != NULL || optional_missing, answer ? "" : optional_missing ? "not provided (optional)" : why);
+                json_object_put(answer);
+            }
+        }
+    }
     json_object *sinks = json_object_object_get(m->registered, "sink.register");
     for (size_t i = 0; i < alen(sinks); ++i) {
         json_object *params = json_object_new_object();
@@ -729,7 +750,76 @@ static void exercise(Mock *m, Report *r, const char *dir) {
     (void)dir;
 }
 
+/* The panels a Connector shows after start (and after opening a file):
+   registrations with their updates applied, plus offscreen descriptions. */
+static json_object *collect_panels(Mock *m, const char *open_file) {
+    char why[400];
+    json_object *registered = json_object_object_get(m->registered, "ui.panel.register");
+    json_object *panels = json_object_new_array();
+    for (size_t i = 0; i < alen(registered); ++i) {
+        json_object *copy = NULL;
+        (void)json_object_deep_copy(json_object_array_get_idx(registered, i), &copy, NULL);
+        json_object_array_add(panels, copy);
+    }
+    json_object *handlers = json_object_object_get(m->registered, "file.open_handler.register");
+    const char *ext = open_file ? strrchr(open_file, '.') : NULL;
+    for (size_t i = 0; open_file && ext && i < alen(handlers); ++i) {
+        json_object *h = json_object_array_get_idx(handlers, i), *exts = json_object_object_get(h, "extensions");
+        bool match = false;
+        for (size_t k = 0; k < alen(exts) && !match; ++k) match = !strcasecmp(json_object_get_string(json_object_array_get_idx(exts, k)), ext);
+        if (!match) continue;
+        json_object *params = json_object_new_object();
+        json_object_object_add(params, "handler_id", json_object_new_string(get_str(h, "handler_id")));
+        json_object_object_add(params, "panel_id", json_object_new_string(get_str(h, "panel_id")));
+        json_object_object_add(params, "path", json_object_new_string(open_file));
+        json_object *answer = mock_request(m, "file.open", params, 10000, why, sizeof(why));
+        report_check(m->report, "file.open", answer != NULL, answer ? "" : why);
+        if (answer) {
+            json_object *update = json_object_new_object();
+            json_object_object_add(update, "panel_id", json_object_new_string(get_str(h, "panel_id")));
+            json_object_object_foreach(answer, key, value) json_object_object_add(update, key, json_object_get(value));
+            json_object *updates = json_object_object_get(m->registered, "ui.panel.update");
+            if (!updates) { updates = json_object_new_array(); json_object_object_add(m->registered, "ui.panel.update", updates); }
+            json_object_array_add(updates, update);
+        }
+        json_object_put(answer);
+        break;
+    }
+    json_object *updates = json_object_object_get(m->registered, "ui.panel.update");
+    for (size_t u = 0; u < alen(updates); ++u) {
+        json_object *update = json_object_array_get_idx(updates, u);
+        for (size_t i = 0; i < alen(panels); ++i) {
+            json_object *panel = json_object_array_get_idx(panels, i);
+            if (strcmp(get_str(panel, "panel_id"), get_str(update, "panel_id")) != 0) continue;
+            bool content = get_str(update, "text") || get_str(update, "html") || get_str(update, "url");
+            if (content) { json_object_object_del(panel, "text"); json_object_object_del(panel, "html"); json_object_object_del(panel, "url"); }
+            json_object_object_foreach(update, key, value) if (strcmp(key, "panel_id") != 0) json_object_object_add(panel, key, json_object_get(value));
+            if (get_str(update, "html")) json_object_object_add(panel, "kind", json_object_new_string("html"));
+            else if (get_str(update, "text")) json_object_object_add(panel, "kind", json_object_new_string("text"));
+            else if (get_str(update, "url")) json_object_object_add(panel, "kind", json_object_new_string("url"));
+        }
+    }
+    for (size_t i = 0; permission_requested(m->manifest, "ui.surface") && i < alen(panels); ++i) {
+        json_object *panel = json_object_array_get_idx(panels, i);
+        json_object *params = json_object_new_object();
+        json_object_object_add(params, "panel_id", json_object_new_string(get_str(panel, "panel_id")));
+        json_object_object_add(params, "width", json_object_new_int(800));
+        json_object_object_add(params, "height", json_object_new_int(600));
+        json_object *answer = mock_request(m, "ui.surface.describe", params, 10000, why, sizeof(why));
+        if (answer) json_object_object_add(panel, "description", answer);
+    }
+    return panels;
+}
+
+static int do_test_or_panels(const char *dir, Report *r, int timeout_s, const char *command_override, char *id_out, size_t id_cap,
+                             const char *open_file, json_object **panels_out);
+
 static int do_test(const char *dir, Report *r, int timeout_s, const char *command_override, char *id_out, size_t id_cap) {
+    return do_test_or_panels(dir, r, timeout_s, command_override, id_out, id_cap, NULL, NULL);
+}
+
+static int do_test_or_panels(const char *dir, Report *r, int timeout_s, const char *command_override, char *id_out, size_t id_cap,
+                             const char *open_file, json_object **panels_out) {
     json_object *manifest = do_check(dir, r);
     if (!manifest || alen(r->errors)) { json_object_put(manifest); return -1; }
     Mock m = {.manifest = manifest, .registered = json_object_new_object(), .report = r, .fd = -1};
@@ -794,7 +884,14 @@ static int do_test(const char *dir, Report *r, int timeout_s, const char *comman
         bool alive = mock_settle(&m, 800, hard);
         report_check(r, "start and register", alive && m.hello, !m.hello ? "no connector.hello" : alive ? "" : "the Connector exited");
     }
-    if (m.hello) exercise(&m, r, dir);
+    if (m.hello && panels_out) {
+        *panels_out = collect_panels(&m, open_file);
+        json_object *status = json_object_object_get(m.registered, "ui.status.set");
+        json_object *out = json_object_new_object();
+        json_object_object_add(out, "panels", *panels_out);
+        json_object_object_add(out, "status_items", status ? json_object_get(status) : json_object_new_array());
+        *panels_out = out;
+    } else if (m.hello) exercise(&m, r, dir);
     char why[400];
     json_object *bye = mock_request(&m, "connector.shutdown", json_object_new_object(), 3000, why, sizeof(why));
     report_check(r, "connector.shutdown", bye != NULL, bye ? "" : why);
@@ -966,7 +1063,8 @@ static int do_new(const char *dir, const char *id, const char *lang, const char 
 static int usage(void) {
     fputs("usage: asgend-connector new <dir> --id vendor.name [--lang python|typescript|c] [--kind panel|hook|node|capability]\n"
           "       asgend-connector check <dir> [--json]\n"
-          "       asgend-connector test <dir> [--json] [--timeout SECONDS] [--command \"shell command\"]\n", stderr);
+          "       asgend-connector test <dir> [--json] [--timeout SECONDS] [--command \"shell command\"]\n"
+          "       asgend-connector panels <dir> [--open FILE] [--command \"shell command\"]   (JSON of the Connector's panels)\n", stderr);
     return 2;
 }
 
@@ -981,7 +1079,7 @@ int main(int argc, char **argv) {
     }
     const char *command = argv[1], *dir = argv[2];
     bool as_json = false;
-    const char *id = NULL, *lang = "python", *kind = "panel", *override = NULL;
+    const char *id = NULL, *lang = "python", *kind = "panel", *override = NULL, *open_file = NULL;
     int timeout = 30;
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--json")) as_json = true;
@@ -990,6 +1088,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--kind") && i + 1 < argc) kind = argv[++i];
         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--command") && i + 1 < argc) override = argv[++i];
+        else if (!strcmp(argv[i], "--open") && i + 1 < argc) open_file = argv[++i];
         else return usage();
     }
     int rc;
@@ -1014,6 +1113,24 @@ int main(int argc, char **argv) {
             (void)do_test(dir, &report, timeout > 0 ? timeout : 30, override, connector_id, sizeof(connector_id));
         }
         rc = report_print(&report, command, connector_id, as_json);
+        json_object_put(report.errors);
+        json_object_put(report.warnings);
+        json_object_put(report.checks);
+    } else if (!strcmp(command, "panels")) {
+        /* JSON of the panels a Connector shows (asgend-mcp-ui renders them offscreen). */
+        Report report = {json_object_new_array(), json_object_new_array(), json_object_new_array()};
+        char connector_id[80] = "";
+        json_object *panels = NULL;
+        (void)do_test_or_panels(dir, &report, timeout > 0 ? timeout : 30, override, connector_id, sizeof(connector_id), open_file, &panels);
+        json_object *out = panels ? panels : json_object_new_object();
+        bool ok = alen(report.errors) == 0 && panels;
+        json_object_object_add(out, "ok", json_object_new_boolean(ok));
+        json_object_object_add(out, "connector", json_object_new_string(connector_id));
+        json_object_object_add(out, "errors", json_object_get(report.errors));
+        json_object_object_add(out, "checks", json_object_get(report.checks));
+        puts(json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE));
+        json_object_put(out);
+        rc = ok ? 0 : 1;
         json_object_put(report.errors);
         json_object_put(report.warnings);
         json_object_put(report.checks);

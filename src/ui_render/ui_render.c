@@ -1167,3 +1167,77 @@ void ui_image_hash(const UiImage *img, char out[65]) {
     for (unsigned i = 0; i < 32; ++i) (void)snprintf(out + i * 2, 3, "%02x", digest[i]);
     out[64] = '\0';
 }
+
+/* ---------- PNG decoding ---------- */
+
+static uint32_t get32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+static int paeth(int a, int b, int c) {
+    int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+static void set_err(char *err, size_t size, const char *message) { if (err && size) (void)snprintf(err, size, "%s", message); }
+
+UiImage *ui_png_decode(const unsigned char *data, size_t length, char *err, size_t err_size) {
+    if (length < 33 || memcmp(data, "\x89PNG\r\n\x1a\n", 8) != 0) { set_err(err, err_size, "not a PNG image"); return NULL; }
+    uint32_t width = 0, height = 0;
+    int depth = 0, color = -1, interlace = 0;
+    Buf z = {0};
+    for (size_t pos = 8; pos + 12 <= length;) {
+        uint32_t len = get32(data + pos);
+        if (len > length - pos - 12) { free(z.data); set_err(err, err_size, "truncated PNG"); return NULL; }
+        const unsigned char *type = data + pos + 4, *body = data + pos + 8;
+        if (!memcmp(type, "IHDR", 4) && len >= 13) {
+            width = get32(body); height = get32(body + 4); depth = body[8]; color = body[9]; interlace = body[12];
+        } else if (!memcmp(type, "IDAT", 4)) buf_add(&z, (const char *)body, len);
+        else if (!memcmp(type, "IEND", 4)) break;
+        pos += 12 + len;
+    }
+    int channels = color == 0 ? 1 : color == 2 ? 3 : color == 4 ? 2 : color == 6 ? 4 : 0;
+    if (!width || !height || depth != 8 || !channels || interlace || (uint64_t)width * height > 64ull * 1024 * 1024 || !z.data) {
+        free(z.data);
+        set_err(err, err_size, "unsupported PNG (8-bit gray/RGB/RGBA, not interlaced, at most 64 megapixels)");
+        return NULL;
+    }
+    size_t stride = (size_t)width * channels;
+    uLongf raw_len = (uLongf)((stride + 1) * height);
+    unsigned char *raw = malloc(raw_len);
+    if (!raw || uncompress(raw, &raw_len, (const Bytef *)z.data, (uLong)z.length) != Z_OK || raw_len != (stride + 1) * height) {
+        free(raw); free(z.data);
+        set_err(err, err_size, "corrupt PNG data");
+        return NULL;
+    }
+    free(z.data);
+    UiImage *img = calloc(1, sizeof(*img));
+    if (!img || !(img->rgb = malloc((size_t)width * height * 3))) { free(img); free(raw); set_err(err, err_size, "out of memory"); return NULL; }
+    img->width = (int)width;
+    img->height = (int)height;
+    unsigned char *prev = NULL;
+    for (uint32_t y = 0; y < height; ++y) {
+        unsigned char *row = raw + (stride + 1) * y, filter = row[0], *cur = row + 1;
+        for (size_t i = 0; i < stride; ++i) {
+            int a = i >= (size_t)channels ? cur[i - channels] : 0, b = prev ? prev[i] : 0, c = prev && i >= (size_t)channels ? prev[i - channels] : 0;
+            int add = filter == 1 ? a : filter == 2 ? b : filter == 3 ? (a + b) / 2 : filter == 4 ? paeth(a, b, c) : 0;
+            cur[i] = (unsigned char)(cur[i] + add);
+        }
+        for (uint32_t x = 0; x < width; ++x) {
+            const unsigned char *px = cur + (size_t)x * channels;
+            uint8_t *o = img->rgb + ((size_t)y * width + x) * 3;
+            if (channels <= 2) { o[0] = o[1] = o[2] = channels == 2 ? (uint8_t)(px[0] * px[1] / 255) : px[0]; }
+            else if (channels == 3) { o[0] = px[0]; o[1] = px[1]; o[2] = px[2]; }
+            else { for (int k = 0; k < 3; ++k) o[k] = (uint8_t)(px[k] * px[3] / 255); }
+        }
+        prev = cur;
+    }
+    free(raw);
+    return img;
+}
+
+void ui_image_fill(UiImage *img, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    for (int yy = y < 0 ? 0 : y; yy < y + h && yy < img->height; ++yy)
+        for (int xx = x < 0 ? 0 : x; xx < x + w && xx < img->width; ++xx) {
+            uint8_t *p = img->rgb + ((size_t)yy * img->width + xx) * 3;
+            p[0] = r; p[1] = g; p[2] = b;
+        }
+}

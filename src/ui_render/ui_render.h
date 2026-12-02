@@ -83,6 +83,11 @@ UiImage *ui_image_diff(const UiImage *a, const UiImage *b, UiDiff *out);
 void ui_image_free(UiImage *image);
 /* PNG (RGB8). Returns malloc'd bytes. */
 unsigned char *ui_png_encode(const UiImage *image, size_t *length);
+/* PNG decoder for 8-bit gray, RGB, gray+alpha and RGBA, not interlaced
+   (alpha is composited over black). NULL with err on anything else. */
+UiImage *ui_png_decode(const unsigned char *data, size_t length, char *err, size_t err_size);
+/* Fill a rectangle (masking a secret in a foreign image). */
+void ui_image_fill(UiImage *image, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b);
 /* SHA-256 hex of the pixels (golden tests). */
 void ui_image_hash(const UiImage *image, char out[65]);
 int ui_cell_width(void);

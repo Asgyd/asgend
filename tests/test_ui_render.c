@@ -75,6 +75,12 @@ static void png_round_trip(const UiImage *img) {
     }
     free(raw);
     free(z);
+    char err[128] = "";
+    UiImage *decoded = ui_png_decode(png, n, err, sizeof(err));
+    assert(decoded && decoded->width == img->width && decoded->height == img->height);
+    assert(!memcmp(decoded->rgb, img->rgb, (size_t)img->width * img->height * 3));
+    ui_image_free(decoded);
+    assert(!ui_png_decode((const unsigned char *)"not a png at all, really not one", 33, err, sizeof(err)) && strstr(err, "PNG"));
     free(png);
 }
 

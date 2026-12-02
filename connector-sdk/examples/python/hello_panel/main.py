@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Hello panel: a tab, a file handler for .hello files, a /hello command, a status item."""
+import html
 import sys
 from pathlib import Path
 
@@ -12,7 +13,18 @@ conn = Connector("example.hello-panel")
 @conn.on("file.open")
 def open_file(params):
     text = Path(params["path"]).read_text(encoding="utf-8", errors="replace")
-    return {"title": Path(params["path"]).name, "text": f"Hello file:\n{text}"}
+    state.update(title=Path(params["path"]).name, text=f"Hello file:\n{text}")
+    return {"title": state["title"], "text": state["text"]}
+
+
+state = {"text": "Open a .hello file.", "title": "Hello"}
+
+
+@conn.on("ui.surface.describe")
+def describe(params):
+    # What the tab shows, for offscreen rendering (asgend-mcp-ui) without a client.
+    return {"kind": "html", "title": state["title"],
+            "html": f"<h2>{html.escape(state['title'])}</h2><pre>{html.escape(state['text'])}</pre><p>Rendered offscreen.</p>"}
 
 
 @conn.on("ui.command.run")

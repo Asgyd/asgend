@@ -26,7 +26,7 @@
 | `task.cancel` | `cancel` | `mcp.status` | `mcp_status` |
 | `mcp.elicitations` | `mcp_elicitations` | `mcp.elicitation.respond` | `mcp_elicitation_respond` |
 | `connector.list` | `connector_list` | `connector.approve` / `connector.revoke` / `connector.reload` | `connector_*` |
-| `ui.panels.list` / `ui.commands.list` / `ui.status.list` | `ui_panels` / `ui_commands` / `ui_status_items` | `ui.file.open` / `ui.command.execute` | `ui_file_open` / `ui_command_execute` |
+| `ui.panels.list` / `ui.commands.list` / `ui.status.list` | `ui_panels` / `ui_commands` / `ui_status_items` | `ui.file.open` / `ui.command.execute` / `ui.surface.get` | `ui_file_open` / `ui_command_execute` / `ui_surface` |
 | `mcp.authorize` | `mcp_authorize` | | |
 | `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
 | `queue.dead_letters` | `dead_letters` | `asgend.dispatch` | `dispatch` |
@@ -113,6 +113,7 @@ ui_commands
 ui_file_open
 ui_panels
 ui_status_items
+ui_surface
 workspace_list
 workspace_read
 workspace_read_bytes
@@ -150,6 +151,7 @@ workspace_write
 | `ui_status_items` | none | `items` array: `item_id`, `text`, `tone` |
 | `ui_file_open` | absolute `path`; optional `mime_type`, `task_id` | `panel` (after the Connector's `file.open` answer) |
 | `ui_command_execute` | `command`; optional `args`, `session_id` | `text` |
+| `ui_surface` | `panel_id` (`<connector>/<panel>`); optional `mode` (`describe` default, `capture`), `width`, `height` (64..4096), `theme` (`dark`, `light`); the Connector needs `ui.surface` | `description` (`kind`, `text`/`html`, `title`) or `capture` (`mime_type`, base64 `data`, optional `tree`) |
 | `mcp_elicitations` | none; optional `task_id` | `elicitations` array: `elicitation_id`, `task_id`, `server`, `message`, `requestedSchema` |
 | `mcp_elicitation_respond` | `elicitation_id`, `action` (`accept`, `decline`, `cancel`); `content` object for accept | none |
 | `model_disable` | non-empty `model_id`; optional `kind` is `llm` or `decision` | `model_status` on success |
