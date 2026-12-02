@@ -651,7 +651,7 @@ static json_object *fn_capture(json_object *args, bool sequence) {
 static json_object *fn_diff(json_object *args) {
     const char *before = get_str(args, "before"), *after = get_str(args, "after");
     if (!before || !after) return error_result("before (a snapshot_id) and after (a snapshot_id or a surface_id) are required");
-    char why[400] = "", owner_a[96], owner_b[96];
+    char why[400] = "", owner_a[96], owner_b[96], after_id[24];
     UiImage *a = NULL, *b = NULL;
     char *text_a = NULL, *text_b = NULL;
     UiScreen *sa = NULL, *sb = NULL;
@@ -665,9 +665,10 @@ static json_object *fn_diff(json_object *args) {
         json_object *captured = fn_capture(capture_args, false);
         json_object_put(capture_args);
         if (json_object_get_boolean(json_object_object_get(captured, "isError"))) { ui_image_free(a); free(text_a); free(sa ? sa->cells : NULL); free(sa); return captured; }
-        after = get_str(json_object_object_get(captured, "structuredContent"), "snapshot_id");
-        char after_id[24];
-        (void)snprintf(after_id, sizeof(after_id), "%s", after);
+        /* copy the id out before `captured` (which owns the string) is freed */
+        const char *captured_id = get_str(json_object_object_get(captured, "structuredContent"), "snapshot_id");
+        (void)snprintf(after_id, sizeof(after_id), "%s", captured_id ? captured_id : "");
+        after = after_id;
         json_object_put(captured);
         if (!snapshot_get(after_id, &b, &text_b, &sb, owner_b, sizeof(owner_b))) { ui_image_free(a); free(text_a); return error_result("capture failed"); }
     } else if (!snapshot_get(after, &b, &text_b, &sb, owner_b, sizeof(owner_b))) {
@@ -827,8 +828,9 @@ static json_object *fn_headless(json_object *args) {
     if (!doc) return error_result(why);
     const char *connector = get_str(doc, "connector");
     if (!allowed(connector)) {
-        json_object_put(doc);
+        /* format first: `connector` points into `doc` */
         (void)snprintf(why, sizeof(why), "Connector %s is not allowed: start asgend-mcp-ui with --allow %s", connector ? connector : "?", connector ? connector : "<id>");
+        json_object_put(doc);
         return error_result(why);
     }
     json_object *panels = json_object_object_get(doc, "panels");

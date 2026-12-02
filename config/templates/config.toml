@@ -36,7 +36,11 @@ enabled = false                 # loopback web UI
 port = 8766
 auth_token = ""                 # separate admin secret: `openssl rand -hex 32`
 directory = "ui"
-mode = "normal"                 # "normal" | "debug" (orchestrator events visible)
+mode = "normal"                 # "normal" | "debug" (orchestrator events visible; /debug toggles in the CLI)
+renderer = "auto"               # CLI TUI: "auto" | "gpu" | "term-gfx" | "term" (spec §14.4, docs/LIBTUI.md)
+gui_preferred = false           # auto picks a GPU window even when a terminal is attached
+font = ""                       # GPU renderer font family (fontconfig); "" = monospace, embedded fallback
+font_size = 13.0                # points; scaled by the window's DPI
 
 [orchestrator]                  # classification and flexible-agent profile (spec §4)
 selection_retries = 2           # extra decision-model attempts after an invalid JSON answer

@@ -326,7 +326,10 @@ static void *cli_tui_plan_watch_main(void *opaque) {
         bool changed = json_object_get_boolean(obj_get(reply, "changed"));
         bool stopping = json_object_get_boolean(obj_get(reply, "stopping"));
         json_object_put(reply);
-        if (changed) atomic_store_explicit(&cli_tui_plan_refresh_pending, true, memory_order_release);
+        if (changed) {
+            atomic_store_explicit(&cli_tui_plan_refresh_pending, true, memory_order_release);
+            asgend_tui_wake(&cli_tui);
+        }
         if (stopping) break;
     }
     cli_rpc_quiet = false;
@@ -401,6 +404,7 @@ static void cli_tui_watch_queue_event(CliTuiTaskWatch *watch, json_object *event
     watch->events[at] = json_object_get(event);
     ++watch->event_count;
     pthread_mutex_unlock(&watch->mutex);
+    asgend_tui_wake(&cli_tui);
 }
 
 static void cli_tui_watch_publish_status(CliTuiTaskWatch *watch, json_object *status) {
@@ -417,6 +421,7 @@ static void cli_tui_watch_publish_status(CliTuiTaskWatch *watch, json_object *st
         watch->result = strcmp(state, "failed") == 0 ? 1 : 0;
     }
     pthread_mutex_unlock(&watch->mutex);
+    asgend_tui_wake(&cli_tui);
 }
 
 static bool cli_tui_status_is_terminal(const char *state) {
@@ -431,6 +436,7 @@ static void cli_tui_watch_mark_finished(CliTuiTaskWatch *watch) {
     pthread_mutex_lock(&watch->mutex);
     watch->finished = true;
     pthread_mutex_unlock(&watch->mutex);
+    asgend_tui_wake(&cli_tui);
 }
 
 static void *cli_tui_task_watch_main(void *opaque) {
@@ -2479,6 +2485,15 @@ static void cli_tui_begin_input(const char *action, const char *prompt) {
 static bool cli_tui_finish_input(const Client *client, const char *action, const char *value,
                                  char *next_task_id, size_t next_task_id_size) {
     if (!value || !*value) return false;
+    if (strcmp(action, "task") == 0 && (strcmp(value, "/debug") == 0 || strncmp(value, "/debug ", 7) == 0)) {
+        const char *arg = value + 6;
+        while (*arg && cli_tui_is_space(*arg)) ++arg;
+        bool on = !strcmp(arg, "on") ? true : !strcmp(arg, "off") ? false : !cli_tui.debug_mode;
+        asgend_tui_set_debug(&cli_tui, on);
+        asgend_tui_set_task(&cli_tui, cli_tui.task_id,
+                            on ? "debug: показаны плитки оркестратора" : "normal: плитки оркестратора скрыты");
+        return true;
+    }
     if (strcmp(action, "task") == 0 && strncmp(value, "/session", 8) == 0 &&
         (value[8] == '\0' || cli_tui_is_space(value[8]))) {
         const char *query = value + 8;
@@ -2750,8 +2765,8 @@ static int cli_tui_follow_task_async(const Client *client, const char *task_id) 
         }
         if (!key) {
             asgend_tui_tick(&cli_tui);
-            struct timespec pause = {.tv_sec = 0, .tv_nsec = 35000000L};
-            (void)nanosleep(&pause, NULL);
+            /* blocks until input, a watcher wake-up or the timeout */
+            (void)asgend_tui_wait(&cli_tui, 250);
         }
     }
     cli_tui_question_reset(&question);
@@ -3166,15 +3181,13 @@ static int cli_tui_loop(const Client *client) {
         if (cli_tui.input_mode || asgend_tui_session_picker_active(&cli_tui)) {
             if (!key) {
                 asgend_tui_tick(&cli_tui);
-                struct timespec pause = {.tv_sec = 0, .tv_nsec = 30000000L};
-                (void)nanosleep(&pause, NULL);
+                (void)asgend_tui_wait(&cli_tui, 250);
             }
             continue;
         }
         if (!key) {
             asgend_tui_tick(&cli_tui);
-            struct timespec pause = {.tv_sec = 0, .tv_nsec = 30000000L};
-            (void)nanosleep(&pause, NULL);
+            (void)asgend_tui_wait(&cli_tui, 250);
             continue;
         }
         if (key == ASGEND_TUI_KEY_NAVIGATION || key == ASGEND_TUI_KEY_MOUSE ||
@@ -3368,11 +3381,83 @@ static int sandbox_command(Client *client, int argc, char **argv, const char *pr
     return success ? 0 : 1;
 }
 
+/* [ui] section of config.toml (renderer, mode, font). Missing or invalid
+ * files keep defaults; the orchestrator validates the same keys. */
+/* TOML reader shared with the orchestrator (src/toml.c). */
+json_object *toml_parse(const char *text, size_t length, char *err, size_t err_size);
+
+typedef struct {
+    char renderer[16];
+    char mode[16];
+    char font[128];
+    double font_size;
+    bool gui_preferred;
+} CliUiConfig;
+
+static void cli_load_ui_config(CliUiConfig *out) {
+    memset(out, 0, sizeof(*out));
+    (void)snprintf(out->renderer, sizeof(out->renderer), "auto");
+    (void)snprintf(out->mode, sizeof(out->mode), "normal");
+    char path[PATH_MAX];
+    const char *explicit_path = getenv("ASGEND_CONFIG");
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    if (explicit_path && *explicit_path) (void)snprintf(path, sizeof(path), "%s", explicit_path);
+    else if (xdg && *xdg) (void)snprintf(path, sizeof(path), "%s/asgend/config.toml", xdg);
+    else if (home && *home) (void)snprintf(path, sizeof(path), "%s/.config/asgend/config.toml", home);
+    else return;
+    size_t len = strlen(path);
+    if (len < 5 || strcmp(path + len - 5, ".toml") != 0) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char *text = NULL;
+    size_t size = 0, cap = 0;
+    char chunk[4096];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0 && size < (1U << 20)) {
+        if (size + n + 1 > cap) {
+            size_t next_cap = cap ? cap * 2 : 8192;
+            while (next_cap < size + n + 1) next_cap *= 2;
+            char *next = realloc(text, next_cap);
+            if (!next) break;
+            text = next;
+            cap = next_cap;
+        }
+        memcpy(text + size, chunk, n);
+        size += n;
+    }
+    fclose(f);
+    if (!text) return;
+    text[size] = '\0';
+    char err[256];
+    json_object *root = toml_parse(text, size, err, sizeof(err));
+    free(text);
+    if (!root) return;
+    json_object *ui = obj_get(root, "ui");
+    if (ui && json_object_is_type(ui, json_type_object)) {
+        const char *renderer = str_get(ui, "renderer", "auto");
+        if (!strcmp(renderer, "auto") || !strcmp(renderer, "gpu") || !strcmp(renderer, "term-gfx") ||
+            !strcmp(renderer, "term") || !strcmp(renderer, "soft"))
+            (void)snprintf(out->renderer, sizeof(out->renderer), "%s", renderer);
+        const char *mode = str_get(ui, "mode", "normal");
+        if (!strcmp(mode, "debug") || !strcmp(mode, "normal")) (void)snprintf(out->mode, sizeof(out->mode), "%s", mode);
+        (void)snprintf(out->font, sizeof(out->font), "%s", str_get(ui, "font", ""));
+        json_object *size_value = obj_get(ui, "font_size");
+        if (size_value && (json_object_is_type(size_value, json_type_double) || json_object_is_type(size_value, json_type_int)))
+            out->font_size = json_object_get_double(size_value);
+        json_object *gui = obj_get(ui, "gui_preferred");
+        if (gui && json_object_is_type(gui, json_type_boolean)) out->gui_preferred = json_object_get_boolean(gui);
+    }
+    json_object_put(root);
+}
+
 static void usage(const char *program) {
     printf("%s [--host HOST] [--port PORT] [--token TOKEN] [--no-tui]\n", program);
     printf("%s [options] connector list | approve <id> | revoke <id> | reload <id> | new | check | test\n", program);
     printf("%s [options] sandbox status | checkpoints <task> | checkpoint <task> | diff | rollback | revert | exec | import | review | apply | reject\n", program);
     puts("TTY starts the full-screen TUI; --no-tui keeps the line-oriented client.");
+    puts("--gui opens the TUI in a GPU window; --renderer auto|gpu|term-gfx|term picks the backend ([ui] renderer).");
+    puts("In the TUI, /debug toggles orchestrator tiles ([ui] mode = normal|debug).");
     puts("For secrets, prefer ASGEND_TOKEN or the hidden interactive prompt; --token may be visible in process listings.");
 }
 
@@ -3383,7 +3468,8 @@ int main(int argc, char **argv) {
     const char *token = getenv("ASGEND_TOKEN"); if (!token) token = "";
     char port_buf[16]; (void)snprintf(port_buf, sizeof(port_buf), "%d", DEFAULT_PORT);
     const char *port = getenv("ASGEND_PORT"); if (!port || !*port) port = port_buf;
-    bool force_no_tui = false;
+    bool force_no_tui = false, force_gui = false;
+    const char *renderer_flag = NULL;
     int connector_index = 0, sandbox_index = 0;
     for (int i = 1; i < argc; ++i) {
         if ((strcmp(argv[i], "--host") == 0 || strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "--token") == 0) && i + 1 < argc) {
@@ -3392,6 +3478,8 @@ int main(int argc, char **argv) {
             else if (strcmp(flag, "--port") == 0) port = argv[i];
             else token = argv[i];
         } else if (strcmp(argv[i], "--no-tui") == 0) { force_no_tui = true; }
+        else if (strcmp(argv[i], "--gui") == 0) { force_gui = true; }
+        else if (strcmp(argv[i], "--renderer") == 0 && i + 1 < argc) { renderer_flag = argv[++i]; }
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "connector") == 0) { connector_index = i; break; }
         else if (strcmp(argv[i], "sandbox") == 0) { sandbox_index = i; break; }
@@ -3412,8 +3500,21 @@ int main(int argc, char **argv) {
     }
     Client client = {.host = host, .port = port, .token = token};
     (void)signal(SIGPIPE, SIG_IGN);
-    if (!force_no_tui && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
-        int tui_status = asgend_tui_init(&cli_tui, "Рабочее пространство");
+    CliUiConfig ui_config;
+    cli_load_ui_config(&ui_config);
+    if (renderer_flag) (void)snprintf(ui_config.renderer, sizeof(ui_config.renderer), "%s", renderer_flag);
+    if (force_gui) (void)snprintf(ui_config.renderer, sizeof(ui_config.renderer), "gpu");
+    bool terminal = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    bool wants_window = !strcmp(ui_config.renderer, "gpu") || ui_config.gui_preferred;
+    if (!force_no_tui && (terminal || wants_window)) {
+        AsgendTuiOptions ui_options = {
+            .renderer = ui_config.renderer,
+            .mode = ui_config.mode,
+            .gui_preferred = ui_config.gui_preferred || force_gui,
+            .font_family = ui_config.font[0] ? ui_config.font : NULL,
+            .font_size = ui_config.font_size,
+        };
+        int tui_status = asgend_tui_init_with(&cli_tui, "Рабочее пространство", &ui_options);
         if (tui_status > 0) {
             cli_tui_live = true;
             int result = cli_tui_loop(&client);

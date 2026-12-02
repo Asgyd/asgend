@@ -69,6 +69,8 @@ if(ENABLE_SANITIZERS)
   foreach(target libtui-demo test-libtui)
     target_link_options(${target} PRIVATE -fsanitize=address,undefined)
   endforeach()
+  # every executable that links the instrumented library needs the runtime
+  target_link_options(libtui INTERFACE -fsanitize=address,undefined)
 endif()
 
 install(TARGETS libtui ARCHIVE DESTINATION lib)

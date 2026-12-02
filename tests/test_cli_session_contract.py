@@ -25,7 +25,7 @@ def main() -> int:
     assert 'asgend_tui_set_project_path(&cli_tui, "Выберите задачу")' in cli
     assert "cli_tui_local_directory" not in cli, "workspace tree must not fall back to CLI cwd"
     assert "welcome_screen" in header and "session_picker_active" in header
-    assert "tui_render_welcome_panel" in tui and "tui_render_session_picker" in tui
+    assert "draw_welcome" in tui and "draw_session_picker" in tui
     assert "created_at" in header and "session_filtered_indices" in header
     assert "cli_tui.focused_pane = 1;" in cli, "default TUI focus must be chat"
     print("CLI /session, welcome task list, task workspace, and default focus contract verified")

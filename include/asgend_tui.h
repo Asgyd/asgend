@@ -169,10 +169,44 @@ typedef struct AsgendTui {
     int center_width;
     int right_width;
     int content_rows;
+    /* libtui view (spec §14): opaque render state, debug mode, backend. */
+    void *view;
+    bool debug_mode;
+    char renderer[16];
 } AsgendTui;
 
-/* A fully standalone ANSI/termios TUI library: no JSON, networking or core dependency. */
+typedef struct {
+    const char *renderer;   /* auto | gpu | term-gfx | term | soft; NULL = $ASGEND_TUI_RENDERER or auto */
+    const char *mode;       /* normal | debug; NULL = $ASGEND_TUI_MODE or normal */
+    bool gui_preferred;     /* auto: open a window even when started from a terminal */
+    const char *font_family;
+    double font_size;       /* points; 0 = default */
+    int cols, rows;         /* initial size for gpu/soft */
+} AsgendTuiOptions;
+
+/* The CLI view on top of libtui: no JSON, networking or core dependency.
+ * Rendering is asynchronous (a render thread draws the model under a lock);
+ * every function below may be called from the CLI thread at any time.
+ * Returns 1 when a screen/window is active, 0 for a model-only instance
+ * (no terminal/display), -1 on error. */
 int asgend_tui_init(AsgendTui *tui, const char *header);
+int asgend_tui_init_with(AsgendTui *tui, const char *header, const AsgendTuiOptions *options);
+/* Waits up to timeout_ms for input or asgend_tui_wake(); returns 1 when
+ * asgend_tui_poll_key() has something to deliver, 0 on timeout. */
+int asgend_tui_wait(AsgendTui *tui, int timeout_ms);
+/* Wakes a waiting asgend_tui_wait() (thread safe; used by event watchers). */
+void asgend_tui_wake(AsgendTui *tui);
+/* [ui] mode: debug shows the orchestrator group (spec §14.2); /debug toggles. */
+void asgend_tui_set_debug(AsgendTui *tui, bool debug);
+const char *asgend_tui_renderer(const AsgendTui *tui);
+/* Render statistics of the active view (benchmarks, /debug). false when inactive. */
+typedef struct {
+    unsigned long long frames, bytes, cells;
+    double fps, frame_ms_p50, frame_ms_p95, input_ms_p95;
+} AsgendTuiFrameStats;
+bool asgend_tui_frame_stats(AsgendTui *tui, AsgendTuiFrameStats *out);
+/* Blocks until everything changed so far is presented (tests, benchmarks). */
+void asgend_tui_flush(AsgendTui *tui, int timeout_ms);
 void asgend_tui_shutdown(AsgendTui *tui);
 void asgend_tui_suspend(AsgendTui *tui);
 void asgend_tui_resume(AsgendTui *tui);

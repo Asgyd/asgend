@@ -376,6 +376,23 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
     if (strcmp(cfg->ui_mode, "normal") != 0 && strcmp(cfg->ui_mode, "debug") != 0) {
         json_object_put(root_json); set_error(err, err_size, "ui.mode must be \"normal\" or \"debug\""); return -1;
     }
+    /* CLI TUI renderer (spec §14.4): read by asgend-cli, validated here so a
+     * typo fails at daemon start instead of silently falling back. */
+    char ui_renderer[16];
+    get_string_or(ui, "renderer", "ui.renderer", ui_renderer, sizeof(ui_renderer), "auto");
+    if (strcmp(ui_renderer, "auto") != 0 && strcmp(ui_renderer, "gpu") != 0 && strcmp(ui_renderer, "term-gfx") != 0 &&
+        strcmp(ui_renderer, "term") != 0 && strcmp(ui_renderer, "soft") != 0) {
+        json_object_put(root_json);
+        set_error(err, err_size, "ui.renderer must be \"auto\", \"gpu\", \"term-gfx\", \"term\" or \"soft\"");
+        return -1;
+    }
+    json_object *font_size = ui ? json_object_object_get(ui, "font_size") : NULL;
+    if (font_size && (!(json_object_is_type(font_size, json_type_double) || json_object_is_type(font_size, json_type_int)) ||
+                      json_object_get_double(font_size) < 4.0 || json_object_get_double(font_size) > 96.0)) {
+        json_object_put(root_json);
+        set_error(err, err_size, "ui.font_size must be a number between 4 and 96");
+        return -1;
+    }
     char ui_path[AO_MAX_PATH];
     get_string_or(ui, "directory", "ui.directory", ui_path, sizeof(ui_path), "ui");
     if (resolve_path(cfg->ui_dir, sizeof(cfg->ui_dir), cfg->root_dir, ui_path) != 0) {

@@ -1096,7 +1096,21 @@ static void tiles_draw(TuiWidget *w, TuiBuffer *b, TuiCursor *cursor) {
             x = tui_print(b, w->rect, x, header_y, tui_spinner_frame(d->now), style_of(tui_role(TUI_MAUVE), header_bg, 0));
             x = tui_print(b, w->rect, x, header_y, " ", hs);
         }
-        tui_print_ellipsis(b, w->rect, x, header_y, v.title ? v.title : "", block_x + block_w - x - 1, hs);
+        if (v.icon && *v.icon) {
+            TuiColor ic = v.icon_color && v.icon_color != TUI_COLOR_KEEP ? v.icon_color : hs.fg;
+            x = tui_print(b, w->rect, x, header_y, v.icon, style_of(ic, header_bg, 0));
+            x = tui_print(b, w->rect, x, header_y, " ", hs);
+        }
+        int right = block_x + block_w - 1;
+        if (v.meta && *v.meta) {
+            int mw = tui_text_width(v.meta);
+            if (right - mw - 2 > x + 8) {
+                right -= mw + 1;
+                tui_print(b, w->rect, right + 1, header_y, v.meta, style_of(tui_role(TUI_OVERLAY1), header_bg, 0));
+                --right;
+            }
+        }
+        tui_print_ellipsis(b, w->rect, x, header_y, v.title ? v.title : "", right - x, hs);
         /* body */
         if (body_rows > 0 && v.body) {
             int body_x = block_x + 2;

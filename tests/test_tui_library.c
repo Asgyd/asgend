@@ -4,8 +4,69 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Streams model output into the CLI view the way the task watcher does and
+ * reports how long the producer is blocked per update (the view must stay
+ * asynchronous: rendering happens on the libtui thread). */
+static int run_view_bench(const char *renderer, double seconds) {
+    AsgendTui tui;
+    AsgendTuiOptions options = {.renderer = renderer, .cols = 120, .rows = 36};
+    if (asgend_tui_init_with(&tui, "bench", &options) != 1) {
+        fprintf(stderr, "view bench: renderer %s unavailable\n", renderer);
+        asgend_tui_shutdown(&tui);
+        return 77;
+    }
+    enum { SAMPLES = 1 << 16 };
+    static double latency[SAMPLES];
+    size_t n = 0;
+    double start = now_ms(), end = start + seconds * 1000.0;
+    unsigned tile = 0, tokens = 0;
+    char key[32];
+    while (now_ms() < end && n < SAMPLES) {
+        if (tokens % 400 == 0) {
+            ++tile;
+            (void)snprintf(key, sizeof(key), "assistant:%u", tile);
+            (void)asgend_tui_upsert_tile(&tui, "thinking", ASGEND_TUI_TILE_THINKING, "Model • Thinking ↓",
+                                         "planning the next step\n", true, true, true);
+        }
+        double t0 = now_ms();
+        (void)asgend_tui_upsert_tile(&tui, key, ASGEND_TUI_TILE_CHAT, "Model • Streaming ↓",
+                                     tokens % 17 == 16 ? " token\n" : " token", true, true, true);
+        latency[n++] = now_ms() - t0;
+        ++tokens;
+        struct timespec pause = {0, 1000000L};   /* ~1000 tokens/s, faster than a local model */
+        (void)nanosleep(&pause, NULL);
+    }
+    asgend_tui_flush(&tui, 2000);
+    AsgendTuiFrameStats st = {0};
+    (void)asgend_tui_frame_stats(&tui, &st);
+    double elapsed = (now_ms() - start) / 1000.0;
+    qsort(latency, n, sizeof(latency[0]), cmp_double);
+    printf("{\"view\":\"asgend-cli\",\"renderer\":\"%s\",\"cols\":120,\"rows\":36,\"seconds\":%.2f,"
+           "\"tokens\":%u,\"tokens_per_s\":%.0f,\"update_us_p50\":%.1f,\"update_us_p99\":%.1f,"
+           "\"frames\":%llu,\"fps\":%.1f,\"frame_ms_p50\":%.3f,\"frame_ms_p95\":%.3f,\"cells_per_frame\":%.1f}\n",
+           asgend_tui_renderer(&tui), elapsed, tokens, tokens / elapsed, n ? latency[n / 2] * 1000.0 : 0,
+           n ? latency[(n * 99) / 100] * 1000.0 : 0, st.frames, st.frames / elapsed, st.frame_ms_p50, st.frame_ms_p95,
+           st.frames ? (double)st.cells / (double)st.frames : 0.0);
+    asgend_tui_shutdown(&tui);
+    return st.frames > 0 ? 0 : 1;
+}
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--bench") == 0)
+        return run_view_bench(argc >= 3 ? argv[2] : "soft", argc >= 4 ? atof(argv[3]) : 2.0);
     if (argc == 2 && (strcmp(argv[1], "--render") == 0 ||
                       strcmp(argv[1], "--render-welcome") == 0 ||
                       strcmp(argv[1], "--render-session") == 0)) {

@@ -14,17 +14,9 @@ import termios
 import time
 import unicodedata
 
+from vt_screen import Screen, display_width
+
 ANSI_RE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
-ROW_START_RE = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K")
-
-
-def display_width(line: str) -> int:
-    width = 0
-    for char in line:
-        if unicodedata.combining(char):
-            continue
-        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-    return width
 
 
 def render_at_size(binary: str, columns: int, rows: int, mode: str = "--render") -> list[str]:
@@ -61,32 +53,16 @@ def render_at_size(binary: str, columns: int, rows: int, mode: str = "--render")
             f"TUI renderer exited {process.returncode} at {columns}x{rows}: "
             f"{ANSI_RE.sub(b'', bytes(output)).decode('utf-8', 'replace')}"
         )
-    # The renderer updates only dirty rows (cursor-position + erase-line), so
-    # rebuild the final physical screen from the latest contents written to each row.
-    raw = bytes(output)
-    row_markers = list(ROW_START_RE.finditer(raw))
-    final_rows: dict[int, str] = {}
-    for index, marker in enumerate(row_markers):
-        start = marker.end()
-        end = row_markers[index + 1].start() if index + 1 < len(row_markers) else len(raw)
-        row_number = int(marker.group(1))
-        cleaned = ANSI_RE.sub(b"", raw[start:end]).decode("utf-8", "replace")
-        cleaned = cleaned.replace("\r", "").replace("\n", "")
-        final_rows[row_number] = cleaned
-    if not final_rows:
-        raise AssertionError(f"TUI renderer produced no positioned rows for terminal {columns}x{rows}")
-    if max(final_rows) > rows:
-        raise AssertionError(
-            f"TUI wrote row {max(final_rows)} in a {rows}-row terminal ({columns}x{rows})"
-        )
-    for row_number, line in final_rows.items():
-        width = display_width(line)
-        if width > columns:
-            raise AssertionError(
-                f"TUI line {row_number} occupies {width} columns in a {columns}-column terminal "
-                f"({columns}x{rows}): {line!r}"
-            )
-    return [final_rows[row] for row in sorted(final_rows)]
+    # libtui repaints only dirty spans; replay the byte stream on an emulated
+    # screen and read the last frame shown before the alternate screen closed.
+    screen = Screen(columns, rows)
+    screen.feed(bytes(output))
+    if screen.overflow:
+        raise AssertionError(f"TUI wrote outside the {columns}x{rows} screen: {screen.overflow[:5]}")
+    lines = screen.lines()
+    if not any(line.strip() for line in lines):
+        raise AssertionError(f"TUI renderer produced an empty screen for terminal {columns}x{rows}")
+    return lines
 
 
 def main() -> int:

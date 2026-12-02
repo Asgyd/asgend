@@ -433,6 +433,9 @@ size_t tui_input_cursor(const TuiWidget *input);
  * collapsing is animated; a streaming tile shows an animated icon. */
 typedef struct {
     const char *title;
+    const char *icon;           /* drawn before the title in icon_color; may be NULL */
+    TuiColor icon_color;
+    const char *meta;           /* right-aligned in the header (tokens, time); may be NULL */
     const char *body;           /* may be NULL */
     size_t body_length;
     TuiStyle header, body_style;

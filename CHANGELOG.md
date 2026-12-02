@@ -1,5 +1,25 @@
 # Журнал изменений
 
+## Фаза 8 спецификации v4 — libtui, CLI и панель вкладок (2026-12-02)
+
+### Добавлено
+- Библиотека `libtui/` (C11): буфер ячеек с собственной wcwidth, дифф по изменившимся участкам, асинхронное приложение (поток рендера, поток ввода, очередь событий), разбор клавиш/SGR-мыши/вставки/фокуса, палитры Catppuccin Mocha и Latte, виджеты без рамок (контейнеры, список, поле ввода, вкладки, просмотр текста, плитки).
+- Бэкенды `gpu` (OpenGL 3.3 / GLES 3 через GLX или EGL, загрузка `dlopen`, атлас глифов, перерисовка повреждённых ячеек), `term-gfx` (картинки kitty), `term`, `soft`; цепочка отката `gpu → term-gfx → term`; шрифты FreeType + fontconfig (+ HarfBuzz) со встроенным запасным шрифтом.
+- `libtui-demo` (`--renderer`, `--gui`, `--headless`, `--bench SEC --json`, `--snapshot`, `--probe`).
+- Правая панель вкладок CLI: закреплённая «Goals · MCP» и вкладки файлов с просмотрщиками кода, diff и markdown, поиском, закреплением и закрытием.
+- `asgend-cli --gui`, `--renderer`; `/debug`; ключи `[ui] renderer`, `gui_preferred`, `font`, `font_size` (проверяются демоном).
+- API представления: `asgend_tui_init_with`, `asgend_tui_wait`, `asgend_tui_wake`, `asgend_tui_set_debug`, `asgend_tui_renderer`, `asgend_tui_frame_stats`, `asgend_tui_flush`.
+- Тесты `libtui_unit`, `libtui_bench_soft`, `tui_view_bench`; VT-эмулятор `tests/vt_screen.py`; документация `docs/LIBTUI.md`, решения D-042…D-046.
+
+### Изменено
+- Представление CLI (`src/asgend_tui.c`) переписано на libtui; прежний ANSI-рендерер перенесён в `legacy/src/asgend_tui_ansi.c`.
+- Циклы CLI ждут ввод или пробуждение от наблюдателей вместо опроса каждые 30 мс.
+- Плитки показывают иконку вида и оценку токенов; режим `normal` скрывает плитки оркестратора.
+- Тесты экрана (`tui_terminal_layout`, сценарии TUI в `integration`) читают экран через VT-эмулятор.
+
+### Исправлено
+- `asgend-mcp-ui`: два обращения к освобождённой памяти (`ui_capture_diff` с поверхностью вместо снимка, отказ `ui_render_headless` для неразрешённого Connector'а), найденные ASan после подключения libtui к санитайзерной сборке.
+
 ## Фаза 7 спецификации v4 — песочница, чекпоинты и откаты (2026-12-02)
 
 ### Добавлено

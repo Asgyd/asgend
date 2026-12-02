@@ -125,18 +125,16 @@ def run_cli_fullscreen_tui(cli_path, env, task_id, todo_title, goal_title, expec
                                close_fds=True, env=env, cwd=str(launch_cwd), start_new_session=True)
     os.close(slave_fd)
     captured = bytearray()
-    row_marker = re.compile(r"\x1b\[(\d+);1H\x1b\[2K")
-    ansi_control = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from vt_screen import Screen
+    # Any cursor addressing marks a repaint; libtui writes only dirty spans.
+    frame_marker = re.compile(r"\x1b\[\d+(?:;\d+)?H")
 
     def screen_from_text(text):
-        """Reconstruct the terminal rows from incremental CUP + erase-line updates."""
-        matches = list(row_marker.finditer(text))
-        rows = {}
-        for index, match in enumerate(matches):
-            next_start = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-            row_text = ansi_control.sub("", text[match.end():next_start])
-            rows[int(match.group(1))] = row_text.rstrip("\r\n")
-        return "\n".join(rows.get(row, "") for row in range(1, max(rows, default=0) + 1))
+        """Replay the PTY stream on an emulated screen (large enough for the resize step)."""
+        screen = Screen(140, 34)
+        screen.feed(text.encode("utf-8", errors="replace"))
+        return "\n".join(screen.lines())
 
     def read_ready(timeout=0.0):
         """Append PTY output without blocking longer than the supplied timeout."""
@@ -164,7 +162,7 @@ def run_cli_fullscreen_tui(cli_path, env, task_id, todo_title, goal_title, expec
 
     def frame_count():
         # Count row writes rather than full-frame clears: the renderer updates dirty rows.
-        return len(row_marker.findall(captured.decode("utf-8", errors="replace")))
+        return len(frame_marker.findall(captured.decode("utf-8", errors="replace")))
 
     def wait_for_screen(predicate, timeout, description, after_frames=0):
         deadline = time.monotonic() + timeout
@@ -450,11 +448,17 @@ def run_cli_two_client_plan_sync(cli_path, env, port):
     todo_title = "TUI_TWO_CLIENT_SYNC_TODO"
     goal_title = "TUI_TWO_CLIENT_SYNC_GOAL"
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from vt_screen import screen_text
+
     def wait_for(session, fragment, after=0, timeout=6):
+        # The fragment must be on the current emulated screen (libtui writes
+        # dirty spans with style changes in between, so raw bytes are not text).
+        del after
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            text = session["captured"].decode("utf-8", errors="replace")
-            if fragment in text[after:]:
+            text = screen_text(bytes(session["captured"]), 120, 30)
+            if fragment in text:
                 return text
             if session["process"].poll() is not None:
                 break

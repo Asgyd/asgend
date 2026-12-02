@@ -1,0 +1,11 @@
+# LeakSanitizer suppressions for system libraries used by libtui.
+# fontconfig keeps its parsed configuration in process-global caches that
+# are released only by FcFini(); libtui never calls it because other code in
+# the process (Xlib, Mesa) may share the same fontconfig state.
+leak:libfontconfig.so
+leak:libexpat.so
+# Mesa / X11 client libraries allocate per-process driver state on dlopen.
+leak:libGLX_mesa.so
+leak:libEGL_mesa.so
+leak:libgallium
+leak:libX11.so

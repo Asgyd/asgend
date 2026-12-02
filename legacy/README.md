@@ -15,3 +15,4 @@
 | `tools/` | описания встроенных функций | D-016 |
 | `instructions/select_tools.md`, `select_system_prompts.md` | инструкции выбора прежнего формата | заменены `select_mcp.md`, `select_system_prompt.md` |
 | `ui/agents_editor.*` | список и редактор агентов веб-панели | D-018 |
+| `src/asgend_tui_ansi.c` (→ `legacy/src/asgend_tui_ansi.c`) | прежний ANSI-рендерер CLI (построчная перерисовка, sleep-поллинг) | заменён представлением на libtui (фаза 8, docs/LIBTUI.md) |

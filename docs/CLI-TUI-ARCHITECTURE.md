@@ -7,18 +7,20 @@ The UI remains a native C implementation and does not add a runtime framework de
 
 - **Project** (left): directory rooted at the process working directory. Directories are listed first; paths shown in the preview remain project-relative when navigating nested folders.
 - **Chat** (center): user messages, assistant output, streaming activity, tool calls and orchestrator events use separate tile palettes. Streaming activity includes a small animated glyph; completed activities use a collapsed state marker.
-- **Goals · MCP** (right): goals, MCP server status, then To-do. Opening a local or task-workspace file temporarily replaces this panel with a preview.
+- **Right tab panel**: pinned "Goals · MCP" tab (goals, To-do, MCP servers) and file tabs with code, diff and markdown viewers. Opening a file opens or focuses its tab; Esc closes it and returns to the plan.
 - **Composer**: fixed-width centered rectangle below the panels. A question from the agent overlays the lower portion of chat and displays selectable answers.
 
 The layout recalculates from the current terminal width and height. Below the minimum usable dimensions, the UI displays a resize prompt instead of attempting to draw the three-column layout outside the terminal.
 
 ## Rendering and concurrency
 
-`src/asgend_tui.c` owns terminal modes, resize handling, mouse input, layout, and rendering. It assembles the current frame and compares it against the previous frame. Only changed terminal rows are written; the entire alternate screen is cleared only on initial activation/resume or a geometry change. The spinner tick follows the same path, so an animation changes only the row containing the active tile.
+The view (`src/asgend_tui.c`) draws the `AsgendTui` model with libtui widgets (docs/LIBTUI.md). libtui owns the backend (GPU window, terminal with graphics, terminal), a render thread that diffs cell buffers and sends only changed spans, and an input thread that parses keys, SGR mouse, paste, focus and resize into an event queue. Model mutators lock the app, change state and invalidate; frames are coalesced up to the frame rate, so a fast token stream costs one copy per update on the producer side (p99 ≈ 40 µs).
 
-`clients/asgend_cli.c` owns application operations and task watching. A watcher thread polls events/status and pushes JSON events into a mutex-protected bounded queue. The main thread drains a limited batch per iteration, updates view state, accepts keyboard/mouse input, and is the only thread that renders. The event batch limit prevents a busy token stream from starving navigation. If the bounded event queue fills, the oldest queued event is released before the new event is added.
+`clients/asgend_cli.c` owns application operations and task watching. Watcher threads (task events, plan notifications) push into a bounded queue and call `asgend_tui_wake`; the main loop blocks in `asgend_tui_wait` until input or a wake-up, drains a limited batch, updates the model and dispatches keys. The event batch limit prevents a busy token stream from starving navigation.
 
-The TUI library is deliberately unaware of JSON, RPC, model providers, or the filesystem. It receives typed UI state and data from the CLI, which keeps terminal rendering testable independently.
+The TUI library is deliberately unaware of JSON, RPC, model providers, or the filesystem. It receives typed UI state and data from the CLI, which keeps rendering testable independently. The previous ANSI renderer is kept in `legacy/src/asgend_tui_ansi.c`.
+
+Renderer and mode come from `[ui] renderer`, `mode`, `gui_preferred`, `font`, `font_size` in `~/.config/asgend/config.toml`, `--gui` / `--renderer`, or `ASGEND_TUI_RENDERER` / `ASGEND_TUI_MODE`. `/debug` in the composer toggles orchestrator tiles.
 
 ## Input reference
 
@@ -31,11 +33,13 @@ The TUI library is deliberately unaware of JSON, RPC, model providers, or the fi
 - `e`: open the selected preview in the configured external editor (task workspace only).
 - `Esc`: close a preview or dismiss the question overlay; `q`: leave the TUI.
 - `1` / `2` / `3`: expand all tiles, collapse eligible activity tiles, or use dynamic tile display.
-- Mouse click/drag: select visible rows. Wheel: scroll the focused view; horizontal wheel in preview enables no-wrap panning.
+- `[` / `]`, `Ctrl+PgUp` / `Ctrl+PgDn`: switch right-panel tabs; `*`: pin a file tab; `x`: close it; `Ctrl+F`: search in the file viewer (Enter: next match).
+- `/session [query]`: task picker with search; `/debug`: show or hide orchestrator tiles.
+- Mouse click/drag: select visible rows; click a tab to switch, `×` or middle button to close. Wheel: scroll the focused view; horizontal wheel in preview enables no-wrap panning.
 
 ## Verification
 
-The build registers `tui_library_smoke`, `tui_terminal_layout`, and `cli_terminal_layout`. The integration suite includes PTY coverage for multiple terminal sizes, partial-row redraw, directory navigation, mouse drag selection, file preview scrolling, resize restoration, and multi-client plan notifications.
+The build registers `tui_library_smoke`, `tui_terminal_layout` (VT-emulated PTY screens), `tui_visual_contract`, `tui_view_bench`, `libtui_unit`, `libtui_bench_soft` and `cli_terminal_layout`. The integration suite includes PTY coverage for multiple terminal sizes, partial-row redraw, directory navigation, mouse drag selection, file preview scrolling, resize restoration, and multi-client plan notifications.
 
 ## Implementation checklist
 
