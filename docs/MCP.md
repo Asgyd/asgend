@@ -97,6 +97,8 @@ ASGEND_TOKEN=... asgend-mcp http --port 8770
 
 Ресурсы: `asgend://health`, `asgend://tasks`, `asgend://plans`, `asgend://mcp/servers`; шаблоны `asgend://task/{task_id}`, `asgend://task/{task_id}/events`, `asgend://task/{task_id}/artifacts`, `asgend://task/{task_id}/file/{path}`.
 
+Документация Connector SDK публикуется как ресурсы `asgend://docs/connector-sdk/{path}` (точки входа: `agents/AGENTS.md`, `agents/llms.txt`, `agents/llms-full.txt`, `agents/errors.md`, `reference/protocol.md`). Каталог — `--docs DIR`, `$ASGEND_DOCS_DIR` или установленный `share/asgend/docs/connector-sdk`; без него ресурсы не объявляются.
+
 Пример для клиента с конфигурацией в JSON (stdio):
 
 ```json

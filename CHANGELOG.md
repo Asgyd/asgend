@@ -1,5 +1,21 @@
 # Журнал изменений
 
+## Фаза 6 спецификации v4 — Connector runtime и SDK (2026-12-02)
+
+### Добавлено
+- Connector runtime: манифесты в `[connectors] dirs`, одобрение (`connector.list/approve/revoke/reload`, `asgend-cli connector …`), токены, integrity, deny-by-default разрешения, транспорты process/external/library, супервизор с health и перезапуском, журнал `connectors/audit.jsonl`.
+- Точки расширения: вкладки (`ui.panel.*`), команды, элементы статуса, обработчики файлов, хуки оркестратора (`pre_classify` … `on_complete`), ноды (`node.provide`, `api_type = "connector"`), функции для агентов (`capability.provide`, `cap__…`), knowledge/skills, источники и приёмники задач.
+- Клиентские операции: `ui.panels.list`, `ui.commands.list`, `ui.status.list`, `ui.file.open`, `ui.command.execute`; события `connector.*` под task id `_connectors`; события задач `connector_hook`, `connector_hook_failed`, `task_blocked`, `task_rewritten`.
+- Connector SDK: схемы (`connector-sdk/schemas`), библиотеки Python/TypeScript/C, C ABI `asgend_connector.h`, 11 примеров, программа `asgend-connector` (`new`, `check --json`, `test`).
+- Документация `docs/connector-sdk/` для людей и `agents/` для LLM-агентов (AGENTS.md, llms.txt, llms-full.txt, 10 рецептов, схемы, errors.md, checklist.md), генератор `scripts/gen_connector_docs.py`, skills `skills/connector_sdk/*`, MCP-ресурсы `asgend://docs/connector-sdk/...` в `asgend-mcp` (`--docs`).
+- Секция конфигурации `[connectors]`; валидатор JSON Schema `src/jsonschema.c`.
+- Тесты `jsonschema_unit`, `connector_runtime_acceptance`, `connector_sdk_examples`, `connector_tool`, `connector_docs`.
+
+### Изменено
+- `asgend-cli` — встроенный Connector `builtin.cli`; его можно отключить и заменить.
+- Задача, заблокированная хуком, не повторяется.
+- `asgend-mcp`: приоритет `task_submit` — 0..9, как у демона.
+
 ## Фаза 5 спецификации v4 — MCP полностью (2026-12-02)
 
 ### Добавлено

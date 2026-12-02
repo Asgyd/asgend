@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "hooks.register result",
+  "type": "object",
+  "properties": {
+    "timeout_ms": {
+      "type": "integer",
+      "description": "Effective timeout after the host's cap."
+    }
+  },
+  "$defs": {
+    "connector_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+      "maxLength": 64
+    },
+    "local_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,47}$",
+      "x-hint": "Ids are lowercase letters, digits, '-' and '_', starting with a letter, up to 48 characters."
+    },
+    "hook_name": {
+      "enum": [
+        "pre_classify",
+        "post_classify",
+        "pre_select",
+        "post_select",
+        "pre_dispatch",
+        "post_agent",
+        "on_error",
+        "on_complete"
+      ]
+    },
+    "permission": {
+      "enum": [
+        "ui.panel",
+        "ui.command",
+        "ui.status",
+        "file.open_handler",
+        "hooks.pre_classify",
+        "hooks.post_classify",
+        "hooks.pre_select",
+        "hooks.post_select",
+        "hooks.pre_dispatch",
+        "hooks.post_agent",
+        "hooks.on_error",
+        "hooks.on_complete",
+        "orchestrator.block",
+        "node.provide",
+        "capability.provide",
+        "knowledge.provide",
+        "skills.provide",
+        "source.register",
+        "sink.register",
+        "task.submit",
+        "task.read",
+        "task.control",
+        "events.subscribe",
+        "files.read",
+        "files.write",
+        "plans.read",
+        "plans.write",
+        "system.read",
+        "models.control",
+        "config.read",
+        "config.write",
+        "mcp.control",
+        "ui.client"
+      ],
+      "x-hint": "Permissions are listed in the protocol reference (permissions table)."
+    },
+    "catalog_entry": {
+      "type": "object",
+      "required": [
+        "name",
+        "title",
+        "description",
+        "content"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,47}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 390
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60000
+        }
+      }
+    },
+    "resource_additions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "skills": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths in the skills catalog."
+        },
+        "knowledge": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths in the knowledge catalog."
+        },
+        "system_prompts": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths in the system prompts catalog."
+        },
+        "mcp": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "string"
+          },
+          "description": "Entries of the MCP catalog: <server>.md or connector/<id>.md."
+        }
+      }
+    },
+    "panel": {
+      "type": "object",
+      "properties": {
+        "panel_id": {
+          "type": "string"
+        },
+        "connector": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "html": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "badge": {
+          "type": "string"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "order": {
+          "type": "integer"
+        }
+      }
+    }
+  }
+}

@@ -25,6 +25,8 @@
 | `task.answer` | `answer` | `resources.list` | `resources` |
 | `task.cancel` | `cancel` | `mcp.status` | `mcp_status` |
 | `mcp.elicitations` | `mcp_elicitations` | `mcp.elicitation.respond` | `mcp_elicitation_respond` |
+| `connector.list` | `connector_list` | `connector.approve` / `connector.revoke` / `connector.reload` | `connector_*` |
+| `ui.panels.list` / `ui.commands.list` / `ui.status.list` | `ui_panels` / `ui_commands` / `ui_status_items` | `ui.file.open` / `ui.command.execute` | `ui_file_open` / `ui_command_execute` |
 | `mcp.authorize` | `mcp_authorize` | | |
 | `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
 | `queue.dead_letters` | `dead_letters` | `asgend.dispatch` | `dispatch` |
@@ -77,6 +79,10 @@ cancel
 config_get
 config_save
 config_update_settings
+connector_approve
+connector_list
+connector_reload
+connector_revoke
 dead_letters
 dispatch
 events
@@ -102,6 +108,11 @@ resources
 retry_task
 status
 submit
+ui_command_execute
+ui_commands
+ui_file_open
+ui_panels
+ui_status_items
 workspace_list
 workspace_read
 workspace_read_bytes
@@ -130,6 +141,15 @@ workspace_write
 | `lsp_diagnostics` | non-empty `file_path` | `diagnostics` string |
 | `mcp_status` | none | `servers` array: `health` (alive/dead), `protocol_version`, `stateless`, `listening`, `functions`, `list_changes`, `resource_updates`, `restarts`, `capabilities`, `last_error`, `oauth` (`grant`, `authorized`, `expires_at`, `authorization_server`, `scope`, `pending_authorization`, `last_error`) |
 | `mcp_authorize` | `server` (configured with `oauth.grant = authorization_code`) | `authorization_url` to open in a browser, `redirect_uri` (loopback listener), `expires_in` seconds |
+| `connector_list` | none | `connectors` array (`id`, `state`, `builtin`, `approved`, `connected`, `transport`, `permissions`, `errors` of an invalid manifest, `state_reason`, `last_error`, `restarts`, `pid`), `sdk_version` |
+| `connector_approve` | `id` (owner only) | `token` (shown once, for external Connectors), `connector` |
+| `connector_revoke` | `id` (owner only) | `connector` |
+| `connector_reload` | `id` (owner only) | `connector` |
+| `ui_panels` | none; optional `panel_id` | `panels` array: `panel_id`, `connector`, `title`, `kind`, `url`/`html`/`text`, `badge`, `icon`, `order` |
+| `ui_commands` | none | `commands` array: `command`, `description`, `args_hint`, `connector` |
+| `ui_status_items` | none | `items` array: `item_id`, `text`, `tone` |
+| `ui_file_open` | absolute `path`; optional `mime_type`, `task_id` | `panel` (after the Connector's `file.open` answer) |
+| `ui_command_execute` | `command`; optional `args`, `session_id` | `text` |
 | `mcp_elicitations` | none; optional `task_id` | `elicitations` array: `elicitation_id`, `task_id`, `server`, `message`, `requestedSchema` |
 | `mcp_elicitation_respond` | `elicitation_id`, `action` (`accept`, `decline`, `cancel`); `content` object for accept | none |
 | `model_disable` | non-empty `model_id`; optional `kind` is `llm` or `decision` | `model_status` on success |
@@ -162,6 +182,7 @@ Additional operations not expanded in the examples below:
 - `models`: returns the model runtime snapshot, including ordinary LLMs, decision models, and nodes. `model_enable`, `model_disable`, `model_start`, and `model_stop` act on a `model_id` and a `kind` of `llm` or `decision`; start/stop can take substantially longer than a normal RPC.
 - `resources`: returns the core's discovered resource catalog grouped by category.
 - `mcp_status`: returns the current MCP server status records.
+- Connectors (spec §10, [connector-sdk/README.md](connector-sdk/README.md)): `connector_list` shows every discovered Connector; `connector_approve`, `connector_revoke` and `connector_reload` are owner operations, never available to a Connector. A JSON-RPC connection that calls `connector.hello` becomes a Connector session: from then on every method needs the Connector's approved permission (`-32003` otherwise), and the host may send it requests (`hook.invoke`, `file.open`, ...) on the same connection — the Connector protocol is in [connector-sdk/reference/protocol.md](connector-sdk/reference/protocol.md). A legacy `{"op"}` request may carry `"connector": "<id>"` (the built-in CLI sends `builtin.cli`); the owner's token still authenticates and that Connector's permissions apply. `ui_*` operations let clients show Connector tabs, commands and status items; events about them are on the stream under task id `_connectors` (`events` accepts it).
 - `mcp_authorize`: starts the OAuth 2.x authorization_code flow (PKCE S256, resource indicator, dynamic client registration when no `client_id` is configured) for a Streamable HTTP MCP server. The daemon keeps running while such a server waits for consent; once the browser redirect reaches the loopback listener the token is stored in `<asgend_home>/oauth/<server>.json` (0600) and the server starts. `client_credentials` servers authorize on their own on the first HTTP 401.
 - `lsp_diagnostics`: runs host-side LSP diagnostics for a `file_path` under the configured project root. Diagnostics run on the machine hosting the core, not on the client device; the client path is validated by the core.
 

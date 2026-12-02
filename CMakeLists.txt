@@ -130,6 +130,9 @@ target_link_libraries(asgend-cli PRIVATE PkgConfig::JSONC Threads::Threads asgen
 target_compile_options(asgend-cli PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
 add_executable(asgend-mcp asgend-mcp/asgend_mcp.c)
 target_link_libraries(asgend-mcp PRIVATE PkgConfig::JSONC Threads::Threads)
+target_compile_definitions(asgend-mcp PRIVATE ASGEND_DOCS_DIR_DEFAULT="${CMAKE_INSTALL_PREFIX}/share/asgend/docs/connector-sdk")
+install(DIRECTORY docs/connector-sdk/ DESTINATION share/asgend/docs/connector-sdk)
+install(DIRECTORY connector-sdk/ DESTINATION share/asgend/connector-sdk)
 target_compile_options(asgend-mcp PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
 # Connector SDK for C and its examples. Example Connectors are built next to
 # copies of their manifests in connector-examples/c/<name>/.
@@ -363,6 +366,8 @@ add_test(NAME connector_sdk_examples COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURC
 set_tests_properties(connector_sdk_examples PROPERTIES TIMEOUT 300)
 add_test(NAME connector_tool COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_connector_tool.py ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
 set_tests_properties(connector_tool PROPERTIES TIMEOUT 600)
+add_test(NAME connector_docs COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_connector_docs.py ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR})
+set_tests_properties(connector_docs PROPERTIES TIMEOUT 300)
 add_test(NAME mcp_oauth COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_mcp_oauth.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(mcp_oauth PROPERTIES TIMEOUT 120)
 add_test(NAME memory_eviction_e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_eviction.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})

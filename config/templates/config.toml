@@ -42,6 +42,13 @@ selection_retries = 2           # extra decision-model attempts after an invalid
 catalog_max_files = 48          # larger catalogs are preselected by BM25 for {{FILES}}
 preview_lines = 12              # lines of each file shown to the decision model
 
+[connectors]                    # Connector runtime (spec §10; docs/connector-sdk)
+enabled = true
+# dirs = ["~/.config/asgend/connectors"]   # one sub-directory with connector.json per Connector
+# disabled = ["builtin.cli"]                # ids the host refuses (dogfooding: replace a built-in)
+hook_timeout_ms = 2000          # default per hook; a slower hook is skipped
+hook_timeout_max_ms = 10000     # cap for the timeouts Connectors ask for
+
 [memory]                        # model memory planner; reloaded on SIGHUP
 reserve_mb = -1                 # OS reserve; -1 = automatic (12.5% of RAM, 768..4096 MB)
 gpu_mode = "auto"               # auto | uma | discrete | none (override detection)

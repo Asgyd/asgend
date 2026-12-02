@@ -183,6 +183,19 @@ def main() -> int:
             assert classified["class"] == "low" and classified["overridden_by"] == "connector", classified
             print("[connectors] hooks (block, rewrite, override, sign): ok", flush=True)
 
+            # Benchmark: hook round trips (host -> Python Connector -> host) on 10 tasks.
+            durations, task_times = [], []
+            for i in range(10):
+                started = time.monotonic()
+                final, events = finish(port, submit(port, f"benchmark {i} MOCK_CLASS=low MOCK_TIER=high"))
+                task_times.append(time.monotonic() - started)
+                durations += [e["payload"]["duration_ms"] for e in events if e["type"] == "connector_hook"]
+            durations.sort()
+            p50, p95 = durations[len(durations) // 2], durations[int(len(durations) * 0.95) - 1]
+            print(f"[connectors] benchmark: {len(durations)} hook calls, p50 {p50} ms, p95 {p95} ms; "
+                  f"task with 3 hooks {sorted(task_times)[5] * 1000:.0f} ms median", flush=True)
+            assert p95 < 200, durations
+
             # ---- capability for agents, source and sink ----
             approve(port, "example.word-tools")
             args = '{"text":"one\\u0020two\\u0020three\\u0020four"}'   # MOCK_ARGS ends at whitespace

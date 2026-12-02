@@ -9,7 +9,7 @@
 | 3 | Оркестратор: 4 инструкции параллельно, классификация, гибкий агент | **выполнена** (отчёт ниже) | классификация класс/тип/тир, 4 параллельные выборки с `{{FILES}}` и JSON Schema, гибкий агент, «tools» и предсозданные агенты удалены | предотбор через `asgend_mem` → фаза 10; профили подзадач → фаза 4 |
 | 4 | Decomposition + Formalization, понижение мощности, `asgend.dispatch` | **выполнена** (отчёт ниже) | поток по классу, formalization loop с контрактами и агентом на подзадачу, `route_agent`, `check_downscale`, финальная проверка, `asgend.dispatch` (JSON-RPC) | dispatch в MCP-сервере → фаза 5; параллельное исполнение подзадач → после фазы 7 |
 | 5 | MCP полностью | **выполнена** (отчёт ниже) | клиент 2026-07-28: discover, input_required (roots/sampling/elicitation), progress, listen/list_changed, подписки на ресурсы, отмена, OAuth 2.x; сервер `asgend-mcp`; conformance с официальным SDK | listen по HTTP (долгий SSE); память как ресурс → фаза 10 |
-| 6 | Connector runtime + SDK + документация | нет | — | всё |
+| 6 | Connector runtime + SDK + документация | **выполнена** (отчёт ниже) | рантайм (одобрение, разрешения, процесс/внешний/библиотека), вкладки, file.open, хуки, ноды, capabilities, источники/приёмники; SDK C/Python/TypeScript; `asgend-connector new/check/test`; документация для людей и агентов; CLI — Connector `builtin.cli` | отрисовка вкладок в клиентах → фаза 8/13; selection/capture → 6b/13; песочница процессов → 7 |
 | 6b | `asgend-mcp-ui` | нет | — | всё |
 | 7 | Песочница + чекпоинты/откаты | частично | изоляция MCP (seccomp, Landlock, rlimits) | чекпоинты CoW/git, журнал действий, откаты |
 | 8 | libtui (+GPU) + CLI | частично | libtui с дифф-рендером, плитки, вопросы, /session | без рамок, Catppuccin, GPU-бэкенд, правая панель вкладок |
@@ -158,4 +158,39 @@
 - Схема `diagrams/asgend_architecture.drawio` обновлена: клиент MCP, OAuth, `asgend-mcp`.
 
 **Следующий шаг.** Фаза 6: Connector runtime + SDK + документация для агентов (§10).
+
+## Отчёт: фаза 6
+
+**Сделано.**
+- Протокол Connector'а описан один раз — `connector-sdk/schemas/` (D-029): демон и `asgend-connector` встраивают эти файлы и проверяют ими вызовы, ответы и patch'и; справочник, `errors.md`, схемы по методам и хукам, `llms.txt`, `llms-full.txt` и skills генерируются из них. Валидатор подмножества JSON Schema — `src/jsonschema.c`.
+- Connector runtime (`src/connector.c`, D-030…D-032):
+  - обнаружение манифестов (`connector.json`/`connector.toml`) в `[connectors] dirs`, некорректные — состояние `invalid` с путями и подсказками;
+  - одобрение владельцем (`connector.approve/revoke/reload`), токены внешних Connector'ов (хранится SHA-256), integrity, deny-by-default для каждого метода демона;
+  - транспорты: процесс (socketpair как stdio), внешний (Unix-сокет/TCP), библиотека (C ABI `asgend_connector.h`);
+  - супервизор: запуск с учётом зависимостей, ping каждые 10 с, перезапуск с нарастающей паузой, лимит перезапусков, остановка через `connector.shutdown`;
+  - вкладки, команды, элементы статуса, обработчики файлов, хуки оркестратора (8 точек), ноды, capabilities для агентов, knowledge/skills, источники и приёмники; события на потоке (`_connectors`), журнал аудита.
+- Конвейер: хуки в оркестраторе, `api_type = "connector"` в LLM-клиенте, функции `cap__…` в профиле агента, записи Connector'ов в каталогах выборок, приёмники и `on_complete`/`on_error` после итогового статуса; блокировка не повторяется.
+- Dogfooding (D-033): `asgend-cli` работает как Connector `builtin.cli`; при `disabled = ["builtin.cli"]` его заменяет внешний `mini_cli`. Подкоманды `asgend-cli connector list|approve|revoke|reload|new|check|test`.
+- SDK (D-034): Python, TypeScript, C (+ C ABI); 11 примеров (Python 5, C 3, TypeScript 3); `asgend-connector new` (3 языка × 4 вида), `check --json`, `test` против mock-хоста.
+- Документация: `docs/connector-sdk/` — концепции, quickstart, справочник протокола и манифеста, 6 руководств, жизненный цикл и отладка, безопасность и публикация, примеры, версии; `agents/` — `AGENTS.md` (120 строк), `llms.txt`, `llms-full.txt`, 10 рецептов, схемы, `errors.md`, `checklist.md`; публикация как MCP-ресурсы `asgend://docs/connector-sdk/...` через `asgend-mcp` и как skills `skills/connector_sdk/*`.
+
+**Проверено.**
+- Release с `-Werror` и Debug с ASan/UBSan — без предупреждений; полный `ctest` — зелёный в обеих сборках (результаты ниже в коммите).
+- `connector_runtime_acceptance` (приёмка фазы): внешний Connector добавляет вкладку, обработчик `.hello` (открытие файла меняет вкладку), команду и элемент статуса; хуки блокируют (без повторов), переписывают задачу, меняют класс, подписывают результат; capability вызывается агентом после выбора `select_mcp`; источник и приёмник доставляют результат во вкладку; нода `connector-echo` отвечает задаче тира fast; таймаут хука (150 мс) пропущен, задача завершена; отказы `-32003/-32004/-32010/-32602`; перезапуск после SIGKILL с повторной регистрацией вкладки; отзыв одобрения выключает модели; встроенный CLI работает как `builtin.cli`, отключается и заменяется внешним Connector'ом.
+- `connector_sdk_examples`: C (вкладка, нода, библиотечный хук в процессе демона) и TypeScript (HTML-вкладка, хук `pre_dispatch`, нода) против настоящего хоста.
+- `connector_tool`: 11 примеров проходят mock-хост; 12 шаблонов `new` проходят `check` и `test`; `check --json` находит ошибки манифеста с подсказками, расхождение разрешений и integrity; `test` ловит вызов вне схемы.
+- `connector_docs`: сгенерированное актуально; все 10 рецептов извлекаются из Markdown и проходят `check` и `test`; ссылки `llms.txt` существуют; разрешения рантайма совпадают со схемой.
+- `jsonschema_unit`: валидатор на настоящих схемах, подсказки, ветви `oneOf`, межфайловые `$ref`.
+- `asgend_mcp_conformance`: документация читается клиентом SDK MCP как ресурс, выход за каталог отклоняется.
+- Бенчмарки: проверка манифеста 23 мкс; хук «хост → Python-Connector → хост» p50 0 мс, p95 1 мс (30 вызовов), задача с тремя хуками — 54 мс медиана; `asgend-connector test` — 0,85 с на Connector.
+
+**Отклонения.**
+- Клиенты пока не рисуют вкладки Connector'ов: рантайм отдаёт их через `ui.panels.list` и события, отрисовка в CLI/WebUI/Flutter — фазы 8 и 13. Встроенным Connector'ом пока сделан только CLI; WebUI, ноды, LSP, голос — фаза 13.
+- `selection.*`, `ui.surface.describe/capture` не входят в SDK 1.0 (фазы 6b и 13); рецепт `selection_and_capture` описывает, что доступно сейчас.
+- Изоляция процессных Connector'ов — отдельный процесс, своя сессия, чистое окружение и rlimits; namespaces/seccomp/Landlock — с общей библиотекой песочницы (фаза 7). Подпись манифеста — только integrity-хэш.
+- Транспорт WebSocket не реализован (stdio, Unix-сокет, TCP есть). `task.chain` выражается приёмником, который ставит следующую задачу.
+- `memory.query` — с `asgend-mem` (фаза 10).
+- Бенчмарк «агент пишет Connector по заданию» на реальной модели не проводился (нет модели в среде); вместо него каждый рецепт исполняется тестом. Прогон на моделях — фаза 13b.
+
+**Следующий шаг.** Фаза 6b: `asgend-mcp-ui` — снимки и дерево интерфейса Connector'ов, headless-рендер.
 

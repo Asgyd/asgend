@@ -107,6 +107,14 @@ CLIENT = textwrap.dedent('''
             out["health"] = json.loads(health.contents[0].text)
             task = await client.read_resource(f"asgend://task/{task_id}")
             out["task_resource_status"] = json.loads(task.contents[0].text)["status"]
+            if "asgend://docs/connector-sdk/agents/AGENTS.md" in out["resources"]:
+                agents = await client.read_resource("asgend://docs/connector-sdk/agents/AGENTS.md")
+                out["docs"] = agents.contents[0].text.splitlines()[0]
+                try:
+                    await client.read_resource("asgend://docs/connector-sdk/../../etc/passwd")
+                    out["docs_escape"] = "accepted"
+                except Exception as exc:
+                    out["docs_escape"] = type(exc).__name__
             try:
                 await client.read_resource("asgend://nowhere")
                 out["missing_resource"] = "accepted"
@@ -138,6 +146,10 @@ def check(result: dict, expected_version: str, label: str) -> None:
     assert set(result["health"]) <= {"tasks_by_status", "workers", "draining", "active_connections", "protocol"}, result["health"]
     assert result["health"]["workers"] == 2 and "model_status" not in result["health"], result["health"]
     assert result["task_resource_status"] == "completed", result
+    if label.startswith("stdio"):
+        assert result.get("docs") == "# AGENTS.md — writing an ASGEND Connector", result.get("docs")
+        assert result["docs_escape"] != "accepted", result
+        assert "asgend://docs/connector-sdk/{path}" in result["templates"], result["templates"]
     print(f"[asgend-mcp] {label}: ok", flush=True)
 
 
@@ -207,7 +219,7 @@ def main() -> int:
             env = dict(os.environ, ASGEND_TOKEN="integration-secret")
             env.pop("ASGEND_SOCKET", None)
             socket_path = str(tmp / "runtime.sock")
-            stdio = {"command": str(SERVER), "args": ["stdio", "--socket", socket_path],
+            stdio = {"command": str(SERVER), "args": ["stdio", "--socket", socket_path, "--docs", str(PROJECT / "docs" / "connector-sdk")],
                      "env": {"ASGEND_TOKEN": "integration-secret"}}
             check(run_client(stdio, "auto", env), "2026-07-28", "stdio 2026-07-28")
             check(run_client(stdio, "legacy", env), "2025-11-25", "stdio initialize")

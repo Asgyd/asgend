@@ -54,9 +54,16 @@ def extract_c_function(text: str, signature: str) -> str:
 
 
 def runtime_ops(root: Path = ROOT) -> set[str]:
+    """Operations of server_execute() (server_handle_request() authenticates and
+    delegates to it) plus the Connector runtime's connectors_handle_op()."""
     text = (root / "src/server.c").read_text(encoding="utf-8")
-    body = extract_c_function(text, "json_object *server_handle_request(Runtime *rt, json_object *request)")
-    return set(re.findall(r'strcmp\(op,\s*"([a-z_]+)"\)\s*==\s*0', body))
+    definition = text.index("\nstatic json_object *server_execute(Runtime *rt, json_object *request) {")
+    body = extract_c_function(text[definition:], "server_execute(Runtime *rt, json_object *request)")
+    ops = set(re.findall(r'strcmp\(op,\s*"([a-z_]+)"\)\s*==\s*0', body))
+    connector = (root / "src/connector.c").read_text(encoding="utf-8")
+    handler = extract_c_function(connector, "json_object *connectors_handle_op(Runtime *rt, const char *op, json_object *request)")
+    ops |= {op for op in re.findall(r'!strcmp\(op,\s*"([a-z_]+)"\)', handler) if op not in ("connector_", "ui_")}
+    return ops
 
 
 def parse_documented_ops(text: str) -> list[str]:

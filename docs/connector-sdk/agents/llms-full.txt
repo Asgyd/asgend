@@ -1,0 +1,1693 @@
+# ASGEND Connector SDK 1.0.0 — full text
+
+Generated from docs/connector-sdk and connector-sdk/schemas. Sections are separated by lines of '='.
+
+==============================================================================
+AGENTS.md
+==============================================================================
+# AGENTS.md — writing an ASGEND Connector
+
+You are writing a **Connector**: a small program that plugs into the ASGEND host. Read this file, pick one recipe, copy it, change it, check it, test it. Do not read the host's source code: everything you need is here.
+
+## 1. What a Connector is
+
+- A directory with `connector.json` (the manifest) and a program (`main.py`, `main.ts` or a C binary).
+- The host starts the program; stdin/stdout carry JSON-RPC 2.0, **one JSON object per line**. Logs go to **stderr**, never stdout.
+- The program calls `connector.hello` first, then registers what it offers, then answers the host's requests until `connector.shutdown`.
+- Every method needs a **permission** listed in the manifest. Missing permission → error `-32003`.
+
+## 2. Choose the type
+
+| The task says | Type | Recipe |
+|---|---|---|
+| show something in a tab / panel / sidebar | panel | `recipes/panel_tab.md` |
+| open files of type X | file handler | `recipes/file_open_handler.md` |
+| check, rewrite, block or re-route tasks | orchestrator hook | `recipes/orchestrator_hook.md` |
+| bring a model / an LLM endpoint | node | `recipes/node_provider.md` |
+| tasks come from somewhere outside | source | `recipes/task_source.md` |
+| results must go somewhere | sink | `recipes/output_sink.md` |
+| agents need a new function | capability | `recipes/agent_capability.md` |
+| agents need reference text or a skill | knowledge / skills | `recipes/knowledge_provider.md` |
+| react to the user's selection, capture the UI | selection and capture | `recipes/selection_and_capture.md` |
+| an existing MCP server should become a Connector | wrap MCP | `recipes/wrap_mcp.md` |
+
+Several types can live in one Connector: add each one's permissions.
+
+## 3. Work in this order
+
+1. Create: `asgend-connector new <dir> --id vendor.name --lang python --kind panel|hook|node|capability`
+   (or copy the recipe's files). Python is the simplest; the SDK file is copied next to `main.py`.
+2. Edit `main.py` following the recipe. Keep the manifest's `permissions` exactly what the code uses.
+3. Check: `asgend-connector check <dir> --json` → fix every error; each has `path`, `message` and `hint`.
+4. Test: `asgend-connector test <dir> --json` → every check must be `"ok": true`.
+5. Tell the user to run `asgend-cli connector approve <id>`.
+
+Repeat 3–4 after every change. `"ok": true` from both commands means the host will accept the Connector.
+
+## 4. The manifest
+
+```json
+{
+  "id": "vendor.name",
+  "name": "Readable name",
+  "description": "One sentence for people.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["ui.panel"]
+}
+```
+
+- `id`: lowercase, dotted, at least two parts: `vendor.name`.
+- `version`: `X.Y.Z`. `sdk_version`: `"1.0"`.
+- Add `"agent_description"` when you provide capabilities.
+- Full schema: `schemas/manifest.schema.json`.
+
+## 5. The Python SDK in five lines
+
+```python
+from asgend_connector import Connector, ConnectorError
+conn = Connector("vendor.name")
+@conn.on("ui.command.run")                  # host -> Connector request; return the result dict
+def run(params): return {"text": "hi"}
+@conn.hook("pre_classify")                  # orchestrator hook; return None to continue
+def hook(task_id, payload): return None
+conn.start()                                # connect + connector.hello + register hooks
+conn.call("ui.command.register", {"command": "/hi", "description": "Say hi"})   # Connector -> host
+conn.wait()                                 # serve requests until shutdown
+```
+
+Raise `ConnectorError(code, message)` in a handler to answer with an error. TypeScript: `conn.on(...)`, `conn.hook(name, fn)`, `await conn.start()`, `await conn.call(...)`, `await conn.wait()`. C: see `examples/c/`.
+
+## 6. Permissions you will need
+
+| Method you call | Permission |
+|---|---|
+| `ui.panel.register`, `ui.panel.update`, `ui.panel.unregister` | `ui.panel` |
+| `ui.command.register` | `ui.command` |
+| `ui.status.set` | `ui.status` |
+| `file.open_handler.register` | `file.open_handler` |
+| `hooks.register` with hook H | `hooks.H`; answering `block` also needs `orchestrator.block` |
+| `node.provide` | `node.provide` |
+| `capability.provide` | `capability.provide` |
+| `knowledge.provide` / `skills.provide` | `knowledge.provide` / `skills.provide` |
+| `source.register` | `source.register` |
+| `sink.register` | `sink.register` |
+| `task.submit` | `task.submit` |
+| `task.status`, `task.events`, `task.list` | `task.read` |
+| `events.subscribe` | `events.subscribe` |
+
+Full table: `llms-full.txt`, section "Permissions".
+
+## 7. Requests the host sends you
+
+| Method | When | Answer |
+|---|---|---|
+| `hook.invoke` | a registered hook runs | `{"action": "continue"}` / `{"action": "modify", "patch": {...}}` / `{"action": "block", "reason": "..."}` |
+| `file.open` | a client opens your file type | `{"title"?, "text" or "html" or "url"}` |
+| `ui.command.run` | a user runs your command | `{"text": "..."}` |
+| `node.complete` | a task uses your model | `{"content": "..."}` |
+| `capability.invoke` | an agent calls your function | `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}` |
+| `sink.deliver` | a matching task finished | `{}` |
+| `connector.ping` | health check every 10 s | `{}` (the SDK answers) |
+| `connector.shutdown` | the host stops you | `{}` then exit (the SDK does it) |
+
+## 8. Do not
+
+- Do not print to stdout; use stderr or `conn.log(...)`.
+- Do not call any method before `connector.hello` (`conn.start()` does it first).
+- Do not request permissions you do not use; `check` warns about them.
+- Do not block for long in hooks: the default timeout is 2000 ms, then the hook is skipped.
+- Do not invent methods or fields: everything not in `schemas/protocol.json` is rejected with `-32601` or `-32602`.
+- Do not store secrets in the manifest; read them from the environment.
+- Do not edit the SDK file you vendored.
+
+## 9. When something fails
+
+Look the error code up in `errors.md`: each code has the cause and the exact fix. Before you finish, go through `checklist.md`.
+
+==============================================================================
+concepts.md
+==============================================================================
+# Concepts
+
+## What a Connector is
+
+A Connector is a program (or a shared library) with a manifest, `connector.json`. The ASGEND host discovers manifests in the directories of `[connectors] dirs` (default `~/.config/asgend/connectors`, one sub-directory per Connector), the user approves the permissions the manifest asks for, and the host starts the Connector. From then on the two talk JSON-RPC 2.0 over one connection: the Connector calls host methods (register a tab, a hook, a node...), the host calls Connector methods (run a hook, open a file, complete a chat...).
+
+## Transports
+
+| `transport.type` | Who starts it | Connection |
+|---|---|---|
+| `process` (default choice) | the host | the Connector's stdin/stdout; `ASGEND_CONNECTOR_TRANSPORT=stdio` is set |
+| `external` | you | the host's Unix socket (`server.unix_socket.path`) or TCP port; `connector.hello` carries the token printed at approval |
+| `library` | the host, in process | the C ABI in `asgend_connector.h`; the same JSON-RPC messages as text |
+
+All three speak the same messages, so the code moves between transports unchanged. Use `process` unless the Connector must run elsewhere (`external`) or a hook must answer in microseconds (`library`; a crash takes the daemon down).
+
+## What a Connector can do
+
+| Extension point | Methods | Permission |
+|---|---|---|
+| Tabs of the right-hand panel | `ui.panel.register/update/unregister` | `ui.panel` |
+| Slash commands, status items | `ui.command.register`, `ui.status.set` | `ui.command`, `ui.status` |
+| Open files of its type | `file.open_handler.register` → host calls `file.open` | `file.open_handler` |
+| Orchestrator hooks | `hooks.register` → host calls `hook.invoke` | `hooks.<hook>`, to block also `orchestrator.block` |
+| Models | `node.provide` → host calls `node.complete` (or uses your OpenAI-compatible URL) | `node.provide` |
+| Functions for agents | `capability.provide` → host calls `capability.invoke` | `capability.provide` |
+| Knowledge and skills for agents | `knowledge.provide`, `skills.provide` | same names |
+| Task sources and result sinks | `source.register` + `task.submit`, `sink.register` → host calls `sink.deliver` | `source.register`, `task.submit`, `sink.register` |
+| Act as a client | `task.*`, `events.subscribe`, `workspace.*`, `ui.panels.list`, ... | `task.submit`, `task.read`, `events.subscribe`, `files.read`, `ui.client`, ... |
+
+## Orchestrator hooks
+
+| Hook | When | May change | May block |
+|---|---|---|---|
+| `pre_classify` | before classification | the task text | yes |
+| `post_classify` | after classification | class, type, tier | yes |
+| `pre_select` | before the agent's four resource selections | add skills, knowledge, system prompts, MCP entries | yes |
+| `post_select` | after the profile is assembled | add resources, remove functions, change the model | yes |
+| `pre_dispatch` | before each subtask reaches its agent | the subtask text | yes |
+| `post_agent` | after an agent answered | result, solved, compaction | no |
+| `on_error`, `on_complete` | the task finished | — (observe) | no |
+
+Hooks run in priority order (higher first, ties by Connector id); each sees the payload as changed by the previous ones. A hook that fails, answers outside the schema or exceeds its timeout (default 2000 ms, capped by `[connectors] hook_timeout_max_ms` and the manifest's `limits.hook_timeout_ms`) is skipped: it never stops a task. A block stops the task with the reason; it is not retried.
+
+## Permissions: deny by default
+
+Every method needs a permission; the manifest lists them; the user approves the list (`asgend-cli connector approve <id>`). Approval covers the id, transport, permissions and integrity hash: a new version with the same ones keeps its approval, a changed list needs approval again. Owner-only operations (approving Connectors, changing permissions) are never available to a Connector.
+
+## Lifecycle
+
+discover → (pending approval) → approve → start → `connector.hello` → registrations → running → health checks (`connector.ping` every 10 s) → stop / crash → restart with back-off (`limits.max_restarts`, default 5) → reload. Everything a Connector registered disappears when it disconnects and comes back when it registers again.
+
+## Events
+
+The host emits `connector.state`, `connector.panel_added`, `connector.panel_updated`, `connector.panel_removed` and `connector.status_changed` on the event stream (task id `_connectors`), and task events `connector_hook`, `connector_hook_failed`, `task_blocked` and `task_rewritten` for hooks.
+
+==============================================================================
+recipes/agent_capability.md
+==============================================================================
+# Recipe: a function for agents (capability)
+
+Use when the task says: agents should be able to call X; give the agent a new ability.
+
+Permission: `capability.provide`; the manifest needs `agent_description`.
+
+```json title=connector.json
+{
+  "id": "example.unit-converter",
+  "name": "Unit converter",
+  "description": "Converts lengths between units for agents.",
+  "agent_description": "Converts lengths exactly between millimetres, centimetres, metres, kilometres, inches and feet. Use it whenever a task needs a unit conversion.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["capability.provide"]
+}
+```
+
+```python title=main.py
+from asgend_connector import Connector
+
+conn = Connector("example.unit-converter")
+METRES = {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "in": 0.0254, "ft": 0.3048}
+
+
+@conn.on("capability.invoke")
+def invoke(params):
+    args = params["arguments"]
+    if params["name"] != "convert_length":
+        return {"ok": False, "error": "unknown function"}
+    if args["from_unit"] not in METRES or args["to_unit"] not in METRES:
+        return {"ok": False, "error": "units must be one of " + ", ".join(METRES)}
+    value = args["value"] * METRES[args["from_unit"]] / METRES[args["to_unit"]]
+    return {"ok": True, "result": {"value": round(value, 6), "unit": args["to_unit"]}}
+
+
+conn.start()
+conn.call("capability.provide", {
+    "name": "convert_length",
+    "description": "Convert a length. Returns {value, unit}.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"value": {"type": "number"},
+                       "from_unit": {"type": "string", "enum": list(METRES)},
+                       "to_unit": {"type": "string", "enum": list(METRES)}},
+        "required": ["value", "from_unit", "to_unit"]}})
+conn.wait()
+```
+
+Expected `test` output includes `PASS capability.invoke convert_length`.
+
+How agents get it: the decision model sees your Connector in the MCP catalog as `connector/example.unit-converter.md` (from `agent_description` and the function list) and selects it when it fits; the agent then has the function `cap__example_unit_converter__convert_length`.
+
+Typical errors:
+- `check`: `a Connector that provides capabilities needs agent_description` → add it.
+- `-32602 cap__<connector>__<name> must fit in 64 characters` → shorten the name.
+- `arguments do not match the schema` (seen by the agent) → the schema is enforced before your handler; make it say what you need.
+
+==============================================================================
+recipes/file_open_handler.md
+==============================================================================
+# Recipe: open files of your type
+
+Use when the task says: open / preview / view files with extension X (or MIME type Y) in ASGEND.
+
+Permissions: `ui.panel`, `file.open_handler`.
+
+```json title=connector.json
+{
+  "id": "example.csv-viewer",
+  "name": "CSV viewer",
+  "description": "Shows .csv files as a table in a tab.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["ui.panel", "file.open_handler"]
+}
+```
+
+```python title=main.py
+import csv
+import html
+from pathlib import Path
+from asgend_connector import Connector
+
+conn = Connector("example.csv-viewer")
+
+
+@conn.on("file.open")
+def open_csv(params):
+    path = Path(params["path"])
+    with path.open(newline="", encoding="utf-8", errors="replace") as f:
+        rows = list(csv.reader(f))[:200]
+    body = "".join("<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in row) + "</tr>" for row in rows)
+    return {"title": path.name, "html": f"<table>{body}</table>"}
+
+
+conn.start()
+conn.call("ui.panel.register", {"panel_id": "table", "title": "CSV", "kind": "html", "html": "<p>Open a .csv file.</p>"})
+conn.call("file.open_handler.register", {"handler_id": "csv", "panel_id": "table",
+                                         "extensions": [".csv"], "mime_types": ["text/csv"]})
+conn.wait()
+```
+
+Expected `test` output includes `PASS file.open .csv`.
+
+How it is used: a client calls `ui.file.open {path}`; the host finds your handler by extension (case-insensitive) or MIME type, sends you `file.open {handler_id, panel_id, path}`, applies your answer (`title`, and one of `text`, `html`, `url`) to the panel and shows it.
+
+Typical errors:
+- `-32004 register the panel before the handler` → call `ui.panel.register` first.
+- `-32602 /extensions/0 must match the pattern` → extensions start with a dot: `".csv"`.
+- Escape file content you put into HTML (`html.escape`): files are untrusted.
+
+==============================================================================
+recipes/knowledge_provider.md
+==============================================================================
+# Recipe: knowledge and skills for agents
+
+Use when the task says: agents should know about X (reference text, a style guide, a how-to).
+
+Permissions: `knowledge.provide` and/or `skills.provide`.
+
+```json title=connector.json
+{
+  "id": "example.style-guide",
+  "name": "Style guide",
+  "description": "Gives agents the team's writing style guide and a review skill.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["knowledge.provide", "skills.provide"]
+}
+```
+
+```python title=main.py
+from asgend_connector import Connector
+
+conn = Connector("example.style-guide")
+
+conn.start()
+conn.call("knowledge.provide", {
+    "name": "writing-style",
+    "title": "Team writing style",
+    "description": "Rules for tone, headings and terminology in customer-facing texts.",
+    "content": "# Team writing style\n\n- Plain words, short sentences.\n- Headings in sentence case.\n- Say 'workspace', never 'project folder'.\n"})
+conn.call("skills.provide", {
+    "name": "style-review",
+    "title": "Review a text against the style guide",
+    "description": "Steps to review a customer-facing text for tone and terminology.",
+    "content": "1. Read the text once for meaning.\n2. Mark sentences over 25 words.\n3. Replace forbidden terms.\n4. Report the changes as a list.\n"})
+conn.wait()
+```
+
+Expected `test` output: `PASS registrations: {"knowledge.provide":1,"skills.provide":1}`.
+
+Notes:
+- Entries join the catalogs the decision model chooses from (`connector/<id>/<name>.md` for knowledge, `connector/<id>/<name>` for skills). Write `title` and `description` so the right tasks pick them.
+- Calling `provide` again with the same `name` replaces the entry; entries disappear when the Connector stops.
+- Content is limited to 60 000 characters; knowledge goes into the agent's prompt as reference data.
+
+Typical errors:
+- `-32602 /description must be at most 390 characters` → shorten it.
+
+==============================================================================
+recipes/node_provider.md
+==============================================================================
+# Recipe: a node that provides models
+
+Use when the task says: make my model / LLM / endpoint available to ASGEND.
+
+Permission: `node.provide`.
+
+```json title=connector.json
+{
+  "id": "example.rules-model",
+  "name": "Rules model",
+  "description": "A tiny rule-based model that answers greetings.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["node.provide"]
+}
+```
+
+```python title=main.py
+from asgend_connector import Connector
+
+conn = Connector("example.rules-model")
+
+
+def last_user_text(messages):
+    for message in reversed(messages):
+        if message.get("role") == "user" and isinstance(message.get("content"), str):
+            return message["content"]
+    return ""
+
+
+@conn.on("node.complete")
+def complete(params):
+    text = last_user_text(params["messages"])
+    answer = "Hello!" if "hello" in text.lower() else "I only answer greetings."
+    return {"content": answer}
+
+
+conn.start()
+conn.call("node.provide", {"node_id": "rules", "protocol": "connector",
+                           "models": [{"id": "rules-greeter", "name": "Rules greeter", "tier": "ultra-fast"}]})
+conn.wait()
+```
+
+Expected `test` output includes `PASS node.complete rules-greeter: Hello!`.
+
+For an OpenAI-compatible server use `"protocol": "openai", "base_url": "http://host:8000/v1", "api_key_env": "MY_KEY"` and no `node.complete` handler: the host calls the endpoint itself.
+
+Notes:
+- `messages` and `functions` use the OpenAI chat format; answer `{"content": ...}` or `{"content": "", "tool_calls": [...]}`.
+- `tier`: `ultra-fast`, `fast`, `medium`, `small`, `large`, `high` — tasks of that tier may use the model.
+
+Typical errors:
+- `-32009 model id '...' is already used by another node` → choose a unique id.
+- `-32602 /models/0/id must match the pattern` → letters, digits, `_`, `-` only.
+- `protocol "openai" needs base_url` → add it.
+
+==============================================================================
+recipes/orchestrator_hook.md
+==============================================================================
+# Recipe: an orchestrator hook
+
+Use when the task says: check, rewrite, re-route or block tasks; enforce a policy; add something to every result.
+
+Permissions: `hooks.<hook>` for each hook you register; `orchestrator.block` if you answer `block`.
+
+```json title=connector.json
+{
+  "id": "example.secret-guard",
+  "name": "Secret guard",
+  "description": "Blocks tasks that contain secrets and marks urgent tasks as fast.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["hooks.pre_classify", "hooks.post_classify", "orchestrator.block"],
+  "limits": {"hook_timeout_ms": 1000}
+}
+```
+
+```python title=main.py
+import re
+from asgend_connector import Connector
+
+conn = Connector("example.secret-guard")
+SECRET = re.compile(r"(api[_-]?key|password)\s*[:=]\s*\S+", re.IGNORECASE)
+
+
+@conn.hook("pre_classify", priority=100, timeout_ms=500)
+def guard(task_id, payload):
+    if SECRET.search(payload.get("task", "")):
+        return {"action": "block", "reason": "the task contains a secret; remove it and submit again"}
+    return None
+
+
+@conn.hook("post_classify")
+def urgent(task_id, payload):
+    if "URGENT" in payload.get("task", ""):
+        return {"action": "modify", "patch": {"tier": "fast"}}
+    return None
+
+
+conn.start()
+conn.wait()
+```
+
+Expected `test` output includes `PASS hook pre_classify: continue (1 ms)` and `PASS hook post_classify: continue (1 ms)`.
+
+Hooks, payloads and allowed patches:
+
+| Hook | Payload | Patch | Block |
+|---|---|---|---|
+| `pre_classify` | task, session_id, source | task | yes |
+| `post_classify` | task, classification | class, type, tier | yes |
+| `pre_select` | task, classification | add {skills, knowledge, system_prompts, mcp} | yes |
+| `post_select` | task, profile | add, remove_functions, model_id | yes |
+| `pre_dispatch` | subtask_id, title, task, tier, contract | task | yes |
+| `post_agent` | subtask_id, solved, result, compaction | result, solved, compaction | no |
+| `on_error` / `on_complete` | error / status, agent_results | — | no |
+
+Typical errors:
+- `-32003 permission denied: this needs "hooks.post_classify"` → add the hook's permission.
+- `connector_hook_failed: invalid patch` → the patch has a field the hook does not allow (see the table).
+- `block needs the permission orchestrator.block` → add it, or answer `modify` instead.
+- `no answer within 500 ms` → the hook was skipped; make it faster or raise `timeout_ms` (max 10000).
+
+==============================================================================
+recipes/output_sink.md
+==============================================================================
+# Recipe: send results somewhere (sink)
+
+Use when the task says: when a task finishes, send / save / post the result somewhere; chain tasks.
+
+Permission: `sink.register`.
+
+```json title=connector.json
+{
+  "id": "example.result-log",
+  "name": "Result log",
+  "description": "Appends every finished task to a JSON-lines file.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["sink.register"]
+}
+```
+
+```python title=main.py
+import json
+import os
+from asgend_connector import Connector
+
+conn = Connector("example.result-log")
+LOG = os.environ.get("RESULT_LOG", "/tmp/asgend-results.jsonl")
+
+
+@conn.on("sink.deliver")
+def deliver(params):
+    results = (params.get("result") or {}).get("agent_results") or []
+    row = {"task_id": params["task_id"], "status": params["status"], "source": params.get("source", ""),
+           "result": results[0].get("result", "") if results else ""}
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+    return {}
+
+
+conn.start()
+conn.call("sink.register", {"sink_id": "log", "statuses": ["completed", "failed"]})
+conn.wait()
+```
+
+Expected `test` output includes `PASS sink.deliver log`.
+
+Notes:
+- Filters: `sources` (list of `<connector>/<source_id>`) and `statuses`; without them every finished task arrives.
+- Answer within 10 s; do slow delivery in a background thread.
+- To chain: inside `deliver`, call `task.submit` (needs `task.submit`) with the next step.
+
+Typical errors:
+- `-32602 /statuses/0 must be one of [...]` → use completed, completed_without_model, failed, cancelled.
+
+==============================================================================
+recipes/panel_tab.md
+==============================================================================
+# Recipe: a tab in the right-hand panel
+
+Use when the task says: show something in a tab, panel or sidebar of ASGEND.
+
+Permissions: `ui.panel` (plus `ui.command` for a command that refreshes it).
+
+```json title=connector.json
+{
+  "id": "example.clock-tab",
+  "name": "Clock tab",
+  "description": "A tab that shows the time when /clock runs.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["ui.panel", "ui.command"]
+}
+```
+
+```python title=main.py
+import time
+from asgend_connector import Connector
+
+conn = Connector("example.clock-tab")
+
+
+@conn.on("ui.command.run")
+def refresh(params):
+    now = time.strftime("%H:%M:%S")
+    conn.call("ui.panel.update", {"panel_id": "clock", "text": f"Time: {now}", "badge": "new"})
+    return {"text": f"Clock updated: {now}"}
+
+
+conn.start()
+conn.call("ui.panel.register", {"panel_id": "clock", "title": "Clock", "kind": "text", "text": "Run /clock"})
+conn.call("ui.command.register", {"command": "/clock", "description": "Show the time in the Clock tab"})
+conn.wait()
+```
+
+Steps: put `asgend_connector.py` next to `main.py`, then `asgend-connector check .` and `asgend-connector test .`.
+
+Expected `test` output:
+
+```
+PASS connector.hello
+PASS start and register
+PASS connector.ping
+PASS ui.command.run /clock: Clock updated: 12:00:00
+PASS connector.shutdown
+PASS exits after shutdown
+PASS registrations: {"ui.panel.register":1,"ui.command.register":1,"ui.panel.update":1}
+test example.clock-tab: ok
+```
+
+Notes:
+- `kind`: `text`, `html` (shown sanitized) or `url` (`http(s)://` or `asgend://`). The field named by `kind` is required.
+- `panel_id`: lowercase letters, digits, `-`, `_`; clients see `<connector id>/<panel_id>`.
+
+Typical errors:
+- `-32602 /kind must be one of ["url","html","text"]` → use one of these.
+- `-32602 a panel of kind "text" needs the field "text"` → add the content field.
+- `-32004 no such panel` on `ui.panel.update` → register the panel first, same `panel_id`.
+
+==============================================================================
+recipes/selection_and_capture.md
+==============================================================================
+# Recipe: the user's selection and UI capture
+
+Use when the task says: react to what the user selected, or capture how a panel looks.
+
+**Status in SDK 1.0:** `selection.*` events and `ui.surface.describe` / `ui.surface.capture` are not part of SDK 1.0. Selections arrive with the clients' Cowork features; panel snapshots arrive with `asgend-mcp-ui`. Do not call these methods: the host answers `-32601`.
+
+What works today:
+
+- **The user opens a file** → `file.open` (recipe `file_open_handler.md`) gives you the path; read the file and show it.
+- **The user runs a command with an argument** → `ui.command.run` gives you `args`; use it as the "selection" the user passes explicitly (for example `/explain lines 10-20`).
+- **Follow what tasks do** → `events.subscribe` (permission `events.subscribe`) streams every event, including `connector.panel_*`.
+
+Minimal pattern (command arguments as the selection):
+
+```json title=connector.json
+{
+  "id": "example.explain-selection",
+  "name": "Explain selection",
+  "description": "Explains the text the user passes to /explain in a tab.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["ui.panel", "ui.command"]
+}
+```
+
+```python title=main.py
+from asgend_connector import Connector
+
+conn = Connector("example.explain-selection")
+
+
+@conn.on("ui.command.run")
+def explain(params):
+    selection = params["args"].strip() or "(nothing selected)"
+    conn.call("ui.panel.update", {"panel_id": "explain", "text": f"Selected:\n{selection}\n\nWords: {len(selection.split())}"})
+    return {"text": "shown in the Explain tab"}
+
+
+conn.start()
+conn.call("ui.panel.register", {"panel_id": "explain", "title": "Explain", "kind": "text", "text": "Use /explain <text>"})
+conn.call("ui.command.register", {"command": "/explain", "description": "Explain the given text", "args_hint": "<text>"})
+conn.wait()
+```
+
+Expected `test` output includes `PASS ui.command.run /explain: shown in the Explain tab`.
+
+==============================================================================
+recipes/task_source.md
+==============================================================================
+# Recipe: an external source of tasks
+
+Use when the task says: tasks come from a mailbox, a queue, a webhook, a chat, a file drop.
+
+Permissions: `source.register`, `task.submit`, and `ui.command` here to trigger it by hand.
+
+```json title=connector.json
+{
+  "id": "example.drop-folder",
+  "name": "Drop folder",
+  "description": "Turns text files dropped into a folder into tasks.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["source.register", "task.submit", "ui.command"]
+}
+```
+
+```python title=main.py
+import os
+from pathlib import Path
+from asgend_connector import Connector
+
+conn = Connector("example.drop-folder")
+FOLDER = Path(os.environ.get("DROP_FOLDER", "/tmp/asgend-drop"))
+
+
+def submit_new_files():
+    submitted = []
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    for path in sorted(FOLDER.glob("*.txt")):
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            accepted = conn.call("task.submit", {"task": text, "source": "folder", "idempotency_key": path.name})
+            submitted.append(accepted["task_id"])
+        path.rename(path.with_suffix(".done"))
+    return submitted
+
+
+@conn.on("ui.command.run")
+def scan(params):
+    return {"text": f"submitted {len(submit_new_files())} task(s)"}
+
+
+conn.start()
+conn.call("source.register", {"source_id": "folder", "description": "Text files dropped into the folder"})
+conn.call("ui.command.register", {"command": "/scan-drop", "description": "Submit the dropped files as tasks"})
+conn.wait()
+```
+
+Expected `test` output includes `PASS ui.command.run /scan-drop: submitted 0 task(s)`.
+
+Notes:
+- Tasks carry the source `example.drop-folder/folder`; sinks can filter on it.
+- `idempotency_key` makes a re-submitted file a no-op.
+- For continuous polling run a background thread that calls `submit_new_files()` periodically.
+
+Typical errors:
+- `-32004 source "x" is not registered` → call `source.register` with that `source_id` first.
+- `-32003 permission denied: this needs "task.submit"` → add `task.submit`.
+
+==============================================================================
+recipes/wrap_mcp.md
+==============================================================================
+# Recipe: wrap an MCP server in a Connector
+
+Use when the task says: an existing MCP server should become a Connector (to add a tab, hooks or a node around it).
+
+If you only need the MCP server's functions for agents, do not write a Connector: add the server to `[mcp] servers` in the configuration. Wrap it when the server must live together with Connector features.
+
+Permission: `capability.provide` (plus whatever else you add).
+
+The Connector starts the MCP server over stdio, lists its tools and re-offers each one as a capability; `capability.invoke` becomes `tools/call`. The handshake below uses `initialize`, which servers of the 2024-11-05 … 2025-11-25 revisions and the official SDK servers accept.
+
+```json title=connector.json
+{
+  "id": "example.mcp-wrapper",
+  "name": "MCP wrapper",
+  "description": "Offers the functions of an MCP server (started over stdio) as Connector capabilities.",
+  "agent_description": "Functions of the wrapped MCP server; see each function's description.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["capability.provide"]
+}
+```
+
+```python title=main.py
+import json
+import os
+import shlex
+import subprocess
+import threading
+from asgend_connector import Connector
+
+# The MCP server to wrap; with MCP_SERVER unset this recipe wraps nothing (useful for the test).
+COMMAND = shlex.split(os.environ.get("MCP_SERVER", ""))
+conn = Connector("example.mcp-wrapper")
+
+
+class McpClient:
+    def __init__(self, command):
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.lock, self.next_id = threading.Lock(), 0
+
+    def request(self, method, params):
+        with self.lock:
+            self.next_id += 1
+            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}) + "\n")
+            self.proc.stdin.flush()
+            while True:
+                message = json.loads(self.proc.stdout.readline())
+                if message.get("id") == self.next_id:
+                    if "error" in message:
+                        raise RuntimeError(message["error"].get("message", "MCP error"))
+                    return message["result"]
+
+    def notify(self, method):
+        with self.lock:
+            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+            self.proc.stdin.flush()
+
+
+mcp = McpClient(COMMAND) if COMMAND else None
+
+
+@conn.on("capability.invoke")
+def invoke(params):
+    try:
+        result = mcp.request("tools/call", {"name": params["name"], "arguments": params["arguments"]})
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    text = "".join(block.get("text", "") for block in result.get("content", []) if block.get("type") == "text")
+    return {"ok": not result.get("isError", False), "result": text}
+
+
+conn.start()
+if mcp:
+    mcp.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "asgend-mcp-wrapper", "version": "1.0.0"}})
+    mcp.notify("notifications/initialized")
+    for tool in mcp.request("tools/list", {}).get("tools", []):
+        conn.call("capability.provide", {"name": tool["name"][:48].lower().replace("-", "_"),
+                                         "description": tool.get("description") or tool["name"],
+                                         "input_schema": tool.get("inputSchema") or {"type": "object"}})
+conn.wait()
+```
+
+Run it with `"env": {"MCP_SERVER": "python3 /path/to/server.py"}` in the manifest's transport.
+
+Notes:
+- Tool names must fit `^[a-z][a-z0-9_]{0,47}$`; the recipe lower-cases them; rename tools that still do not fit.
+- The MCP server runs inside your Connector's process group: it stops when the Connector stops.
+
+Typical errors:
+- `-32602 /name must match the pattern` → normalize the tool name as above.
+
+==============================================================================
+reference/protocol.md
+==============================================================================
+# Connector protocol reference (SDK 1.0.0)
+
+JSON-RPC 2.0 over one newline-delimited connection between the ASGEND host and a Connector. This file is the single source of the protocol: the host validates every call against it, `asgend-connector check` uses it, and the reference documentation is generated from it.
+
+Messages: JSON-RPC 2.0, one JSON object per line, UTF-8. Requests carry an `id` (string or integer); answers carry `result` or `error`. Params are validated against the schemas below; a mismatch is `-32602` with `error.data.errors` = `[{path, message, hint}]`.
+
+## Permissions
+
+| Permission | Grants |
+|---|---|
+| `ui.panel` | Register tabs of the right-hand panel (ui.panel.register, ui.panel.update, ui.panel.unregister). |
+| `ui.command` | Register slash commands (ui.command.register). |
+| `ui.status` | Set status-bar items (ui.status.set). |
+| `file.open_handler` | Open files of given extensions or MIME types in a panel (file.open_handler.register). |
+| `hooks.pre_classify` | Hook before task classification: rewrite or block the task. |
+| `hooks.post_classify` | Hook after classification: override class, type or tier. |
+| `hooks.pre_select` | Hook before the agent's resources are chosen: add skills, knowledge, system prompts or MCP servers. |
+| `hooks.post_select` | Hook after the agent profile is chosen: add resources, remove functions, change the model. |
+| `hooks.pre_dispatch` | Hook before a subtask goes to its agent: rewrite or block the subtask. |
+| `hooks.post_agent` | Hook after an agent answers: rewrite the result. |
+| `hooks.on_error` | Hook when a task fails (observe only). |
+| `hooks.on_complete` | Hook when a task finishes (observe only). |
+| `orchestrator.block` | Let hooks answer "block" (stop the task with a reason). |
+| `node.provide` | Register a node with models (node.provide). |
+| `capability.provide` | Offer functions to agents (capability.provide). |
+| `knowledge.provide` | Add knowledge entries for agent selection (knowledge.provide). |
+| `skills.provide` | Add skills for agent selection (skills.provide). |
+| `source.register` | Declare a source of tasks; tasks it submits are tagged with it (source.register). |
+| `sink.register` | Receive results of finished tasks (sink.register). |
+| `task.submit` | Submit tasks: task.submit, asgend.dispatch, task.retry. |
+| `task.read` | Read tasks: task.status, task.list, task.events, artifacts.list. |
+| `task.control` | Answer and cancel tasks: task.answer, task.cancel. |
+| `events.subscribe` | Receive the event stream (events.subscribe). |
+| `files.read` | Read task workspaces: workspace.list, workspace.read, workspace.read_chunk, workspace.read_bytes. |
+| `files.write` | Write task workspaces: workspace.write. |
+| `plans.read` | Read to-dos and goals: plan.list, plan.wait. |
+| `plans.write` | Change to-dos and goals: plan.add, plan.update, plan.delete. |
+| `system.read` | Read host state: system.health, resources.list, models.list, mcp.status, lsp.diagnostics, queue.dead_letters. |
+| `models.control` | Enable, disable, start and stop models. |
+| `config.read` | Read the configuration: config.get. |
+| `config.write` | Change the configuration: config.save, config.update_settings. |
+| `mcp.control` | MCP authorization and forms: mcp.authorize, mcp.elicitations, mcp.elicitation.respond. |
+| `ui.client` | Act as a user interface: list panels, commands and status items, open files in handlers, run slash commands (ui.panels.list, ui.commands.list, ui.status.list, ui.file.open, ui.command.execute). |
+
+## Methods the Connector calls
+
+### `connector.hello`
+
+Permission: `none`
+
+First call on every connection. Names the Connector and the SDK version; the answer lists the permissions the user granted. A process Connector needs no token: the host started it. An external Connector sends the token printed by `asgend-cli connector approve`.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | connector_id | yes |  |
+| `sdk_version` | string | yes | pattern `^[0-9]+(\.[0-9]+){0,2}$` |
+| `token` | string |  | Connector token (external transport) or the host's auth token. max length 256 |
+| `version` | string |  | max length 64 |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `session_id` | string | yes |  |
+| `host` | object | yes |  |
+| `granted` | array of permission | yes |  |
+
+### `connector.log`
+
+Permission: `none`
+
+Write a line to the host log and the Connector's audit trail. Never log secrets.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `level` | `"debug"` \\| `"info"` \\| `"warning"` \\| `"error"` | yes |  |
+| `message` | string | yes | max length 2000 |
+
+**Result**
+
+_none_
+
+### `ui.panel.register`
+
+Permission: `ui.panel`
+
+Add a tab to the right-hand panel of every client. Content is a URL the client embeds, sanitized HTML, or plain text. The tab disappears when the Connector disconnects.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `panel_id` | local_id | yes |  |
+| `title` | string | yes | min length 1, max length 60 |
+| `kind` | `"url"` \\| `"html"` \\| `"text"` | yes |  |
+| `url` | string |  | pattern `^(https?://\|asgend://)`, max length 2000 |
+| `html` | string |  | max length 200000 |
+| `text` | string |  | max length 200000 |
+| `icon` | string |  | max length 32 |
+| `order` | integer |  | min -1000, max 1000 |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `panel_id` | string | yes | Global id: <connector id>/<panel_id>. |
+
+### `ui.panel.update`
+
+Permission: `ui.panel`
+
+Change a registered tab: title, content or badge. Clients receive the event connector.panel_updated.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `panel_id` | local_id | yes |  |
+| `title` | string |  | min length 1, max length 60 |
+| `url` | string |  | pattern `^(https?://\|asgend://)`, max length 2000 |
+| `html` | string |  | max length 200000 |
+| `text` | string |  | max length 200000 |
+| `badge` | string |  | max length 16 |
+
+**Result**
+
+_none_
+
+### `ui.panel.unregister`
+
+Permission: `ui.panel`
+
+Remove a tab.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `panel_id` | local_id | yes |  |
+
+**Result**
+
+_none_
+
+### `ui.command.register`
+
+Permission: `ui.command`
+
+Add a slash command to the clients. Running it sends ui.command.run to the Connector.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `command` | string | yes | pattern `^/[a-z][a-z0-9_-]{0,31}$` |
+| `description` | string | yes | min length 1, max length 200 |
+| `args_hint` | string |  | max length 80 |
+
+**Result**
+
+_none_
+
+### `ui.status.set`
+
+Permission: `ui.status`
+
+Set or clear (empty text) a status-bar item.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `item_id` | local_id | yes |  |
+| `text` | string | yes | max length 80 |
+| `tone` | `"neutral"` \\| `"info"` \\| `"success"` \\| `"warning"` \\| `"error"` |  |  |
+
+**Result**
+
+_none_
+
+### `file.open_handler.register`
+
+Permission: `file.open_handler`
+
+Open files with these extensions or MIME types in one of your panels. When a client opens such a file the host sends file.open to the Connector and shows the panel.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `handler_id` | local_id | yes |  |
+| `panel_id` | local_id | yes |  |
+| `extensions` | array of string |  | max items 32 |
+| `mime_types` | array of string |  | max items 32 |
+
+**Result**
+
+_none_
+
+### `hooks.register`
+
+Permission: `hooks.<hook>`
+
+Take part in the orchestrator's pipeline at one hook point. Hooks run in priority order (higher first, ties by Connector id); each sees the payload as changed by the previous ones. A hook that fails or exceeds its timeout is skipped and never stops the task.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `hook` | hook_name | yes |  |
+| `priority` | integer |  | min -1000, max 1000 |
+| `timeout_ms` | integer |  | min 10, max 10000 |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `timeout_ms` | integer |  | Effective timeout after the host's cap. |
+
+### `node.provide`
+
+Permission: `node.provide`
+
+Register a node and its models. protocol "openai" points the host at an OpenAI-compatible endpoint; protocol "connector" makes the host send node.complete to this Connector for every request. The models leave with the Connector.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `node_id` | local_id | yes |  |
+| `protocol` | `"connector"` \\| `"openai"` | yes |  |
+| `base_url` | string |  | pattern `^https?://`, max length 500 |
+| `api_key_env` | string |  | Environment variable of the host holding the API key. pattern `^[A-Z_][A-Z0-9_]*$`, max length 100 |
+| `models` | array of object | yes | min items 1, max items 16 |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `models` | array of string |  | Host ids of the registered models. |
+
+### `capability.provide`
+
+Permission: `capability.provide`
+
+Offer a function to agents. When the decision model selects this Connector for an agent (from agent_description and the function list), the agent can call the function; the host sends capability.invoke.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes | pattern `^[a-z][a-z0-9_]{0,47}$` |
+| `description` | string | yes | min length 1, max length 1000 |
+| `input_schema` | object | yes |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `function` | string |  | Name the agent sees: cap__<connector>__<name>. |
+
+### `knowledge.provide`
+
+Permission: `knowledge.provide`
+
+Add a knowledge entry the decision model may select for an agent; the content becomes part of that agent's prompt.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes | pattern `^[a-z][a-z0-9_-]{0,47}$` |
+| `title` | string | yes | min length 1, max length 150 |
+| `description` | string | yes | min length 1, max length 390 |
+| `content` | string | yes | min length 1, max length 60000 |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `path` | string |  |  |
+
+### `skills.provide`
+
+Permission: `skills.provide`
+
+Add a skill the decision model may select for an agent.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes | pattern `^[a-z][a-z0-9_-]{0,47}$` |
+| `title` | string | yes | min length 1, max length 150 |
+| `description` | string | yes | min length 1, max length 390 |
+| `content` | string | yes | min length 1, max length 60000 |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `path` | string |  |  |
+
+### `source.register`
+
+Permission: `source.register`
+
+Declare a source of tasks. Tasks submitted with params.source = source_id carry the source <connector>/<source_id>, which sinks can filter on.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `source_id` | local_id | yes |  |
+| `description` | string | yes | max length 200 |
+
+**Result**
+
+_none_
+
+### `sink.register`
+
+Permission: `sink.register`
+
+Receive finished tasks (sink.deliver). Without a filter every task is delivered.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `sink_id` | local_id | yes |  |
+| `sources` | array of string |  | Only tasks from these sources (<connector>/<source_id>). max items 16 |
+| `statuses` | array of `"completed"` \\| `"completed_without_model"` \\| `"failed"` \\| `"cancelled"` |  | max items 4 |
+
+**Result**
+
+_none_
+
+
+## Requests the host sends
+
+### `hook.invoke`
+
+Permission: `hooks.<hook>`
+
+The host runs a registered hook. Answer within the timeout.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `hook` | hook_name | yes |  |
+| `task_id` | string | yes |  |
+| `payload` | object | yes | See the hook's payload schema. |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `action` | `"continue"` \\| `"modify"` \\| `"block"` | yes |  |
+| `patch` | object |  | With action "modify": fields to change, see the hook's patch schema. |
+| `reason` | string |  | Required with "block"; shown to the user. max length 500 |
+
+### `file.open`
+
+Permission: `file.open_handler`
+
+A client opened a file your handler covers. Update the panel (in the answer or with ui.panel.update).
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `handler_id` | string | yes |  |
+| `panel_id` | string | yes |  |
+| `path` | string | yes | Absolute path of the file. |
+| `task_id` | string |  |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `title` | string |  | max length 60 |
+| `html` | string |  | max length 200000 |
+| `text` | string |  | max length 200000 |
+| `url` | string |  | pattern `^(https?://\|asgend://)` |
+
+### `ui.command.run`
+
+Permission: `ui.command`
+
+A user ran one of your slash commands.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `command` | string | yes |  |
+| `args` | string | yes |  |
+| `session_id` | string |  |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `text` | string | yes | max length 20000 |
+
+### `node.complete`
+
+Permission: `node.provide`
+
+Run a chat completion on one of your models (protocol "connector"). Messages and functions use the OpenAI chat format.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `model` | string | yes |  |
+| `messages` | array of object | yes |  |
+| `functions` | array of object |  |  |
+| `temperature` | number |  |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `content` | string |  |  |
+| `tool_calls` | array of object |  | OpenAI-format function calls. |
+| `reasoning` | string |  |  |
+
+### `capability.invoke`
+
+Permission: `capability.provide`
+
+An agent called one of your functions. Arguments were checked against input_schema.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string | yes |  |
+| `arguments` | object | yes |  |
+| `task_id` | string |  |  |
+
+**Result**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `ok` | boolean | yes |  |
+| `result` | any |  | Any JSON value returned to the agent. |
+| `error` | string |  | max length 2000 |
+
+### `sink.deliver`
+
+Permission: `sink.register`
+
+A task matching your sink finished.
+
+**Params**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `sink_id` | string | yes |  |
+| `task_id` | string | yes |  |
+| `status` | string | yes |  |
+| `source` | string |  |  |
+| `result` | any |  | The task result object. |
+
+**Result**
+
+_none_
+
+### `connector.ping`
+
+Permission: `none`
+
+Health check; answer {} promptly.
+
+**Params**
+
+_none_
+
+**Result**
+
+_none_
+
+### `connector.shutdown`
+
+Permission: `none`
+
+The host stops the Connector: release resources, answer {}, then exit (process transport).
+
+**Params**
+
+_none_
+
+**Result**
+
+_none_
+
+
+## Hooks
+
+Registered with `hooks.register`; invoked with `hook.invoke`. Answer `{"action": "continue"}`, `{"action": "modify", "patch": {...}}` or `{"action": "block", "reason": "..."}`.
+
+### `pre_classify`
+
+Before the task is classified. Rewrite the task text or block it. Can block: yes. Permission: `hooks.pre_classify`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `task` | string |  |  |
+| `session_id` | string |  |  |
+| `source` | string |  |  |
+
+**Patch**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `task` | string |  | min length 1, max length 100000 |
+
+### `post_classify`
+
+After classification. Override class, type or tier. Can block: yes. Permission: `hooks.post_classify`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `task` | string |  |  |
+| `classification` | object |  |  |
+
+**Patch**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `class` | `"low"` \\| `"medium"` \\| `"high"` |  |  |
+| `type` | string |  | pattern `^[a-z][a-z0-9_]{0,63}$` |
+| `tier` | `"ultra-fast"` \\| `"fast"` \\| `"medium"` \\| `"high"` |  |  |
+
+### `pre_select`
+
+Before the four selections. Add resources the agent must get regardless of the decision model. Can block: yes. Permission: `hooks.pre_select`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `task` | string |  |  |
+| `classification` | object |  |  |
+
+**Patch**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `add` | resource_additions |  |  |
+
+### `post_select`
+
+After the profile is assembled. Add resources, remove functions or change the model. Can block: yes. Permission: `hooks.post_select`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `task` | string |  |  |
+| `profile` | object |  |  |
+
+**Patch**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `add` | resource_additions |  |  |
+| `remove_functions` | array of string |  | max items 64 |
+| `model_id` | string |  | max length 128 |
+
+### `pre_dispatch`
+
+Before a subtask is given to its agent. Rewrite the subtask or block it. Can block: yes. Permission: `hooks.pre_dispatch`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `subtask_id` | string |  |  |
+| `title` | string |  |  |
+| `task` | string |  |  |
+| `tier` | string |  |  |
+| `contract` | object |  |  |
+
+**Patch**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `task` | string |  | min length 1, max length 100000 |
+
+### `post_agent`
+
+After an agent answered a subtask. Rewrite its result. Can block: no. Permission: `hooks.post_agent`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `subtask_id` | string |  |  |
+| `solved` | boolean |  |  |
+| `result` | string |  |  |
+| `compaction` | string |  |  |
+
+**Patch**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `result` | string |  | max length 200000 |
+| `solved` | boolean |  |  |
+| `compaction` | string |  | max length 4000 |
+
+### `on_error`
+
+A task failed. Observe only: patches and blocks are ignored. Can block: no. Permission: `hooks.on_error`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `error` | string |  |  |
+
+**Patch**
+
+_none_
+
+### `on_complete`
+
+A task finished (any final status). Observe only. Can block: no. Permission: `hooks.on_complete`.
+
+**Payload**
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `status` | string |  |  |
+| `agent_results` | array |  |  |
+
+**Patch**
+
+_none_
+
+
+## Events
+
+| Event | Meaning |
+|---|---|
+| `connector.state` | A Connector started, stopped, crashed, was restarted or is waiting for approval. |
+| `connector.panel_added` | A tab was registered. |
+| `connector.panel_updated` | A tab changed (title, content or badge). |
+| `connector.panel_removed` | A tab was removed. |
+| `connector.status_changed` | A status-bar item changed. |
+| `connector_hook` | Task event: a hook ran. |
+| `connector_hook_failed` | Task event: a hook failed or timed out and was skipped. |
+| `task_blocked` | Task event: a hook blocked the task. |
+
+## Errors
+
+| Code | Name | Cause | Fix |
+|---|---|---|---|
+| -32700 | `parse_error` | The line is not valid JSON. | Send one JSON object per line, UTF-8, ending with \n. |
+| -32600 | `invalid_request` | Not a JSON-RPC 2.0 request. | Include "jsonrpc": "2.0", a string "method" and an id (string or integer) for calls. |
+| -32601 | `method_not_found` | The host has no such method. | Check the method name in the protocol reference; Connector methods are listed in llms.txt. |
+| -32602 | `invalid_params` | Parameters do not match the method's schema. | The error message names the field (a JSON pointer) and the rule; correct that field. |
+| -32001 | `unauthorized` | No valid token on a connection that needs one. | External Connectors pass the token from `asgend-cli connector approve` in connector.hello. |
+| -32003 | `permission_denied` | The method needs a permission the Connector was not granted. | Add the permission named in the message to the manifest, then have the user approve it again. |
+| -32004 | `not_found` | The referenced panel, handler, task or object does not exist. | Register the object first; ids are local to your Connector. |
+| -32009 | `conflict` | The id is already registered. | Use another id or unregister the old object first. |
+| -32010 | `not_approved` | The user has not approved this Connector or its current permissions. | Run `asgend-cli connector approve <id>`; a changed manifest needs approval again. |
+| -32011 | `disabled` | The Connector is disabled in the configuration. | Remove its id from connectors.disabled. |
+| -32012 | `sdk_version_unsupported` | The host does not speak this SDK major version. | Use sdk_version "1.x". |
+| -32013 | `hello_required` | A method was called before connector.hello. | Call connector.hello first and wait for its answer. |
+| -32014 | `unknown_connector` | No manifest with this id is installed. | Put the Connector directory with connector.json into a directory listed in connectors.dirs. |
+| -32015 | `limit_exceeded` | Too many registrations of this kind. | Unregister objects you no longer need. |
+| -32016 | `integrity_mismatch` | The executable or library does not match integrity.sha256. | Update integrity.sha256 after rebuilding, then approve again. |
+| -32029 | `busy` | The host's queue or connection limit is full. | Retry later with back-off. |
+
+==============================================================================
+reference/manifest.md
+==============================================================================
+# Manifest reference (SDK 1.0.0)
+
+connector.json (or connector.toml with the same keys) in the Connector's directory. The runtime refuses a manifest that does not validate against this schema.
+
+## Fields
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | string | yes | Globally unique dotted id, lowercase: vendor.name. pattern `^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$`, max length 64 Use a dotted lowercase id such as "example.hello"; the first part names you or your organization. |
+| `name` | string |  | Human-readable name. min length 1, max length 80 |
+| `description` | string |  | What the Connector does, for people. max length 400 |
+| `agent_description` | string |  | What the Connector's capabilities are for, written for the decision model that chooses an agent's resources. Required when the Connector provides capabilities. max length 2000 Describe in one or two sentences which tasks the capabilities help with. |
+| `version` | string | yes | Semantic version of the Connector. pattern `^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$` Use semantic versioning: "1.0.0". |
+| `sdk_version` | string | yes | Connector SDK version the Connector is written for. The host accepts the same major version. pattern `^1(\.[0-9]+){0,2}$` This host speaks SDK 1.x: write "1.0". |
+| `transport` | one of: object, object, object | yes | How the host reaches the Connector. Use {"type": "process", "command": "..."} unless you have a reason for another transport. |
+| `permissions` | array of permission | yes | Everything the Connector may do. Deny by default: a method needs its permission, and the user approves the list. max items 40 Request only the permissions your Connector uses; see the permissions table in the protocol reference. |
+| `dependencies` | array of string |  | Connector ids that must be running before this one starts. max items 8 |
+| `integrity` | object |  | Hash of the executable (process) or library file; the host refuses to start a Connector whose file does not match. |
+| `limits` | object |  |  |
+
+## Transports
+
+### `process`
+
+The host starts the command; its stdin and stdout are one JSON-RPC connection (newline-delimited).
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `type` | `"process"` | yes | The host starts the command; its stdin and stdout are one JSON-RPC connection (newline-delimited). |
+| `command` | string | yes | Executable; a relative path is resolved against the manifest directory, a bare name against PATH. min length 1 |
+| `args` | array of string |  | max items 32 |
+| `env` | object |  | Extra environment variables. The host environment is not inherited except PATH, HOME, LANG and TZ. |
+| `cwd` | string |  | Working directory, relative to the manifest directory. Default: the manifest directory. |
+
+### `external`
+
+The Connector runs on its own and connects to the host's Unix socket or TCP port, then calls connector.hello with its token.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `type` | `"external"` | yes | The Connector runs on its own and connects to the host's Unix socket or TCP port, then calls connector.hello with its token. |
+
+### `library`
+
+In-process plugin through the C ABI in asgend_connector.h.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `type` | `"library"` | yes | In-process plugin through the C ABI in asgend_connector.h. |
+| `library` | string | yes | Shared object, relative to the manifest directory. pattern `\.so$` |
+
+
+Example:
+
+```json
+{
+  "id": "example.hello",
+  "name": "Hello",
+  "description": "A tab and a command.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {
+    "type": "process",
+    "command": "python3",
+    "args": [
+      "main.py"
+    ]
+  },
+  "permissions": [
+    "ui.panel",
+    "ui.command"
+  ]
+}
+```
+
+==============================================================================
+errors.md
+==============================================================================
+# Error codes: cause and fix
+
+Every error answer is `{"code", "message", "data"?}`. Find the code, apply the fix, run `asgend-connector test` again.
+
+## -32700 `parse_error`
+
+- Cause: The line is not valid JSON.
+- Fix: Send one JSON object per line, UTF-8, ending with \n.
+
+## -32600 `invalid_request`
+
+- Cause: Not a JSON-RPC 2.0 request.
+- Fix: Include "jsonrpc": "2.0", a string "method" and an id (string or integer) for calls.
+
+## -32601 `method_not_found`
+
+- Cause: The host has no such method.
+- Fix: Check the method name in the protocol reference; Connector methods are listed in llms.txt.
+
+## -32602 `invalid_params`
+
+- Cause: Parameters do not match the method's schema.
+- Fix: The error message names the field (a JSON pointer) and the rule; correct that field.
+
+## -32001 `unauthorized`
+
+- Cause: No valid token on a connection that needs one.
+- Fix: External Connectors pass the token from `asgend-cli connector approve` in connector.hello.
+
+## -32003 `permission_denied`
+
+- Cause: The method needs a permission the Connector was not granted.
+- Fix: Add the permission named in the message to the manifest, then have the user approve it again.
+
+## -32004 `not_found`
+
+- Cause: The referenced panel, handler, task or object does not exist.
+- Fix: Register the object first; ids are local to your Connector.
+
+## -32009 `conflict`
+
+- Cause: The id is already registered.
+- Fix: Use another id or unregister the old object first.
+
+## -32010 `not_approved`
+
+- Cause: The user has not approved this Connector or its current permissions.
+- Fix: Run `asgend-cli connector approve <id>`; a changed manifest needs approval again.
+
+## -32011 `disabled`
+
+- Cause: The Connector is disabled in the configuration.
+- Fix: Remove its id from connectors.disabled.
+
+## -32012 `sdk_version_unsupported`
+
+- Cause: The host does not speak this SDK major version.
+- Fix: Use sdk_version "1.x".
+
+## -32013 `hello_required`
+
+- Cause: A method was called before connector.hello.
+- Fix: Call connector.hello first and wait for its answer.
+
+## -32014 `unknown_connector`
+
+- Cause: No manifest with this id is installed.
+- Fix: Put the Connector directory with connector.json into a directory listed in connectors.dirs.
+
+## -32015 `limit_exceeded`
+
+- Cause: Too many registrations of this kind.
+- Fix: Unregister objects you no longer need.
+
+## -32016 `integrity_mismatch`
+
+- Cause: The executable or library does not match integrity.sha256.
+- Fix: Update integrity.sha256 after rebuilding, then approve again.
+
+## -32029 `busy`
+
+- Cause: The host's queue or connection limit is full.
+- Fix: Retry later with back-off.
+
+## Messages without a code
+
+- `connector_hook_failed: no answer within N ms` (task event) — the hook was too slow and was skipped; make it faster or raise `timeout_ms` (max 10000, capped by `limits.hook_timeout_ms`).
+- `connector_hook_failed: invalid patch` — the patch contains a field the hook does not allow; see the hook's patch schema.
+- State `failed` with `command not found or not executable` — fix `transport.command`; run `asgend-connector check`.
+- State `failed` with `integrity.sha256 does not match` — update the hash after rebuilding, then approve again.
+- State `crashed` — the process exited; read `~/.config/asgend/connectors/logs/<id>.log`.
+
+==============================================================================
+checklist.md
+==============================================================================
+# Checklist before release
+
+- [ ] `asgend-connector check <dir> --json` → `"ok": true`, no warnings you cannot explain.
+- [ ] `asgend-connector test <dir> --json` → every check `"ok": true` (external transport: with `--command`).
+- [ ] Permissions are minimal: every requested permission is used, `orchestrator.block` only if a hook really blocks.
+- [ ] Hooks answer well within their timeout (the test prints the time of each hook); slow work happens outside hooks.
+- [ ] Hook patches only touch fields the hook allows (see the hook's patch schema).
+- [ ] Nothing but protocol lines on stdout; logs on stderr or `connector.log`.
+- [ ] No secrets in the manifest, in logs or in panel content; API keys come from environment variables.
+- [ ] Untrusted input (task text, files, agent output) is never executed or rendered as active HTML.
+- [ ] `capability.provide`: precise `description`, `input_schema` with `required`, `agent_description` in the manifest.
+- [ ] `node.provide`: model ids do not clash with common ids; `tier` fits the model.
+- [ ] Compiled Connectors: `integrity.sha256` matches the built file.
+- [ ] `version` bumped (semver); `sdk_version` is "1.0".
+- [ ] UI looks right (when `asgend-mcp-ui` is available: render the panel headless and compare snapshots).

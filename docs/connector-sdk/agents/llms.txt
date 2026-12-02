@@ -1,0 +1,32 @@
+# ASGEND Connector SDK 1.0.0
+
+> Connectors extend the ASGEND host: tabs, file handlers, orchestrator hooks, model nodes, functions for agents, task sources and sinks. JSON-RPC 2.0 over one newline-delimited connection; every method needs a permission listed in connector.json. Check with `asgend-connector check`, test with `asgend-connector test`.
+
+## Start here
+- [AGENTS.md](AGENTS.md): what a Connector is, which type to choose, the order of work, what not to do
+- [checklist.md](checklist.md): checks before release
+- [errors.md](errors.md): every error code with its cause and fix
+
+## Recipes
+- [recipes/agent_capability.md](recipes/agent_capability.md): Use when the task says: agents should be able to call X; give the agent a new ability.
+- [recipes/file_open_handler.md](recipes/file_open_handler.md): Use when the task says: open / preview / view files with extension X (or MIME type Y) in ASGEND.
+- [recipes/knowledge_provider.md](recipes/knowledge_provider.md): Use when the task says: agents should know about X (reference text, a style guide, a how-to).
+- [recipes/node_provider.md](recipes/node_provider.md): Use when the task says: make my model / LLM / endpoint available to ASGEND.
+- [recipes/orchestrator_hook.md](recipes/orchestrator_hook.md): Use when the task says: check, rewrite, re-route or block tasks; enforce a policy; add something to every result.
+- [recipes/output_sink.md](recipes/output_sink.md): Use when the task says: when a task finishes, send / save / post the result somewhere; chain tasks.
+- [recipes/panel_tab.md](recipes/panel_tab.md): Use when the task says: show something in a tab, panel or sidebar of ASGEND.
+- [recipes/selection_and_capture.md](recipes/selection_and_capture.md): Use when the task says: react to what the user selected, or capture how a panel looks.
+- [recipes/task_source.md](recipes/task_source.md): Use when the task says: tasks come from a mailbox, a queue, a webhook, a chat, a file drop.
+- [recipes/wrap_mcp.md](recipes/wrap_mcp.md): Use when the task says: an existing MCP server should become a Connector (to add a tab, hooks or a node around it).
+
+## Reference
+- [../reference/protocol.md](../reference/protocol.md): methods, hooks, events, errors, permissions
+- [../reference/manifest.md](../reference/manifest.md): connector.json
+- [schemas/manifest.schema.json](schemas/manifest.schema.json): manifest JSON Schema
+- [schemas/protocol.json](schemas/protocol.json): the protocol; one schema per method in schemas/methods/, per hook in schemas/hooks/
+
+## Optional
+- [../concepts.md](../concepts.md): transports, permissions, lifecycle
+- [../lifecycle.md](../lifecycle.md): states, logs, debugging, testing
+- [../security.md](../security.md): security model and publishing
+- [llms-full.txt](llms-full.txt): everything above in one file

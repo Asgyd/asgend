@@ -62,6 +62,7 @@ typedef struct {
 } Daemon;
 
 static Daemon daemon_target;
+static char docs_dir[1024];               /* Connector SDK documentation (asgend://docs/connector-sdk/...) */
 static const char *http_token;            /* bearer required on HTTP when set */
 static atomic_int http_connections;
 
@@ -195,7 +196,7 @@ static const Function FUNCTIONS[] = {
      "Queue a task for the ASGEND orchestrator. It is classified, decomposed when needed and run by "
      "agents assembled for it. Returns task_id; follow it with task_status and task_events.",
      "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"What to do\"},"
-     "\"priority\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},"
+     "\"priority\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},"
      "\"session_id\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"}},"
      "\"required\":[\"task\"],\"additionalProperties\":false}", false},
     {"task_status", "Task status",
@@ -361,7 +362,51 @@ static const struct { const char *template; const char *name; const char *descri
     {"asgend://task/{task_id}/events", "task-events", "Events of a task."},
     {"asgend://task/{task_id}/artifacts", "task-artifacts", "Artifacts of a task."},
     {"asgend://task/{task_id}/file/{path}", "task-file", "A text file of the task workspace."},
+    {"asgend://docs/connector-sdk/{path}", "connector-sdk-docs",
+     "Connector SDK documentation; start with agents/AGENTS.md or agents/llms.txt."},
 };
+
+/* Documentation published as resources (spec §10.7): the entry points. */
+static const struct { const char *path; const char *name; const char *description; } DOC_RESOURCES[] = {
+    {"agents/AGENTS.md", "connector-sdk-agents", "How an agent writes an ASGEND Connector: start here."},
+    {"agents/llms.txt", "connector-sdk-llms", "Index of the Connector SDK documentation for language models."},
+    {"agents/llms-full.txt", "connector-sdk-llms-full", "The whole Connector SDK documentation in one file."},
+    {"agents/errors.md", "connector-sdk-errors", "Connector error codes with causes and fixes."},
+    {"reference/protocol.md", "connector-sdk-protocol", "Connector protocol reference: methods, hooks, events, permissions."},
+};
+#define DOC_RESOURCE_COUNT (sizeof(DOC_RESOURCES) / sizeof(DOC_RESOURCES[0]))
+
+static const char *doc_mime(const char *path) {
+    const char *ext = strrchr(path, '.');
+    return ext && !strcmp(ext, ".json") ? "application/json" : ext && !strcmp(ext, ".txt") ? "text/plain" : "text/markdown";
+}
+
+/* A documentation file below docs_dir; NULL when absent or outside. */
+static char *read_doc(const char *relative) {
+    if (!docs_dir[0] || !*relative || relative[0] == '/' || strstr(relative, "..") || strlen(relative) > 512) return NULL;
+    for (const char *c = relative; *c; ++c)
+        if (!(isalnum((unsigned char)*c) || strchr("/._-", *c))) return NULL;
+    char path[1600];
+    (void)snprintf(path, sizeof(path), "%s/%s", docs_dir, relative);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *text = NULL;
+    size_t cap = 0, used = 0, got;
+    char chunk[65536];
+    while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0 && used < 4u * 1024u * 1024u) {
+        char *grown = realloc(text, used + got + 1);
+        if (!grown) break;
+        text = grown;
+        memcpy(text + used, chunk, got);
+        used += got;
+        cap = used + 1;
+    }
+    fclose(f);
+    if (!text) text = calloc(1, 1);
+    else text[used] = '\0';
+    (void)cap;
+    return text;
+}
 #define TEMPLATE_COUNT (sizeof(TEMPLATES) / sizeof(TEMPLATES[0]))
 
 static json_object *resources_list(void) {
@@ -374,6 +419,16 @@ static json_object *resources_list(void) {
         json_object_object_add(r, "mimeType", jstr("application/json"));
         json_object_array_add(list, r);
     }
+    for (size_t i = 0; docs_dir[0] && i < DOC_RESOURCE_COUNT; ++i) {
+        json_object *r = json_object_new_object();
+        char uri[256];
+        (void)snprintf(uri, sizeof(uri), "asgend://docs/connector-sdk/%s", DOC_RESOURCES[i].path);
+        json_object_object_add(r, "uri", jstr(uri));
+        json_object_object_add(r, "name", jstr(DOC_RESOURCES[i].name));
+        json_object_object_add(r, "description", jstr(DOC_RESOURCES[i].description));
+        json_object_object_add(r, "mimeType", jstr(doc_mime(DOC_RESOURCES[i].path)));
+        json_object_array_add(list, r);
+    }
     return list;
 }
 
@@ -384,7 +439,8 @@ static json_object *templates_list(void) {
         json_object_object_add(r, "uriTemplate", jstr(TEMPLATES[i].template));
         json_object_object_add(r, "name", jstr(TEMPLATES[i].name));
         json_object_object_add(r, "description", jstr(TEMPLATES[i].description));
-        json_object_object_add(r, "mimeType", jstr(strstr(TEMPLATES[i].template, "/file/") ? "text/plain" : "application/json"));
+        json_object_object_add(r, "mimeType", jstr(strstr(TEMPLATES[i].template, "/docs/") ? "text/markdown" :
+                                                    strstr(TEMPLATES[i].template, "/file/") ? "text/plain" : "application/json"));
         json_object_array_add(list, r);
     }
     return list;
@@ -403,6 +459,21 @@ static void percent_decode(char *s) {
 }
 
 static json_object *resource_read(const char *uri, int *rpc_error, const char **rpc_message) {
+    if (uri && !strncmp(uri, "asgend://docs/connector-sdk/", 28)) {
+        char relative[600];
+        (void)snprintf(relative, sizeof(relative), "%s", uri + 28);
+        percent_decode(relative);
+        char *text = read_doc(relative);
+        if (!text) { *rpc_error = INVALID_PARAMS; *rpc_message = "resource not found"; return NULL; }
+        json_object *content = json_object_new_object(), *contents = json_object_new_array(), *result = json_object_new_object();
+        json_object_object_add(content, "uri", jstr(uri));
+        json_object_object_add(content, "mimeType", jstr(doc_mime(relative)));
+        json_object_object_add(content, "text", jstr(text));
+        free(text);
+        json_object_array_add(contents, content);
+        json_object_object_add(result, "contents", contents);
+        return result;
+    }
     json_object *request = NULL;
     const char *mime = "application/json";
     bool file = false;
@@ -819,7 +890,7 @@ static int run_http(const char *bind_address, int port) {
 static void usage(void) {
     fprintf(stderr,
         "usage: asgend-mcp [stdio | http [--bind ADDR] [--port N] [--http-token-env NAME]]\n"
-        "                  [--socket PATH | --host HOST --port-daemon N] [--token-env NAME]\n"
+        "                  [--socket PATH | --host HOST --port-daemon N] [--token-env NAME] [--docs DIR]\n"
         "Defaults: stdio; daemon from ASGEND_SOCKET or ASGEND_HOST/ASGEND_PORT (127.0.0.1:8765);\n"
         "daemon token from $ASGEND_TOKEN; HTTP binds 127.0.0.1:8770.\n");
 }
@@ -829,6 +900,10 @@ int main(int argc, char **argv) {
     const char *mode = "stdio", *bind_address = "127.0.0.1", *token_env = "ASGEND_TOKEN", *http_token_env = NULL;
     int http_port = 8770;
     const char *env;
+#ifdef ASGEND_DOCS_DIR_DEFAULT
+    (void)snprintf(docs_dir, sizeof(docs_dir), "%s", ASGEND_DOCS_DIR_DEFAULT);
+#endif
+    if ((env = getenv("ASGEND_DOCS_DIR")) && *env) (void)snprintf(docs_dir, sizeof(docs_dir), "%s", env);
     if ((env = getenv("ASGEND_SOCKET")) && *env) (void)snprintf(daemon_target.socket_path, sizeof(daemon_target.socket_path), "%s", env);
     (void)snprintf(daemon_target.host, sizeof(daemon_target.host), "%s", (env = getenv("ASGEND_HOST")) && *env ? env : "127.0.0.1");
     (void)snprintf(daemon_target.port, sizeof(daemon_target.port), "%s", (env = getenv("ASGEND_PORT")) && *env ? env : "8765");
@@ -843,9 +918,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--host") && has_value) { (void)snprintf(daemon_target.host, sizeof(daemon_target.host), "%s", argv[++i]); daemon_target.socket_path[0] = '\0'; }
         else if (!strcmp(a, "--port-daemon") && has_value) { (void)snprintf(daemon_target.port, sizeof(daemon_target.port), "%s", argv[++i]); daemon_target.socket_path[0] = '\0'; }
         else if (!strcmp(a, "--token-env") && has_value) token_env = argv[++i];
+        else if (!strcmp(a, "--docs") && has_value) (void)snprintf(docs_dir, sizeof(docs_dir), "%s", argv[++i]);
         else { usage(); return a[0] == '-' && (!strcmp(a, "-h") || !strcmp(a, "--help")) ? 0 : 2; }
     }
     daemon_target.token = getenv(token_env);
+    if (docs_dir[0]) {
+        /* Publish the documentation only where it is installed. */
+        char probe[1100];
+        (void)snprintf(probe, sizeof(probe), "%s/agents/AGENTS.md", docs_dir);
+        if (access(probe, R_OK) != 0) docs_dir[0] = '\0';
+    }
     if (http_token_env) {
         http_token = getenv(http_token_env);
         if (!http_token || !*http_token) { fprintf(stderr, "asgend-mcp: %s is not set\n", http_token_env); return 2; }
