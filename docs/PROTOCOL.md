@@ -24,6 +24,7 @@
 | `task.events` | `events` | `model.enable` / `model.disable` / `model.start` / `model.stop` | `model_*` |
 | `task.answer` | `answer` | `resources.list` | `resources` |
 | `task.cancel` | `cancel` | `mcp.status` | `mcp_status` |
+| `mcp.elicitations` | `mcp_elicitations` | `mcp.elicitation.respond` | `mcp_elicitation_respond` |
 | `task.retry` | `retry_task` | `lsp.diagnostics` | `lsp_diagnostics` |
 | `queue.dead_letters` | `dead_letters` | `asgend.dispatch` | `dispatch` |
 
@@ -81,6 +82,8 @@ events
 health
 list_tasks
 lsp_diagnostics
+mcp_elicitation_respond
+mcp_elicitations
 mcp_status
 model_disable
 model_enable
@@ -124,6 +127,8 @@ workspace_write
 | `list_tasks` | none; optional integer `limit` and string `status` | `tasks` array |
 | `lsp_diagnostics` | non-empty `file_path` | `diagnostics` string |
 | `mcp_status` | none | `servers` array |
+| `mcp_elicitations` | none; optional `task_id` | `elicitations` array: `elicitation_id`, `task_id`, `server`, `message`, `requestedSchema` |
+| `mcp_elicitation_respond` | `elicitation_id`, `action` (`accept`, `decline`, `cancel`); `content` object for accept | none |
 | `model_disable` | non-empty `model_id`; optional `kind` is `llm` or `decision` | `model_status` on success |
 | `model_enable` | non-empty `model_id`; optional `kind` is `llm` or `decision` | `model_status` on success |
 | `model_start` | non-empty `model_id`; optional `kind` is `llm` or `decision` | `model_status` on success |

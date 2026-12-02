@@ -1,4 +1,6 @@
 #include "runtime.h"
+#include "mcp_input.h"
+#include "mcp_oauth.h"
 
 #include <curl/curl.h>
 
@@ -67,6 +69,59 @@ static void set_error(char *dst, size_t cap, const char *message) {
 static _Thread_local Runtime *mcp_request_runtime;
 static _Thread_local char mcp_request_task_id[AO_MAX_ID];
 static _Thread_local bool mcp_cancel_observed;
+static _Thread_local char mcp_progress_token[48];   /* progressToken of the call in flight on this thread */
+static Runtime *mcp_runtime;                        /* for notifications that arrive outside a call */
+
+static Runtime *current_runtime(void) { return mcp_request_runtime ? mcp_request_runtime : mcp_runtime; }
+
+static void mcp_task_event(const char *type, const char *message, json_object *payload) {
+    Runtime *rt = current_runtime();
+    if (rt && mcp_request_task_id[0]) (void)db_append_task_event(rt, mcp_request_task_id, type, "mcp", message, payload);
+}
+
+/* Server notifications (spec §9): progress, logging, list changes, resource
+   updates and subscription acknowledgements. Safe on any thread. */
+static void handle_notification(MCPServer *server, json_object *message) {
+    json_object *method_obj = NULL, *params = NULL;
+    if (!json_object_object_get_ex(message, "method", &method_obj) || !json_object_is_type(method_obj, json_type_string)) return;
+    (void)json_object_object_get_ex(message, "params", &params);
+    const char *method = json_object_get_string(method_obj);
+    if (!strcmp(method, "notifications/progress")) {
+        json_object *token = json_object_object_get(params, "progressToken");
+        if (token && mcp_progress_token[0] && !strcmp(json_object_get_string(token), mcp_progress_token)) {
+            json_object *payload = json_object_new_object();
+            json_object_object_add(payload, "server", json_object_new_string(server->config.name));
+            const char *keys[] = {"progress", "total", "message"};
+            for (size_t i = 0; payload && i < 3; ++i) {
+                json_object *value = json_object_object_get(params, keys[i]);
+                if (value) json_object_object_add(payload, keys[i], json_object_get(value));
+            }
+            mcp_task_event("mcp_progress", "An MCP call reported progress.", payload);
+            json_object_put(payload);
+        }
+    } else if (!strcmp(method, "notifications/message")) {
+        json_object *level = json_object_object_get(params, "level"), *data = json_object_object_get(params, "data");
+        const char *text = json_object_is_type(data, json_type_string) ? json_object_get_string(data)
+                         : data ? json_object_to_json_string_ext(data, JSON_C_TO_STRING_PLAIN) : "";
+        fprintf(stderr, "MCP[%s] %s: %.1000s\n", server->config.name, level ? json_object_get_string(level) : "info", text ? text : "");
+    } else if (!strcmp(method, "notifications/tools/list_changed")) {
+        atomic_store(&server->tools_changed, true);
+        atomic_fetch_add(&server->list_changes, 1U);
+    } else if (!strcmp(method, "notifications/resources/list_changed") || !strcmp(method, "notifications/prompts/list_changed")) {
+        atomic_fetch_add(&server->list_changes, 1U);
+    } else if (!strcmp(method, "notifications/resources/updated")) {
+        atomic_fetch_add(&server->resource_updates, 1U);
+        json_object *uri = json_object_object_get(params, "uri");
+        fprintf(stderr, "MCP[%s] resource updated: %.500s\n", server->config.name, uri ? json_object_get_string(uri) : "?");
+        json_object *payload = json_object_new_object();
+        json_object_object_add(payload, "server", json_object_new_string(server->config.name));
+        if (uri) json_object_object_add(payload, "uri", json_object_get(uri));
+        mcp_task_event("mcp_resource_updated", "An MCP resource changed.", payload);
+        json_object_put(payload);
+    } else if (!strcmp(method, "notifications/subscriptions/acknowledged")) {
+        atomic_store(&server->listening, true);
+    }
+}
 
 static bool mcp_request_cancelled(void) {
     if (!mcp_request_runtime || !mcp_request_task_id[0]) return false;
@@ -112,7 +167,8 @@ static int write_all_timeout(int fd, const char *data, size_t length, int timeou
         struct pollfd pfd = {.fd = fd, .events = POLLOUT};
         int pr = poll(&pfd, 1, left);
         if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) { if (pr == 0) errno = ETIMEDOUT; return -1; }
+        if (pr == 0) continue;   /* re-check cancellation; the deadline is checked above */
+        if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
         ssize_t n = write(fd, data + offset, length - offset);
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) return -1;
@@ -165,7 +221,9 @@ static char *read_line_timeout(MCPServer *server, const struct timespec *deadlin
         struct pollfd pfd = {.fd = server->from_child, .events = POLLIN};
         int pr = poll(&pfd, 1, left);
         if (pr < 0 && errno == EINTR) continue;
-        if (pr == 0) { errno = ETIMEDOUT; return NULL; }
+        /* A short poll only lets the loop re-check cancellation; the real
+           deadline is time_left_ms above. */
+        if (pr == 0) continue;
         if (pr < 0 || (pfd.revents & (POLLERR | POLLNVAL))) return NULL;
         char chunk[4096];
         ssize_t n = read(server->from_child, chunk, sizeof(chunk));
@@ -206,27 +264,18 @@ static void handle_server_request(MCPServer *server, json_object *request) {
     if (!response) return;
     json_object_object_add(response, "jsonrpc", json_object_new_string("2.0"));
     json_object_object_add(response, "id", json_object_get(id));
-    if (strcmp(method, "roots/list") == 0) {
-        json_object *result = json_object_new_object();
-        json_object *roots = json_object_new_array();
-        json_object *root = json_object_new_object();
-        char uri[AO_MAX_PATH * 3 + 32];
-        size_t used = (size_t)snprintf(uri, sizeof(uri), "file://");
-        const char *path = server->workspace_root[0] ? server->workspace_root : "/";
-        for (const unsigned char *p = (const unsigned char *)path; *p && used + 4 < sizeof(uri); ++p) {
-            if (isalnum(*p) || *p == '/' || *p == '-' || *p == '_' || *p == '.' || *p == '~') uri[used++] = (char)*p;
-            else { int n = snprintf(uri + used, sizeof(uri) - used, "%%%02X", *p); if (n > 0) used += (size_t)n; }
-        }
-        uri[used] = '\0';
-        json_object_object_add(root, "uri", json_object_new_string(uri));
-        json_object_object_add(root, "name", json_object_new_string("ASGEND workspace"));
-        json_object_array_add(roots, root);
-        json_object_object_add(result, "roots", roots);
-        json_object_object_add(response, "result", result);
+    /* Servers of earlier revisions ask over the back channel; 2026-07-28 uses input_required. */
+    char answer_err[256] = {0};
+    json_object *params = NULL;
+    (void)json_object_object_get_ex(request, "params", &params);
+    json_object *answer = (!strcmp(method, "roots/list") || !strcmp(method, "sampling/createMessage") || !strcmp(method, "elicitation/create"))
+        ? mcp_input_answer(current_runtime(), server, method, params, answer_err, sizeof(answer_err)) : NULL;
+    if (answer) {
+        json_object_object_add(response, "result", answer);
     } else {
         json_object *error = json_object_new_object();
         json_object_object_add(error, "code", json_object_new_int(-32601));
-        json_object_object_add(error, "message", json_object_new_string("Method not supported by ASGEND MCP client"));
+        json_object_object_add(error, "message", json_object_new_string(answer_err[0] ? answer_err : "Method not supported by ASGEND MCP client"));
         json_object_object_add(response, "error", error);
     }
     char send_err[256] = {0};
@@ -455,17 +504,8 @@ static json_object *mcp_parse_sse_body(MCPServer *server, const char *body, size
                         json_object_put(event);
                         break;
                     }
-                    if (method_obj && json_object_get_type(method_obj) == json_type_string) {
-                        const char *notification = json_object_get_string(method_obj);
-                        if (strcmp(notification, "notifications/progress") == 0) {
-                            json_object *params = NULL, *progress = NULL, *total = NULL;
-                            (void)json_object_object_get_ex(event, "params", &params);
-                            if (params) { (void)json_object_object_get_ex(params, "progress", &progress); (void)json_object_object_get_ex(params, "total", &total); }
-                            fprintf(stderr, "MCP[%s] progress: %s/%s\n", server->config.name,
-                                progress ? json_object_to_json_string_ext(progress, JSON_C_TO_STRING_PLAIN) : "?",
-                                total ? json_object_to_json_string_ext(total, JSON_C_TO_STRING_PLAIN) : "?");
-                        }
-                    }
+                    if (method_obj && json_object_get_type(method_obj) == json_type_string && !id_obj)
+                        handle_notification(server, event);
                 }
                 if (event) json_object_put(event);
                 event_length = 0;
@@ -500,10 +540,29 @@ static json_object *mcp_parse_sse_body(MCPServer *server, const char *body, size
     return matched;
 }
 
-static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *message,
-                                             json_object *custom_headers,
-                                             const char *method, int request_id,
-                                             char *err, size_t err_size) {
+#define MCP_CHALLENGE_SIZE 1024
+
+/* Keeps the WWW-Authenticate challenge of a 401 for OAuth discovery. */
+static size_t mcp_http_header(char *buffer, size_t size, size_t nitems, void *userdata) {
+    char *out = userdata;
+    size_t n = size * nitems;
+    if (out && n > 17 && !strncasecmp(buffer, "WWW-Authenticate:", 17)) {
+        size_t start = 17;
+        while (start < n && buffer[start] == ' ') ++start;
+        size_t len = n - start;
+        while (len && (buffer[start + len - 1] == '\r' || buffer[start + len - 1] == '\n')) --len;
+        if (len >= MCP_CHALLENGE_SIZE) len = MCP_CHALLENGE_SIZE - 1;
+        memcpy(out, buffer + start, len);
+        out[len] = '\0';
+    }
+    return n;
+}
+
+static json_object *mcp_http_exchange_once_locked(MCPServer *server, json_object *message,
+                                                  json_object *custom_headers,
+                                                  const char *method, int request_id,
+                                                  long *status_out, char *www_authenticate,
+                                                  char *err, size_t err_size) {
     if (err && err_size) err[0] = '\0';
     if (curl_runtime_init() != 0) { set_error(err, err_size, "libcurl initialization failed for Streamable HTTP MCP"); return NULL; }
     const char *request_text = json_object_to_json_string_ext(message, JSON_C_TO_STRING_PLAIN);
@@ -554,25 +613,15 @@ static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *mes
             headers = curl_slist_append(headers, header);
         }
     }
-    if (server->config.bearer_token_env[0]) {
-        const char *token = getenv(server->config.bearer_token_env);
-        if (!token || !*token) {
+    {
+        char auth_err[256] = {0};
+        char *authorization = mcp_oauth_authorization_header(server, auth_err, sizeof(auth_err));
+        if (!authorization && auth_err[0]) {
             if (headers) curl_slist_free_all(headers);
-            if (err && err_size) (void)snprintf(err, err_size,
-                "MCP bearer token environment variable '%s' is not set or empty", server->config.bearer_token_env);
+            set_error(err, err_size, auth_err);
             return NULL;
         }
-        {
-            bool safe = strlen(token) < 4096;
-            for (const unsigned char *c = (const unsigned char *)token; *c; ++c)
-                if (*c < 0x21 || *c > 0x7e) safe = false;
-            if (!safe) {
-                if (headers) curl_slist_free_all(headers);
-                set_error(err, err_size, "MCP bearer token environment variable contains invalid characters"); return NULL;
-            }
-            char *authorization = malloc(strlen(token) + 23U);
-            if (!authorization) { if (headers) curl_slist_free_all(headers); set_error(err, err_size, "out of memory setting MCP authentication header"); return NULL; }
-            (void)snprintf(authorization, strlen(token) + 23U, "Authorization: Bearer %s", token);
+        if (authorization) {
             headers = curl_slist_append(headers, authorization);
             free(authorization);
         }
@@ -588,6 +637,8 @@ static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *mes
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(request_text));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mcp_http_write_body);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, mcp_http_header);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, www_authenticate);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, mcp_http_progress);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, NULL);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -610,6 +661,7 @@ static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *mes
     if (response_content_type) (void)snprintf(content_type, sizeof(content_type), "%s", response_content_type);
     curl_easy_cleanup(curl);
     if (headers) curl_slist_free_all(headers);
+    *status_out = status;
     bool stopped_after_sse_response = body.response_event_seen && curl_rc == CURLE_WRITE_ERROR;
     if (curl_rc != CURLE_OK && !stopped_after_sse_response) {
         if (err && err_size) {
@@ -682,6 +734,72 @@ static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *mes
     return result;
 }
 
+static size_t mcp_http_discard(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    (void)ptr; (void)userdata;
+    return size * nmemb;
+}
+
+/* Streamable HTTP: the abandoned request is reported with a separate POST of
+   notifications/cancelled (fire and forget, the server answers 202). */
+static void mcp_http_notify_cancelled(MCPServer *server, int request_id) {
+    json_object *note = json_object_new_object(), *params = json_object_new_object(), *meta = json_object_new_object();
+    json_object_object_add(note, "jsonrpc", json_object_new_string("2.0"));
+    json_object_object_add(note, "method", json_object_new_string("notifications/cancelled"));
+    json_object_object_add(params, "requestId", json_object_new_int(request_id));
+    json_object_object_add(params, "reason", json_object_new_string("ASGEND task cancelled"));
+    json_object_object_add(meta, "io.modelcontextprotocol/protocolVersion",
+                           json_object_new_string(server->protocol_version[0] ? server->protocol_version : "2026-07-28"));
+    json_object_object_add(params, "_meta", meta);
+    json_object_object_add(note, "params", params);
+    const char *text = json_object_to_json_string_ext(note, JSON_C_TO_STRING_PLAIN);
+    char header[128], auth_err[128] = {0};
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json, text/event-stream");
+    (void)snprintf(header, sizeof(header), "MCP-Protocol-Version: %s", server->protocol_version[0] ? server->protocol_version : "2026-07-28");
+    headers = curl_slist_append(headers, header);
+    headers = curl_slist_append(headers, "Mcp-Method: notifications/cancelled");
+    char *authorization = mcp_oauth_authorization_header(server, auth_err, sizeof(auth_err));
+    if (authorization) { headers = curl_slist_append(headers, authorization); free(authorization); }
+    CURL *curl = curl_easy_init();
+    if (curl) {
+        curl_easy_setopt(curl, CURLOPT_URL, server->config.url);
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, text);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, mcp_http_discard);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 2L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#endif
+        (void)curl_easy_perform(curl);
+        curl_easy_cleanup(curl);
+    }
+    curl_slist_free_all(headers);
+    json_object_put(note);
+}
+
+/* One request; after HTTP 401 the OAuth client discovers the authorization
+   server, obtains a token and the request is retried once. */
+static json_object *mcp_http_exchange_locked(MCPServer *server, json_object *message,
+                                             json_object *custom_headers,
+                                             const char *method, int request_id,
+                                             char *err, size_t err_size) {
+    char challenge[MCP_CHALLENGE_SIZE] = {0};
+    long status = 0;
+    json_object *result = mcp_http_exchange_once_locked(server, message, custom_headers, method, request_id,
+                                                        &status, challenge, err, err_size);
+    if (result || status != 401) return result;
+    char auth_err[512] = {0};
+    if (mcp_oauth_on_unauthorized(server, challenge, auth_err, sizeof(auth_err)) != 0) {
+        if (err && err_size) (void)snprintf(err, err_size, "MCP server '%s' requires authorization: %s", server->config.name, auth_err);
+        (void)snprintf(server->last_error, sizeof(server->last_error), "%s", auth_err);
+        return NULL;
+    }
+    challenge[0] = '\0';
+    return mcp_http_exchange_once_locked(server, message, custom_headers, method, request_id, &status, challenge, err, err_size);
+}
+
 static json_object *request_locked(MCPServer *server, const char *method, json_object *params,
                                    char *err, size_t err_size) {
     if (mcp_request_cancelled()) {
@@ -724,8 +842,12 @@ static json_object *request_locked(MCPServer *server, const char *method, json_o
         json_object_object_add(client_info, "name", json_object_new_string("asgend"));
         json_object_object_add(client_info, "version", json_object_new_string("0.3.0"));
         json_object_object_add(meta, "io.modelcontextprotocol/clientInfo", client_info);
-        /* ASGEND currently exposes no MCP client-side sampling/elicitation capabilities. */
-        json_object_object_add(meta, "io.modelcontextprotocol/clientCapabilities", json_object_new_object());
+        json_object *capabilities = mcp_client_capabilities(&server->config);
+        json_object_object_add(meta, "io.modelcontextprotocol/clientCapabilities", capabilities ? capabilities : json_object_new_object());
+        if (!strcmp(method, "tools/call")) {
+            (void)snprintf(mcp_progress_token, sizeof(mcp_progress_token), "asgend-%s-%d", server->config.name, request_id);
+            json_object_object_add(meta, "progressToken", json_object_new_string(mcp_progress_token));
+        }
         json_object_object_add(wire_params, "_meta", meta);
         json_object_object_add(message, "params", wire_params);
     } else if (params) {
@@ -738,6 +860,7 @@ static json_object *request_locked(MCPServer *server, const char *method, json_o
         json_object *http_result = mcp_http_exchange_locked(server, message, custom_headers,
                                                              method, request_id, err, err_size);
         json_object_put(message);
+        if (!http_result && mcp_request_cancelled()) mcp_http_notify_cancelled(server, request_id);
         return http_result;
     }
     if (send_json_line(server, message, server->config.timeout_seconds, err, err_size) != 0) {
@@ -754,7 +877,23 @@ static json_object *request_locked(MCPServer *server, const char *method, json_o
         char *line = read_line_timeout(server, &deadline);
         if (!line) {
             bool cancelled = mcp_request_cancelled() || errno == ECANCELED;
-            if (cancelled) set_error(err, err_size, "task cancellation requested while waiting for MCP response");
+            if (cancelled) {
+                set_error(err, err_size, "task cancellation requested while waiting for MCP response");
+                /* Tell the server to stop working on the abandoned request. */
+                json_object *note = json_object_new_object(), *note_params = json_object_new_object();
+                json_object_object_add(note, "jsonrpc", json_object_new_string("2.0"));
+                json_object_object_add(note, "method", json_object_new_string("notifications/cancelled"));
+                json_object_object_add(note_params, "requestId", json_object_new_int(request_id));
+                json_object_object_add(note_params, "reason", json_object_new_string("ASGEND task cancelled"));
+                json_object_object_add(note, "params", note_params);
+                char note_err[128] = {0};
+                /* The write itself must not be refused for the cancellation it reports. */
+                Runtime *saved_runtime = mcp_request_runtime;
+                mcp_request_runtime = NULL;
+                (void)send_json_line(server, note, 2, note_err, sizeof(note_err));
+                mcp_request_runtime = saved_runtime;
+                json_object_put(note);
+            }
             else if (err && err_size) (void)snprintf(err, err_size, "MCP '%s' response timed out or closed: %s", server->config.name, strerror(errno));
             if (!cancelled && strcmp(server->config.transport, "streamable_http") != 0) atomic_store(&server->restart_requested, true);
             return NULL;
@@ -781,15 +920,7 @@ static json_object *request_locked(MCPServer *server, const char *method, json_o
             continue;
         }
         if (!id_obj || json_object_get_type(id_obj) != json_type_int || json_object_get_int(id_obj) != request_id) {
-            if (server_method && json_object_get_type(server_method) == json_type_string &&
-                strcmp(json_object_get_string(server_method), "notifications/message") == 0) {
-                json_object *params_obj = NULL, *level_obj = NULL, *data_obj = NULL;
-                (void)json_object_object_get_ex(response, "params", &params_obj);
-                if (params_obj) { (void)json_object_object_get_ex(params_obj, "level", &level_obj); (void)json_object_object_get_ex(params_obj, "data", &data_obj); }
-                const char *level = level_obj && json_object_get_type(level_obj) == json_type_string ? json_object_get_string(level_obj) : "info";
-                const char *data = data_obj && json_object_get_type(data_obj) == json_type_string ? json_object_get_string(data_obj) : data_obj ? json_object_to_json_string_ext(data_obj, JSON_C_TO_STRING_PLAIN) : "";
-                fprintf(stderr, "MCP[%s] %s: %.1000s\n", server->config.name, level, data ? data : "");
-            }
+            if (server_method && json_object_get_type(server_method) == json_type_string) handle_notification(server, response);
             json_object_put(response);
             continue; /* Ignore notifications and unrelated responses. */
         }
@@ -831,6 +962,139 @@ static json_object *request_locked(MCPServer *server, const char *method, json_o
     }
 }
 
+/* MCP 2026-07-28 multi round-trip (SEP-2322): while the server answers
+   tools/call, prompts/get or resources/read with resultType "input_required",
+   fulfil its inputRequests (roots, sampling, elicitation) and retry with
+   inputResponses and the echoed requestState. The server lock is released
+   while the input is collected: the protocol is stateless and a form may wait
+   minutes for the user. Caller holds server->mutex on entry and on return. */
+#define MCP_INPUT_REQUIRED_MAX_ROUNDS 10
+
+static json_object *request_resolving_input_locked(MCPServer *server, const char *method, json_object *params,
+                                                   char *err, size_t err_size) {
+    json_object *attempt = json_object_get(params);
+    long backoff_ms = 50;
+    for (int round = 0; round <= MCP_INPUT_REQUIRED_MAX_ROUNDS; ++round) {
+        json_object *result = request_locked(server, method, attempt, err, err_size);
+        if (!result) { json_object_put(attempt); return NULL; }
+        json_object *type = json_object_object_get(result, "resultType");
+        if (!type || strcmp(json_object_get_string(type), "input_required") != 0) { json_object_put(attempt); return result; }
+        if (round == MCP_INPUT_REQUIRED_MAX_ROUNDS) break;
+        json_object *requests = json_object_object_get(result, "inputRequests");
+        json_object *state = json_object_object_get(result, "requestState");
+        bool has_requests = json_object_is_type(requests, json_type_object) && json_object_object_length(requests) > 0;
+        if (!has_requests && !state) {
+            json_object_put(result); json_object_put(attempt);
+            set_error(err, err_size, "MCP input_required result carries neither inputRequests nor requestState");
+            return NULL;
+        }
+        json_object *payload = json_object_new_object(), *kinds = json_object_new_array();
+        if (has_requests) {
+            json_object_object_foreach(requests, key, request) {
+                (void)key;
+                json_object *m = json_object_object_get(request, "method");
+                if (m) json_object_array_add(kinds, json_object_get(m));
+            }
+        }
+        json_object_object_add(payload, "server", json_object_new_string(server->config.name));
+        json_object_object_add(payload, "method", json_object_new_string(method));
+        json_object_object_add(payload, "requests", kinds);
+        json_object_object_add(payload, "round", json_object_new_int(round + 1));
+        mcp_task_event("mcp_input_required", "An MCP server needs input before it can finish the call.", payload);
+        json_object_put(payload);
+
+        json_object *responses = NULL;
+        pthread_mutex_unlock(&server->mutex);
+        if (has_requests) responses = mcp_input_fulfill(current_runtime(), server, requests, err, err_size);
+        else {
+            /* State only: the server is still working; poll with a short backoff. */
+            struct timespec pause = {.tv_sec = 0, .tv_nsec = backoff_ms * 1000000L};
+            (void)nanosleep(&pause, NULL);
+            if (backoff_ms < 250) backoff_ms = backoff_ms * 2 > 250 ? 250 : backoff_ms * 2;
+        }
+        bool relocked = mcp_lock_server_cancelable(server) == 0;
+        if (!relocked || !server->started || (has_requests && !responses)) {
+            if (!relocked) {
+                /* Keep the caller's locking contract: it unlocks after we return. */
+                pthread_mutex_lock(&server->mutex);
+                set_error(err, err_size, mcp_request_cancelled() ? "task cancellation requested during MCP input" : "MCP server lock lost");
+            } else if (!server->started) set_error(err, err_size, "MCP server restarted while input was collected");
+            json_object_put(responses); json_object_put(result); json_object_put(attempt);
+            return NULL;
+        }
+        json_object *next = NULL;
+        if (json_object_deep_copy(params, &next, NULL) != 0 || !next) next = json_object_new_object();
+        if (responses) json_object_object_add(next, "inputResponses", responses);
+        if (state) json_object_object_add(next, "requestState", json_object_get(state));
+        json_object_put(result);
+        json_object_put(attempt);
+        attempt = next;
+    }
+    json_object_put(attempt);
+    if (err && err_size) (void)snprintf(err, err_size, "MCP '%s' still required input after %d rounds", server->config.name, MCP_INPUT_REQUIRED_MAX_ROUNDS);
+    return NULL;
+}
+
+/* subscriptions/listen (2026-07-28): a long-lived request after which the
+   server pushes list_changed and resources/updated notifications on the same
+   stdio channel. Its final response, if any, is ignored by the readers. */
+static void start_listen_locked(MCPServer *server) {
+    if (!server->stateless_protocol || strcmp(server->config.transport, "stdio") != 0) return;
+    json_object *message = json_object_new_object(), *params = json_object_new_object();
+    json_object *meta = json_object_new_object(), *filter = json_object_new_object(), *client_info = json_object_new_object();
+    if (!message || !params || !meta || !filter || !client_info) {
+        json_object_put(message); json_object_put(params); json_object_put(meta); json_object_put(filter); json_object_put(client_info);
+        return;
+    }
+    if (server->next_request_id >= INT_MAX) server->next_request_id = 0;
+    server->listen_request_id = ++server->next_request_id;
+    json_object_object_add(meta, "io.modelcontextprotocol/protocolVersion", json_object_new_string(server->protocol_version));
+    json_object_object_add(client_info, "name", json_object_new_string("asgend"));
+    json_object_object_add(client_info, "version", json_object_new_string("0.3.0"));
+    json_object_object_add(meta, "io.modelcontextprotocol/clientInfo", client_info);
+    json_object *capabilities = mcp_client_capabilities(&server->config);
+    json_object_object_add(meta, "io.modelcontextprotocol/clientCapabilities", capabilities ? capabilities : json_object_new_object());
+    json_object_object_add(filter, "toolsListChanged", json_object_new_boolean(server->supports_tools));
+    json_object_object_add(filter, "resourcesListChanged", json_object_new_boolean(server->supports_resources));
+    json_object_object_add(filter, "promptsListChanged", json_object_new_boolean(server->supports_prompts));
+    if (server->config.subscribe_resource_count) {
+        json_object *uris = json_object_new_array();
+        for (size_t i = 0; uris && i < server->config.subscribe_resource_count; ++i)
+            json_object_array_add(uris, json_object_new_string(server->config.subscribe_resources[i]));
+        json_object_object_add(filter, "resourceSubscriptions", uris);
+    }
+    json_object_object_add(params, "_meta", meta);
+    json_object_object_add(params, "notifications", filter);
+    json_object_object_add(message, "jsonrpc", json_object_new_string("2.0"));
+    json_object_object_add(message, "id", json_object_new_int(server->listen_request_id));
+    json_object_object_add(message, "method", json_object_new_string("subscriptions/listen"));
+    json_object_object_add(message, "params", params);
+    char send_err[160] = {0};
+    if (send_json_line(server, message, server->config.timeout_seconds, send_err, sizeof(send_err)) != 0)
+        fprintf(stderr, "MCP[%s] subscriptions/listen not sent: %s\n", server->config.name, send_err);
+    json_object_put(message);
+}
+
+/* Supervisor, server lock held: read whatever the stdio server pushed while
+   no call was in flight (notifications, legacy back-channel requests). */
+static void drain_notifications_locked(MCPServer *server) {
+    for (int i = 0; i < 64; ++i) {
+        struct timespec soon;
+        (void)clock_gettime(CLOCK_MONOTONIC, &soon);
+        soon.tv_nsec += 20000000L;   /* a short window: read what is already there */
+        if (soon.tv_nsec >= 1000000000L) { soon.tv_sec += 1; soon.tv_nsec -= 1000000000L; }
+        char *line = read_line_timeout(server, &soon);
+        if (!line) return;
+        json_object *message = json_tokener_parse(line);
+        free(line);
+        if (!json_object_is_type(message, json_type_object)) { json_object_put(message); continue; }
+        json_object *id = json_object_object_get(message, "id"), *method = json_object_object_get(message, "method");
+        if (method && id) handle_server_request(server, message);
+        else if (method) handle_notification(server, message);
+        json_object_put(message);
+    }
+}
+
 static int notify_initialized(MCPServer *server, char *err, size_t err_size) {
     json_object *message = json_object_new_object();
     if (!message) return -1;
@@ -855,6 +1119,8 @@ static json_object *request_paged_collection_locked(MCPServer *server, const cha
     char cursor[512] = "";
     char prior_cursor[512] = "";
     bool done = false;
+    int64_t ttl_ms = -1;          /* smallest ttlMs of all pages (2026-07-28 cacheable results) */
+    const char *cache_scope = NULL;
     for (unsigned page = 0; page < 100 && !done; ++page) {
         json_object *params = NULL;
         if (cursor[0]) {
@@ -876,6 +1142,10 @@ static json_object *request_paged_collection_locked(MCPServer *server, const cha
             json_object *item = json_object_array_get_idx(items, i);
             json_object_array_add(all_items, item ? json_object_get(item) : json_object_new_null());
         }
+        json_object *ttl = json_object_object_get(response, "ttlMs"), *scope = json_object_object_get(response, "cacheScope");
+        if (json_object_is_type(ttl, json_type_int) && (ttl_ms < 0 || json_object_get_int64(ttl) < ttl_ms)) ttl_ms = json_object_get_int64(ttl);
+        if (scope && json_object_is_type(scope, json_type_string) && !strcmp(json_object_get_string(scope), "private")) cache_scope = "private";
+        else if (scope && !cache_scope) cache_scope = "public";
         json_object *next = NULL;
         const char *next_cursor = NULL;
         if (json_object_object_get_ex(response, "nextCursor", &next) && next && json_object_get_type(next) == json_type_string)
@@ -893,12 +1163,18 @@ static json_object *request_paged_collection_locked(MCPServer *server, const cha
     }
     if (!done) { set_error(err, err_size, "MCP pagination exceeded 100 pages"); goto fail; }
     json_object_object_add(combined, collection_key, all_items);
+    if (ttl_ms >= 0) json_object_object_add(combined, "ttlMs", json_object_new_int64(ttl_ms));
+    if (cache_scope) json_object_object_add(combined, "cacheScope", json_object_new_string(cache_scope));
     return combined;
 fail:
     json_object_put(combined);
     json_object_put(all_items);
     return NULL;
 }
+
+/* Serializes appends to the shared function catalog (several servers may
+   start or refresh at once); readers stay lock-free via the release-store. */
+static pthread_mutex_t catalog_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int cache_discovered_tools(Runtime *rt, size_t server_index, json_object *result,
                                   char *err, size_t err_size) {
@@ -951,12 +1227,65 @@ static int cache_discovered_tools(Runtime *rt, size_t server_index, json_object 
             json_object_object_add(entry.input_schema, "properties", json_object_new_object());
         }
         if (!entry.input_schema) return -1;
-        rt->mcp_tools[rt->mcp_tool_count++] = entry;
+        rt->mcp_tools[rt->mcp_tool_count] = entry;
+        __atomic_store_n(&rt->mcp_tool_count, rt->mcp_tool_count + 1, __ATOMIC_RELEASE);
         fprintf(stderr, "MCP: discovered tool %s\n", entry.alias);
     }
     return 0;
 }
 
+
+/* tools/list_changed or an expired ttlMs: append new functions and mark
+   vanished ones removed. Entries are never moved or freed while the daemon
+   runs, so readers (profiles, function schemas) need no lock; the count is
+   published after the new entry is complete. */
+static void refresh_tools_catalog(Runtime *rt, size_t server_index, json_object *result) {
+    json_object *tools = json_object_object_get(result, "tools");
+    if (!json_object_is_type(tools, json_type_array)) return;
+    const char *server_name = rt->mcp_servers[server_index].config.name;
+    size_t count = __atomic_load_n(&rt->mcp_tool_count, __ATOMIC_ACQUIRE);
+    for (size_t j = 0; j < count; ++j) {
+        MCPTool *entry = &rt->mcp_tools[j];
+        if (entry->server_index != server_index || entry->kind != AO_MCP_TOOL_CALL) continue;
+        bool present = false;
+        for (size_t i = 0; i < json_object_array_length(tools) && !present; ++i) {
+            json_object *name = json_object_object_get(json_object_array_get_idx(tools, i), "name");
+            present = name && !strcmp(json_object_get_string(name), entry->tool_name);
+        }
+        if (atomic_load(&entry->removed) == present) {
+            atomic_store(&entry->removed, !present);
+            fprintf(stderr, "MCP: %s function %s\n", present ? "restored" : "removed", entry->alias);
+        }
+    }
+    for (size_t i = 0; i < json_object_array_length(tools); ++i) {
+        json_object *tool = json_object_array_get_idx(tools, i), *name_obj = json_object_object_get(tool, "name");
+        const char *name = name_obj ? json_object_get_string(name_obj) : NULL;
+        if (!name || !valid_tool_name(name) || strlen(name) >= AO_MAX_ID) continue;
+        char alias[AO_MAX_ID];
+        if (snprintf(alias, sizeof(alias), "mcp__%s__%s", server_name, name) >= (int)sizeof(alias)) continue;
+        bool known = false;
+        for (size_t j = 0; j < count && !known; ++j) known = !strcmp(rt->mcp_tools[j].alias, alias);
+        if (known || count >= AO_MAX_MCP_TOOLS) continue;
+        MCPTool *entry = &rt->mcp_tools[count];
+        memset(entry, 0, sizeof(*entry));
+        (void)snprintf(entry->alias, sizeof(entry->alias), "%s", alias);
+        (void)snprintf(entry->tool_name, sizeof(entry->tool_name), "%s", name);
+        entry->server_index = server_index;
+        entry->kind = AO_MCP_TOOL_CALL;
+        json_object *desc = json_object_object_get(tool, "description"), *schema = json_object_object_get(tool, "inputSchema");
+        (void)snprintf(entry->description, sizeof(entry->description), "%s",
+                       json_object_is_type(desc, json_type_string) ? json_object_get_string(desc) : "MCP function");
+        entry->input_schema = json_object_is_type(schema, json_type_object) ? json_object_get(schema) : json_object_new_object();
+        __atomic_store_n(&rt->mcp_tool_count, ++count, __ATOMIC_RELEASE);
+        fprintf(stderr, "MCP: discovered function %s after list_changed\n", alias);
+    }
+}
+
+static void schedule_tools_refresh(MCPServer *server, json_object *list_result) {
+    json_object *ttl = json_object_object_get(list_result, "ttlMs");
+    int64_t ms = json_object_is_type(ttl, json_type_int) ? json_object_get_int64(ttl) : 0;
+    server->tools_refresh_at = ms > 0 ? time(NULL) + (time_t)((ms + 999) / 1000) : 0;
+}
 
 static json_object *mcp_object_schema(void) {
     json_object *schema = json_object_new_object();
@@ -1032,7 +1361,8 @@ static int register_virtual_mcp_tool(Runtime *rt, size_t server_index, int kind,
     (void)snprintf(entry.description, sizeof(entry.description), "%s", description);
     entry.input_schema = schema;
     if (!entry.input_schema) { set_error(err, err_size, "out of memory creating MCP virtual tool schema"); return -1; }
-    rt->mcp_tools[rt->mcp_tool_count++] = entry;
+    rt->mcp_tools[rt->mcp_tool_count] = entry;
+    __atomic_store_n(&rt->mcp_tool_count, rt->mcp_tool_count + 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -1908,17 +2238,31 @@ protocol_handshake: ;
             if (client_info) json_object_put(client_info);
             set_error(err, err_size, "out of memory creating legacy MCP initialize request"); rc = -1;
         } else {
+            /* The newest handshake revision; the server answers with the version it speaks. */
+            json_object_put(capabilities);
+            capabilities = mcp_client_capabilities(&server->config);
             json_object_object_add(roots_capability, "listChanged", json_object_new_boolean(true));
             json_object_object_add(capabilities, "roots", roots_capability);
-            json_object_object_add(params, "protocolVersion", json_object_new_string("2024-11-05"));
+            json_object_object_add(params, "protocolVersion", json_object_new_string("2025-11-25"));
             json_object_object_add(params, "capabilities", capabilities);
             json_object_object_add(client_info, "name", json_object_new_string("agent-orchestrator-c"));
             json_object_object_add(client_info, "version", json_object_new_string("0.3.0"));
             json_object_object_add(params, "clientInfo", client_info);
             json_object *initialize_result = request_locked(server, "initialize", params, err, err_size);
             json_object_put(params);
+            static const char *const handshake_versions[] = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"};
+            json_object *agreed = initialize_result ? json_object_object_get(initialize_result, "protocolVersion") : NULL;
+            bool known = false;
+            for (size_t v = 0; agreed && v < 4 && !known; ++v) known = !strcmp(json_object_get_string(agreed), handshake_versions[v]);
+            if (initialize_result && !known) {
+                if (err && err_size) (void)snprintf(err, err_size, "MCP '%s' answered initialize with unsupported protocolVersion '%.40s'",
+                                                    server->config.name, agreed ? json_object_get_string(agreed) : "");
+                json_object_put(initialize_result);
+                initialize_result = NULL;
+            }
             if (!initialize_result) rc = -1;
             else {
+                (void)snprintf(server->protocol_version, sizeof(server->protocol_version), "%s", json_object_get_string(agreed));
                 json_object *caps = NULL;
                 (void)json_object_object_get_ex(initialize_result, "capabilities", &caps);
                 if (caps && json_object_get_type(caps) == json_type_object) {
@@ -1939,10 +2283,21 @@ protocol_handshake: ;
            stable so worker threads never race with mutation of the shared tool registry. */
         json_object *list_result = request_paged_collection_locked(server, "tools/list", "tools", err, err_size);
         if (!list_result) rc = -1;
-        else if (refresh_tools && cache_discovered_tools(rt, index, list_result, err, err_size) != 0) rc = -1;
+        else {
+            schedule_tools_refresh(server, list_result);
+            pthread_mutex_lock(&catalog_lock);
+            if (refresh_tools && cache_discovered_tools(rt, index, list_result, err, err_size) != 0) rc = -1;
+            else if (!refresh_tools) refresh_tools_catalog(rt, index, list_result);  /* after a restart */
+            pthread_mutex_unlock(&catalog_lock);
+        }
         if (list_result) json_object_put(list_result);
     }
-    if (rc == 0 && refresh_tools && register_virtual_mcp_tools(rt, index, err, err_size) != 0) rc = -1;
+    if (rc == 0 && refresh_tools) {
+        pthread_mutex_lock(&catalog_lock);
+        if (register_virtual_mcp_tools(rt, index, err, err_size) != 0) rc = -1;
+        pthread_mutex_unlock(&catalog_lock);
+    }
+    if (rc == 0) start_listen_locked(server);
     server->started = rc == 0;
     pthread_mutex_unlock(&server->mutex);
     if (rc != 0) return -1;
@@ -2054,11 +2409,30 @@ static void *mcp_supervisor_main(void *opaque) {
                 fprintf(stderr, "MCP[%s] supervisor could not inspect child: %s\n",
                         server->config.name, strerror(errno));
             }
+            if (strcmp(server->config.transport, "stdio") == 0) drain_notifications_locked(server);
+            /* tools/list_changed or an expired ttlMs: refresh the function catalog. */
+            bool due = server->tools_refresh_at && time(NULL) >= server->tools_refresh_at;
+            if (server->supports_tools && (atomic_exchange(&server->tools_changed, false) || due)) {
+                char refresh_err[256] = {0};
+                json_object *list = request_paged_collection_locked(server, "tools/list", "tools", refresh_err, sizeof(refresh_err));
+                if (list) {
+                    pthread_mutex_lock(&catalog_lock);
+                    refresh_tools_catalog(rt, index, list);
+                    pthread_mutex_unlock(&catalog_lock);
+                    schedule_tools_refresh(server, list);
+                    json_object_put(list);
+                } else {
+                    server->tools_refresh_at = time(NULL) + 30;
+                    (void)snprintf(server->last_error, sizeof(server->last_error), "tools refresh: %.200s", refresh_err);
+                }
+            }
             pthread_mutex_unlock(&server->mutex);
             continue;
         }
         if (difftime(time(NULL), last_success) >= 60.0) failure_streak = 0;
         fprintf(stderr, "MCP[%s] child exited; restart scheduled\n", server->config.name);
+        atomic_fetch_add(&server->restarts, 1U);
+        atomic_store(&server->listening, false);
         mcp_cleanup_instance_locked(server, leader_reaped);
         pthread_mutex_unlock(&server->mutex);
 
@@ -2082,7 +2456,18 @@ static void *mcp_supervisor_main(void *opaque) {
     return NULL;
 }
 
+int mcp_start_deferred(Runtime *rt, size_t index, char *err, size_t err_size) {
+    if (index >= rt->mcp_server_count) { set_error(err, err_size, "unknown MCP server"); return -1; }
+    bool catalogued = false;
+    size_t count = mcp_function_count(rt);
+    for (size_t i = 0; i < count && !catalogued; ++i) catalogued = rt->mcp_tools[i].server_index == index;
+    int rc = start_server(rt, index, !catalogued, err, err_size);
+    if (rc == 0) rt->mcp_servers[index].last_error[0] = '\0';
+    return rc;
+}
+
 int mcp_start_all(Runtime *rt, char *err, size_t err_size) {
+    mcp_runtime = rt;
     rt->mcp_server_count = rt->config.mcp_server_count;
     for (size_t i = 0; i < rt->mcp_server_count; ++i) {
         MCPServer *server = &rt->mcp_servers[i];
@@ -2096,8 +2481,19 @@ int mcp_start_all(Runtime *rt, char *err, size_t err_size) {
         atomic_init(&server->supervisor_stop, false);
         atomic_init(&server->restart_requested, false);
     }
+    mcp_oauth_init(rt);
     for (size_t i = 0; i < rt->mcp_server_count; ++i) {
         if (start_server(rt, i, true, err, err_size) != 0) {
+            MCPServer *server = &rt->mcp_servers[i];
+            /* A server waiting for the user's OAuth consent must not stop the
+               daemon: it starts once mcp.authorize completes. */
+            if (!strcmp(server->config.transport, "streamable_http") &&
+                !strcmp(server->config.oauth_grant, "authorization_code")) {
+                fprintf(stderr, "MCP[%s] waiting for authorization: %s\n", server->config.name, err);
+                (void)snprintf(server->last_error, sizeof(server->last_error), "%s", err);
+                if (err && err_size) err[0] = '\0';
+                continue;
+            }
             mcp_stop_all(rt);
             return -1;
         }
@@ -2222,11 +2618,15 @@ static json_object *mcp_prepare_http_tool_arguments(MCPTool *tool, json_object *
 
 char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char *err, size_t err_size) {
     MCPTool *tool = NULL;
-    for (size_t i = 0; i < rt->mcp_tool_count; ++i) {
+    size_t tool_count = mcp_function_count(rt);
+    for (size_t i = 0; i < tool_count; ++i) {
         if (strcmp(rt->mcp_tools[i].alias, alias) == 0) { tool = &rt->mcp_tools[i]; break; }
     }
     if (!tool || tool->server_index >= rt->mcp_server_count) {
         set_error(err, err_size, "MCP tool alias is not registered"); return NULL;
+    }
+    if (atomic_load(&tool->removed)) {
+        set_error(err, err_size, "the MCP server no longer offers this function"); return NULL;
     }
     MCPServer *server = &rt->mcp_servers[tool->server_index];
     if (!server->mutex_initialized) {
@@ -2301,11 +2701,11 @@ char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char
                     if (custom_headers && json_object_object_length(custom_headers) > 0)
                         json_object_object_add(params, "__asgend_http_headers", custom_headers);
                     else if (custom_headers) json_object_put(custom_headers);
-                    result = request_locked(server, "tools/call", params, err, err_size);
+                    result = request_resolving_input_locked(server, "tools/call", params, err, err_size);
                 } else if (custom_headers) json_object_put(custom_headers);
             } else {
                 json_object_object_add(params, "arguments", json_object_get(safe_arguments));
-                result = request_locked(server, "tools/call", params, err, err_size);
+                result = request_resolving_input_locked(server, "tools/call", params, err, err_size);
             }
         } else set_error(err, err_size, "out of memory creating MCP tool call");
     } else if (tool->kind == AO_MCP_RESOURCES_LIST) {
@@ -2319,7 +2719,7 @@ char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char
         if (json_get_string(arguments, "uri", &uri) != 0 || !*uri) set_error(err, err_size, "uri is required");
         else {
             params = json_object_new_object();
-            if (params) { json_object_object_add(params, "uri", json_object_new_string(uri)); result = request_locked(server, "resources/read", params, err, err_size); }
+            if (params) { json_object_object_add(params, "uri", json_object_new_string(uri)); result = request_resolving_input_locked(server, "resources/read", params, err, err_size); }
             else set_error(err, err_size, "out of memory creating resources/read request");
         }
     } else if (tool->kind == AO_MCP_PROMPT_GET) {
@@ -2332,7 +2732,7 @@ char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char
                 json_object *prompt_args = NULL;
                 if (json_object_object_get_ex(arguments, "arguments", &prompt_args) && prompt_args && json_object_get_type(prompt_args) == json_type_object)
                     json_object_object_add(params, "arguments", json_object_get(prompt_args));
-                result = request_locked(server, "prompts/get", params, err, err_size);
+                result = request_resolving_input_locked(server, "prompts/get", params, err, err_size);
             } else set_error(err, err_size, "out of memory creating prompts/get request");
         }
     } else if (tool->kind == AO_MCP_COMPLETION_COMPLETE) {
@@ -2353,6 +2753,7 @@ char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char
     }
     if (params) json_object_put(params);
     json_object_put(safe_arguments);
+    mcp_progress_token[0] = '\0';
     pthread_mutex_unlock(&server->mutex);
     if (!result) {
         json_object *failure = json_object_new_object();

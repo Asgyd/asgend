@@ -487,6 +487,34 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
             get_string_or(entry, "command", "mcp.servers[].command", mc->command, sizeof(mc->command), "");
             get_string_or(entry, "url", "mcp.servers[].url", mc->url, sizeof(mc->url), "");
             get_string_or(entry, "bearer_token_env", "mcp.servers[].bearer_token_env", mc->bearer_token_env, sizeof(mc->bearer_token_env), "");
+            mc->allow_sampling = get_bool(entry, "allow_sampling", true);
+            mc->allow_elicitation = get_bool(entry, "allow_elicitation", true);
+            mc->elicitation_timeout_seconds = (int)get_long(entry, "elicitation_timeout_seconds", 300);
+            if (mc->elicitation_timeout_seconds < 0 || mc->elicitation_timeout_seconds > 3600) {
+                json_object_put(root_json); set_error(err, err_size, "mcp.servers[].elicitation_timeout_seconds must be 0..3600"); return -1;
+            }
+            json_object *subscribe = NULL;
+            if (json_object_object_get_ex(entry, "subscribe_resources", &subscribe)) {
+                if (!json_object_is_type(subscribe, json_type_array) || json_object_array_length(subscribe) > 8) {
+                    json_object_put(root_json); set_error(err, err_size, "mcp.servers[].subscribe_resources must be an array of at most 8 URIs"); return -1;
+                }
+                for (size_t k = 0; k < json_object_array_length(subscribe); ++k) {
+                    json_object *uri = json_object_array_get_idx(subscribe, k);
+                    if (!json_object_is_type(uri, json_type_string) || !*json_object_get_string(uri) ||
+                        strlen(json_object_get_string(uri)) >= AO_MAX_PATH) {
+                        json_object_put(root_json); set_error(err, err_size, "mcp.servers[].subscribe_resources items must be non-empty URI strings"); return -1;
+                    }
+                    (void)snprintf(mc->subscribe_resources[mc->subscribe_resource_count++], AO_MAX_PATH, "%s", json_object_get_string(uri));
+                }
+            }
+            json_object *oauth = get_object(entry, "oauth");
+            get_string_or(oauth, "grant", "mcp.servers[].oauth.grant", mc->oauth_grant, sizeof(mc->oauth_grant), "");
+            get_string_or(oauth, "client_id", "mcp.servers[].oauth.client_id", mc->oauth_client_id, sizeof(mc->oauth_client_id), "");
+            get_string_or(oauth, "client_secret_env", "mcp.servers[].oauth.client_secret_env", mc->oauth_client_secret_env, sizeof(mc->oauth_client_secret_env), "");
+            get_string_or(oauth, "scope", "mcp.servers[].oauth.scope", mc->oauth_scope, sizeof(mc->oauth_scope), "");
+            if (mc->oauth_grant[0] && strcmp(mc->oauth_grant, "client_credentials") != 0 && strcmp(mc->oauth_grant, "authorization_code") != 0) {
+                json_object_put(root_json); set_error(err, err_size, "mcp.servers[].oauth.grant must be client_credentials or authorization_code"); return -1;
+            }
             mc->allow_insecure_http = get_bool(entry, "allow_insecure_http", false);
             mc->timeout_seconds = (int)get_long(entry, "timeout_seconds", 15);
             bool stdio_transport = strcmp(mc->transport, "stdio") == 0;

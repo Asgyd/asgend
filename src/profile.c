@@ -193,8 +193,8 @@ static void append_section(char *dst, size_t cap, const char *header, const char
 static void add_capabilities_for_server(Runtime *rt, Agent *agent, const char *server) {
     for (size_t s = 0; s < rt->mcp_server_count; ++s) {
         if (strcmp(rt->mcp_servers[s].config.name, server) != 0) continue;
-        for (size_t t = 0; t < rt->mcp_tool_count && agent->capability_count < AO_MAX_CAPABILITIES; ++t) {
-            if (rt->mcp_tools[t].server_index != s) continue;
+        for (size_t t = 0; t < mcp_function_count(rt) && agent->capability_count < AO_MAX_CAPABILITIES; ++t) {
+            if (rt->mcp_tools[t].server_index != s || !mcp_function_live(&rt->mcp_tools[t])) continue;
             bool duplicate = false;
             for (size_t i = 0; i < agent->capability_count && !duplicate; ++i)
                 duplicate = !strcmp(agent->capabilities[i], rt->mcp_tools[t].alias);
@@ -360,9 +360,9 @@ static bool agent_may_call(const Agent *agent, const char *name) {
 json_object *agent_function_schemas(Runtime *rt, const Agent *agent) {
     json_object *array = json_object_new_array();
     if (!array || !rt || !agent) return array;
-    for (size_t i = 0; i < rt->mcp_tool_count; ++i) {
+    for (size_t i = 0; i < mcp_function_count(rt); ++i) {
         const MCPTool *fn = &rt->mcp_tools[i];
-        if (!agent_may_call(agent, fn->alias)) continue;
+        if (!agent_may_call(agent, fn->alias) || !mcp_function_live(fn)) continue;
         json_object *entry = json_object_new_object(), *function = json_object_new_object();
         if (!entry || !function) { json_object_put(entry); json_object_put(function); continue; }
         json_object_object_add(function, "name", json_object_new_string(fn->alias));

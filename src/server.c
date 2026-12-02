@@ -1,5 +1,7 @@
 #include "runtime.h"
 #include "orchestration.h"
+#include "mcp_input.h"
+#include "mcp_oauth.h"
 #include "artifacts.h"
 
 #include <errno.h>
@@ -791,10 +793,57 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
             json_add_string(entry, "status", running ? "running" :
                             (server->config.command[0] || server->config.url[0] ? "stopped" : "disabled"));
             json_object_object_add(entry, "connected", json_object_new_boolean(running));
+            json_add_string(entry, "health", running ? "alive" : "dead");
+            json_add_string(entry, "protocol_version", server->protocol_version);
+            json_object_object_add(entry, "stateless", json_object_new_boolean(server->stateless_protocol));
+            json_object_object_add(entry, "listening", json_object_new_boolean(atomic_load(&server->listening)));
+            size_t functions = 0, total = mcp_function_count(rt);
+            for (size_t t = 0; t < total; ++t)
+                if (rt->mcp_tools[t].server_index == i && rt->mcp_tools[t].kind == AO_MCP_TOOL_CALL && mcp_function_live(&rt->mcp_tools[t])) ++functions;
+            json_object_object_add(entry, "functions", json_object_new_int64((int64_t)functions));
+            json_object_object_add(entry, "list_changes", json_object_new_int64(atomic_load(&server->list_changes)));
+            json_object_object_add(entry, "resource_updates", json_object_new_int64(atomic_load(&server->resource_updates)));
+            json_object_object_add(entry, "restarts", json_object_new_int64(atomic_load(&server->restarts)));
+            json_object *capabilities = json_object_new_object();
+            json_object_object_add(capabilities, "tools", json_object_new_boolean(server->supports_tools));
+            json_object_object_add(capabilities, "resources", json_object_new_boolean(server->supports_resources));
+            json_object_object_add(capabilities, "prompts", json_object_new_boolean(server->supports_prompts));
+            json_object_object_add(capabilities, "completions", json_object_new_boolean(server->supports_completions));
+            json_object_object_add(entry, "capabilities", capabilities);
+            if (server->last_error[0]) json_add_string(entry, "last_error", server->last_error);
+            json_object *oauth = mcp_oauth_status(server);
+            if (oauth) json_object_object_add(entry, "oauth", oauth);
             json_object_array_add(servers, entry);
         }
         json_object_object_add(out, "servers", servers);
         return out;
+    }
+    if (strcmp(op, "mcp_authorize") == 0) {
+        const char *name = NULL;
+        if (json_get_string(request, "server", &name) != 0 || !name || !*name) return make_reply(false, "server is required");
+        char auth_err[512] = {0};
+        json_object *flow = mcp_oauth_authorize(rt, name, auth_err, sizeof(auth_err));
+        if (!flow) return make_reply(false, auth_err[0] ? auth_err : "authorization could not start");
+        json_object *out = make_reply(true, NULL);
+        json_object_object_foreach(flow, key, value) json_object_object_add(out, key, json_object_get(value));
+        json_object_put(flow);
+        return out;
+    }
+    if (strcmp(op, "mcp_elicitations") == 0) {
+        const char *task_id = NULL;
+        (void)json_get_string(request, "task_id", &task_id);
+        json_object *out = make_reply(true, NULL);
+        json_object_object_add(out, "elicitations", mcp_elicitations_pending(task_id));
+        return out;
+    }
+    if (strcmp(op, "mcp_elicitation_respond") == 0) {
+        const char *id = NULL, *action = NULL;
+        if (json_get_string(request, "elicitation_id", &id) != 0) return make_reply(false, "elicitation_id is required");
+        if (json_get_string(request, "action", &action) != 0) return make_reply(false, "action is required");
+        char elicit_err[256] = {0};
+        if (mcp_elicitation_respond(id, action, json_object_object_get(request, "content"), elicit_err, sizeof(elicit_err)) != 0)
+            return make_reply(false, elicit_err);
+        return make_reply(true, NULL);
     }
     if (strcmp(op, "lsp_diagnostics") == 0) {
         const char *file_path = NULL;
@@ -1095,7 +1144,7 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         json_add_string(out, "status", "queued");
         return out;
     }
-    return make_reply(false, "unsupported op; use ping, health, submit, dispatch, status, list_tasks, events, answer, cancel, workspace operations, plan_list/plan_add/plan_update/plan_delete/plan_wait, config, models, resources and mcp_status");
+    return make_reply(false, "unsupported op; use ping, health, submit, dispatch, status, list_tasks, events, answer, cancel, workspace operations, plan_list/plan_add/plan_update/plan_delete/plan_wait, config, models, resources, mcp_status, mcp_authorize, mcp_elicitations and mcp_elicitation_respond");
 }
 
 static void connection_release(Runtime *rt, int fd) {
@@ -1952,7 +2001,8 @@ static const char *const RPC_METHODS[][2] = {
     {"config.get", "config_get"}, {"config.save", "config_save"}, {"config.update_settings", "config_update_settings"},
     {"models.list", "models"}, {"model.enable", "model_enable"}, {"model.disable", "model_disable"},
     {"model.start", "model_start"}, {"model.stop", "model_stop"},
-    {"resources.list", "resources"}, {"mcp.status", "mcp_status"}, {"lsp.diagnostics", "lsp_diagnostics"},
+    {"resources.list", "resources"}, {"mcp.status", "mcp_status"},
+    {"mcp.authorize", "mcp_authorize"}, {"mcp.elicitations", "mcp_elicitations"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
 
 };
 

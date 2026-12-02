@@ -61,7 +61,7 @@ add_custom_command(
 add_custom_target(asgend-instruction-templates DEPENDS ${CMAKE_BINARY_DIR}/generated/instruction_templates.h)
 add_executable(agent-orchestrator
     src/main.c src/config.c src/db.c src/server.c
-    src/orchestrator.c src/agent.c src/llm.c src/llm_mock.c src/toml.c src/memplan.c src/net.c src/models.c src/config_editor.c src/mcp.c src/resources.c src/instructions.c src/classify.c src/profile.c src/formalize.c src/lsp.c src/artifacts.c)
+    src/orchestrator.c src/agent.c src/llm.c src/llm_mock.c src/toml.c src/memplan.c src/net.c src/models.c src/config_editor.c src/mcp.c src/mcp_input.c src/mcp_oauth.c src/resources.c src/instructions.c src/classify.c src/profile.c src/formalize.c src/lsp.c src/artifacts.c)
 target_include_directories(agent-orchestrator PRIVATE include ${CMAKE_BINARY_DIR}/generated)
 add_dependencies(agent-orchestrator asgend-config-templates asgend-instruction-templates)
 target_link_libraries(agent-orchestrator PRIVATE PkgConfig::JSONC PkgConfig::CURL PkgConfig::SQLITE OpenSSL::Crypto Threads::Threads)
@@ -261,6 +261,12 @@ add_test(NAME flexible_profile_acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_
 set_tests_properties(flexible_profile_acceptance PROPERTIES TIMEOUT 240)
 add_test(NAME task_pipeline_acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_pipeline.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(task_pipeline_acceptance PROPERTIES TIMEOUT 300)
+# MCP 2026-07-28 conformance against the official SDK reference server; skipped (77)
+# when the SDK is absent. ASGEND_MCP_PYTHON names an interpreter that has it.
+add_test(NAME mcp_conformance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_mcp_conformance.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
+set_tests_properties(mcp_conformance PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+add_test(NAME mcp_oauth COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_mcp_oauth.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
+set_tests_properties(mcp_oauth PROPERTIES TIMEOUT 120)
 add_test(NAME memory_eviction_e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_memory_eviction.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(memory_eviction_e2e PROPERTIES TIMEOUT 90)
 set_tests_properties(toml_config_unit PROPERTIES TIMEOUT 10)

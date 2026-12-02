@@ -6,6 +6,7 @@
  * prompt) and by markers in the conversation:
  *   MOCK_THINKING                 reasoning tokens before the answer
  *   MOCK_CALL:<name>              one call of an offered function, then an answer
+ *   MOCK_ARGS=<compact JSON>      arguments for that call
  *   MOCK_AGENT_QUESTIONS          agent asks two questions at once
  *   NEEDS_CLARIFICATION           decomposition stage 1 asks one question
  *   NEEDS_MULTIPLE_CLARIFICATIONS decomposition stage 1 asks two questions
@@ -450,7 +451,17 @@ static size_t mock_agent(SseBuffer *out, json_object *messages, json_object *fun
         size_t n = strcspn(marker, " \t\r\n,.;");
         if (n < sizeof(name)) { memcpy(name, marker, n); name[n] = '\0'; }
         if (name[0] && function_offered(functions, name) && !already_called(messages, name)) {
-            sse_call(out, name, strstr(name, "echo") ? "{\"text\":\"mock-call\"}" : "{}");
+            /* MOCK_ARGS=<compact JSON> supplies the arguments; echo gets a default text. */
+            char args[512] = "";
+            const char *given = NULL;
+            for (size_t i = 0; i < json_object_array_length(messages) && !given; ++i)
+                given = strstr(message_text(json_object_array_get_idx(messages, i)), "MOCK_ARGS=");
+            if (given) {
+                given += strlen("MOCK_ARGS=");
+                size_t args_len = strcspn(given, " \t\r\n");
+                if (args_len < sizeof(args)) { memcpy(args, given, args_len); args[args_len] = '\0'; }
+            }
+            sse_call(out, name, args[0] ? args : strstr(name, "echo") ? "{\"text\":\"mock-call\"}" : "{}");
             return tokens + 2;
         }
         if (name[0] && already_called(messages, name)) {

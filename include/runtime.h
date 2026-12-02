@@ -138,6 +138,17 @@ typedef struct {
     char write_paths[AO_MAX_MCP_WRITE_PATHS][AO_MAX_PATH];
     size_t write_path_count;
     int timeout_seconds;
+    /* Client features offered to this server (MCP client capabilities). */
+    bool allow_sampling;              /* sampling/createMessage served by an ASGEND model */
+    bool allow_elicitation;           /* elicitation/create forwarded to the user */
+    int elicitation_timeout_seconds;  /* how long a form waits for the user; 0 = decline at once */
+    char subscribe_resources[8][AO_MAX_PATH];  /* resource URIs to follow (notifications/resources/updated) */
+    size_t subscribe_resource_count;
+    /* OAuth 2.x (Streamable HTTP): authorization_code with PKCE or client_credentials. */
+    char oauth_client_id[256];
+    char oauth_client_secret_env[128];
+    char oauth_scope[256];
+    char oauth_grant[32];             /* "" (off) | client_credentials | authorization_code */
 } MCPServerConfig;
 
 typedef struct {
@@ -161,6 +172,15 @@ typedef struct {
     char protocol_version[32];
     char workspace_root[AO_MAX_PATH];
     char sandbox_dir[AO_MAX_PATH];
+    /* Notifications and subscriptions (MCP 2026-07-28 subscriptions/listen). */
+    int listen_request_id;
+    atomic_bool listening;            /* notifications/subscriptions/acknowledged received */
+    atomic_bool tools_changed;        /* notifications/tools/list_changed pending a refresh */
+    atomic_uint resource_updates;     /* notifications/resources/updated received */
+    atomic_uint list_changes;         /* any list_changed notification received */
+    atomic_uint restarts;
+    time_t tools_refresh_at;          /* ttlMs of tools/list: refresh after this time (0 = never) */
+    char last_error[256];
     int next_request_id;
     char *read_buffer;
     size_t read_length;
@@ -185,6 +205,7 @@ typedef struct {
     size_t server_index;
     char description[512];
     json_object *input_schema;
+    atomic_bool removed;   /* gone from the server's tools/list after a list_changed refresh */
 } MCPTool;
 
 typedef struct {
@@ -413,10 +434,16 @@ char *llm_mock_sse_body(json_object *messages, json_object *functions);
 const char *llm_get_active_task(void);
 void llm_set_stream_context(const char *kind);
 int mcp_start_all(Runtime *rt, char *err, size_t err_size);
+/* Start one server later (after OAuth consent); the catalog grows in place. */
+int mcp_start_deferred(Runtime *rt, size_t index, char *err, size_t err_size);
 void mcp_stop_all(Runtime *rt);
 /* Internal single-threaded exec mode used to prepare an MCP stdio child. */
 int mcp_launcher_main(int control_fd);
 char *mcp_call_tool(Runtime *rt, const char *alias, json_object *arguments, char *err, size_t err_size);
+/* Number of catalog entries (grows when a server announces new functions). */
+static inline size_t mcp_function_count(const Runtime *rt) { return __atomic_load_n(&rt->mcp_tool_count, __ATOMIC_ACQUIRE); }
+/* A catalog entry the agent may still be offered. */
+static inline bool mcp_function_live(const MCPTool *tool) { return !atomic_load(&tool->removed); }
 char *lsp_run_diagnostics(Runtime *rt, const char *file_path, char *err, size_t err_size);
 int lsp_init_all(Runtime *rt, char *err, size_t err_size);
 void lsp_stop_all(Runtime *rt);

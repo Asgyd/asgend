@@ -181,7 +181,7 @@ static void load_mcp(Runtime *rt, Catalog *catalog, int preview_lines) {
             if (!strcmp(files.entries[i].server, server) || (!files.entries[i].server[0] && !strcmp(stem, server))) described = (ssize_t)i;
         }
         size_t cap = 4096;
-        for (size_t t = 0; t < rt->mcp_tool_count; ++t)
+        for (size_t t = 0; t < mcp_function_count(rt); ++t)
             if (rt->mcp_tools[t].server_index == s) cap += strlen(rt->mcp_tools[t].alias) + strlen(rt->mcp_tools[t].description) + 8;
         if (described >= 0) cap += strlen(files.entries[described].content);
         char *text = malloc(cap);
@@ -189,8 +189,8 @@ static void load_mcp(Runtime *rt, Catalog *catalog, int preview_lines) {
         size_t used;
         if (described >= 0) used = (size_t)snprintf(text, cap, "%s\n\nFunctions:\n", files.entries[described].content);
         else used = (size_t)snprintf(text, cap, "# %s\nMCP server %s.\n\nFunctions:\n", server, server);
-        for (size_t t = 0; t < rt->mcp_tool_count && used < cap; ++t) {
-            if (rt->mcp_tools[t].server_index != s) continue;
+        for (size_t t = 0; t < mcp_function_count(rt) && used < cap; ++t) {
+            if (rt->mcp_tools[t].server_index != s || !mcp_function_live(&rt->mcp_tools[t])) continue;
             int n = snprintf(text + used, cap - used, "- %s: %s\n", rt->mcp_tools[t].alias, rt->mcp_tools[t].description);
             if (n > 0) used += (size_t)n;
         }
