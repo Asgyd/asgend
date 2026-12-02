@@ -475,6 +475,7 @@ int sb_exec(SbStore *store, const SbPolicy *policy, const char *const argv[], co
         sb_err(err, err_size, "sandbox setup failed at %s", failure + 1);
         rc = -1;
     }
+    free(rep.data);
 finish:
     {
         json_object *detail = json_object_new_object();
