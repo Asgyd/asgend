@@ -28,6 +28,8 @@
 #define AO_MAX_LSP_EXTENSIONS 16
 #define AO_MCP_LINE_MAX (1024U * 1024U)
 #define AO_MAX_NAME 96
+#define AO_MAX_CONNECTORS 32
+#define AO_MAX_CONNECTOR_DIRS 4
 #define AO_MAX_ID 128
 #define AO_MAX_PATH 1024
 #define AO_MAX_TEXT 16384
@@ -264,6 +266,14 @@ typedef struct {
     int orchestrator_selection_retries;   /* extra decision-model attempts after an invalid answer */
     int orchestrator_catalog_max_files;   /* larger catalogs are preselected by BM25 */
     int orchestrator_preview_lines;       /* lines of each file shown in {{FILES}} */
+    /* [connectors]: Connector runtime (spec §10). */
+    bool connectors_enabled;
+    char connector_dirs[AO_MAX_CONNECTOR_DIRS][AO_MAX_PATH];  /* each holds <connector>/connector.json */
+    size_t connector_dir_count;
+    char connectors_disabled[AO_MAX_CONNECTORS][64];
+    size_t connectors_disabled_count;
+    int connector_hook_timeout_ms;       /* default per hook */
+    int connector_hook_timeout_max_ms;   /* cap for timeouts Connectors ask for */
     bool sandbox_enabled;
     bool sandbox_require_landlock;
     bool sandbox_allow_network;
@@ -433,6 +443,8 @@ char *config_document_serialize(const char *path, json_object *doc);
 char *llm_mock_sse_body(json_object *messages, json_object *functions);
 const char *llm_get_active_task(void);
 void llm_set_stream_context(const char *kind);
+int models_register_external(Runtime *rt, json_object *item, bool decision, char *err, size_t err_size);
+void models_disable_node(Runtime *rt, const char *node_id);
 int mcp_start_all(Runtime *rt, char *err, size_t err_size);
 /* Start one server later (after OAuth consent); the catalog grows in place. */
 int mcp_start_deferred(Runtime *rt, size_t index, char *err, size_t err_size);

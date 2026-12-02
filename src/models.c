@@ -459,6 +459,51 @@ int models_load(Runtime *rt, char *err, size_t err_size) {
     return 0;
 }
 
+/* A model of a Connector node (spec §10.2 node.provide). `item` has the keys
+   of a models.json entry; api_type "connector" routes requests to the
+   Connector. Entries are appended (the count is published after the entry is
+   complete) and never moved; a model whose Connector left is disabled. */
+int models_register_external(Runtime *rt, json_object *item, bool decision, char *err, size_t err_size) {
+    json_object *copy = NULL;
+    if (json_object_deep_copy(item, &copy, NULL) != 0) { set_error(err, err_size, "out of memory"); return -1; }
+    json_object *api = json_object_object_get(copy, "api_type");
+    bool connector_api = api && !strcmp(json_object_get_string(api), "connector");
+    if (connector_api) json_object_object_add(copy, "api_type", json_object_new_string("openai_compatible"));
+    LocalModel model;
+    int rc = parse_model(rt, copy, decision, &model, err, err_size);
+    json_object_put(copy);
+    if (rc != 0) return -1;
+    if (connector_api) (void)snprintf(model.api_type, sizeof(model.api_type), "connector");
+    (void)snprintf(model.location_type, sizeof(model.location_type), "connector");
+    pthread_mutex_lock(&rt->models_mutex);
+    LocalModel *models = decision ? rt->decision_models : rt->models;
+    size_t *count = decision ? &rt->decision_model_count : &rt->model_count;
+    LocalModel *existing = NULL;
+    for (size_t i = 0; i < *count; ++i) if (!strcmp(models[i].id, model.id)) existing = &models[i];
+    if (existing && strcmp(existing->node_id, model.node_id) != 0) {
+        if (err && err_size) (void)snprintf(err, err_size, "model id '%s' is already used by another node", model.id);
+        rc = -1;
+    } else if (existing) {
+        *existing = model;   /* the same Connector node registers again */
+    } else if (*count >= AO_MAX_MODELS) {
+        set_error(err, err_size, "model registry is full");
+        rc = -1;
+    } else {
+        models[*count] = model;
+        __atomic_store_n(count, *count + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&rt->models_mutex);
+    return rc;
+}
+
+void models_disable_node(Runtime *rt, const char *node_id) {
+    pthread_mutex_lock(&rt->models_mutex);
+    for (size_t i = 0; i < rt->model_count; ++i) if (!strcmp(rt->models[i].node_id, node_id)) rt->models[i].enabled = false;
+    for (size_t i = 0; i < rt->decision_model_count; ++i)
+        if (!strcmp(rt->decision_models[i].node_id, node_id)) rt->decision_models[i].enabled = false;
+    pthread_mutex_unlock(&rt->models_mutex);
+}
+
 const LocalModel *model_find(const Runtime *rt, const char *id, bool decision) {
     if (!rt || !id || !*id) return NULL;
     const LocalModel *models = decision ? rt->decision_models : rt->models;

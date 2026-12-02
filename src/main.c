@@ -1,3 +1,4 @@
+#include "connector.h"
 #include "runtime.h"
 
 #include <getopt.h>
@@ -202,7 +203,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "LSP initialization error: %s\n", err[0] ? err : "unknown error");
         goto fail;
     }
+    if (connectors_init(rt, err, sizeof(err)) != 0) {
+        fprintf(stderr, "Connector runtime initialization error: %s\n", err[0] ? err : "unknown error");
+        goto fail;
+    }
     int rc = server_run(rt, err, sizeof(err));
+    connectors_shutdown(rt);
     lsp_stop_all(rt);
     mcp_stop_all(rt);
     models_stop_all(rt);
@@ -216,6 +222,7 @@ int main(int argc, char **argv) {
 
 fail:
     signal_runtime = NULL;
+    connectors_shutdown(rt);
     lsp_stop_all(rt);
     mcp_stop_all(rt);
     models_stop_all(rt);

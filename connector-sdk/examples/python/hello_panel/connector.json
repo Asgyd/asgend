@@ -1,0 +1,9 @@
+{
+  "id": "example.hello-panel",
+  "name": "Hello panel (Python)",
+  "description": "A tab in the right-hand panel that shows .hello files, a /hello command and a status item.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["ui.panel", "ui.command", "ui.status", "file.open_handler"]
+}

@@ -1,0 +1,10 @@
+{
+  "id": "example.task-guard",
+  "name": "Task guard (Python)",
+  "description": "Orchestrator hooks: blocks forbidden tasks, tags guarded ones, adjusts classification and signs agent results.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["hooks.pre_classify", "hooks.post_classify", "hooks.post_agent", "orchestrator.block"],
+  "limits": {"hook_timeout_ms": 3000}
+}

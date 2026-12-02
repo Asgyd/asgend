@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "asgend://connector-sdk/schemas/manifest.schema.json",
+  "title": "ASGEND Connector manifest",
+  "description": "connector.json (or connector.toml with the same keys) in the Connector's directory. The runtime refuses a manifest that does not validate against this schema.",
+  "type": "object",
+  "required": ["id", "version", "sdk_version", "transport", "permissions"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+      "maxLength": 64,
+      "description": "Globally unique dotted id, lowercase: vendor.name.",
+      "x-hint": "Use a dotted lowercase id such as \"example.hello\"; the first part names you or your organization."
+    },
+    "name": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Human-readable name."},
+    "description": {"type": "string", "maxLength": 400, "description": "What the Connector does, for people."},
+    "agent_description": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "What the Connector's capabilities are for, written for the decision model that chooses an agent's resources. Required when the Connector provides capabilities.",
+      "x-hint": "Describe in one or two sentences which tasks the capabilities help with."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+      "description": "Semantic version of the Connector.",
+      "x-hint": "Use semantic versioning: \"1.0.0\"."
+    },
+    "sdk_version": {
+      "type": "string",
+      "pattern": "^1(\\.[0-9]+){0,2}$",
+      "description": "Connector SDK version the Connector is written for. The host accepts the same major version.",
+      "x-hint": "This host speaks SDK 1.x: write \"1.0\"."
+    },
+    "transport": {
+      "description": "How the host reaches the Connector.",
+      "x-hint": "Use {\"type\": \"process\", \"command\": \"...\"} unless you have a reason for another transport.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "command"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {"const": "process", "description": "The host starts the command; its stdin and stdout are one JSON-RPC connection (newline-delimited)."},
+            "command": {"type": "string", "minLength": 1, "description": "Executable; a relative path is resolved against the manifest directory, a bare name against PATH."},
+            "args": {"type": "array", "items": {"type": "string"}, "maxItems": 32},
+            "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables. The host environment is not inherited except PATH, HOME, LANG and TZ."},
+            "cwd": {"type": "string", "description": "Working directory, relative to the manifest directory. Default: the manifest directory."}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {"const": "external", "description": "The Connector runs on its own and connects to the host's Unix socket or TCP port, then calls connector.hello with its token."}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "library"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {"const": "library", "description": "In-process plugin through the C ABI in asgend_connector.h."},
+            "library": {"type": "string", "pattern": "\\.so$", "description": "Shared object, relative to the manifest directory."}
+          }
+        }
+      ]
+    },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 40,
+      "description": "Everything the Connector may do. Deny by default: a method needs its permission, and the user approves the list.",
+      "x-hint": "Request only the permissions your Connector uses; see the permissions table in the protocol reference.",
+      "items": {"$ref": "asgend://connector-sdk/schemas/protocol.json#/$defs/permission"}
+    },
+    "dependencies": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 8,
+      "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$"},
+      "description": "Connector ids that must be running before this one starts."
+    },
+    "integrity": {
+      "type": "object",
+      "required": ["sha256"],
+      "additionalProperties": false,
+      "description": "Hash of the executable (process) or library file; the host refuses to start a Connector whose file does not match.",
+      "properties": {
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "x-hint": "Write the output of `sha256sum <file>` in lowercase hex."}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hook_timeout_ms": {"type": "integer", "minimum": 10, "maximum": 10000, "description": "Upper bound for this Connector's hooks; the host also caps it."},
+        "max_restarts": {"type": "integer", "minimum": 0, "maximum": 100, "description": "Restarts after a crash before the host gives up (default 5)."}
+      }
+    }
+  }
+}

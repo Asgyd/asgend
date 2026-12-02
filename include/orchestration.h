@@ -49,6 +49,8 @@ typedef enum {
     CATALOG_SKILLS, CATALOG_SYSTEM_PROMPTS, CATALOG_MCP, CATALOG_KNOWLEDGE, CATALOG_TASK_TYPES, CATALOG_COUNT
 } CatalogKind;
 
+#define CATALOG_MAX_ENTRIES 512
+
 typedef struct {
     char path[AO_MAX_PATH];     /* relative to the catalog directory; the selection id */
     char title[160];
@@ -121,6 +123,10 @@ json_object *verify_task(Runtime *rt, const char *task_id, const char *task, con
 int profile_restore(Runtime *rt, json_object *profile, Agent *agent, char *err, size_t err_size);
 /* Function schemas the model may call, and the call itself (MCP). */
 json_object *agent_function_schemas(Runtime *rt, const Agent *agent);
+/* Connector hooks (pre_select/post_select): add catalog paths to the
+   selections, drop functions, change the model; the agent is rebuilt. */
+int profile_adjust(Runtime *rt, json_object *profile, json_object *add, json_object *remove_functions, const char *model_id,
+                   Agent *agent, char *err, size_t err_size);
 char *agent_function_call(Runtime *rt, const Agent *agent, const char *name, json_object *arguments,
                           char *err, size_t err_size);
 

@@ -2,6 +2,7 @@
 #include "orchestration.h"
 #include "mcp_input.h"
 #include "mcp_oauth.h"
+#include "connector.h"
 #include "artifacts.h"
 
 #include <errno.h>
@@ -710,12 +711,20 @@ static json_object *dispatch_task(Runtime *rt, json_object *request) {
     }
 }
 
+static json_object *server_execute(Runtime *rt, json_object *request);
+
 static json_object *server_handle_request(Runtime *rt, json_object *request) {
     if (!request || json_object_get_type(request) != json_type_object) return make_reply(false, "request must be a JSON object");
     const char *token = NULL;
     (void)json_get_string(request, "auth_token", &token);
     if (rt->config.auth_token[0] && (!token || !constant_time_equal(token, rt->config.auth_token)))
         return make_reply(false, "unauthorized");
+    return server_execute(rt, request);
+}
+
+/* An authorized request: the owner's, or a Connector's after its permission check. */
+static json_object *server_execute(Runtime *rt, json_object *request) {
+    if (!request || json_object_get_type(request) != json_type_object) return make_reply(false, "request must be a JSON object");
     const char *op = NULL;
     if (json_get_string(request, "op", &op) != 0) return make_reply(false, "op is required");
     if (strcmp(op, "status") == 0 || strcmp(op, "events") == 0 ||
@@ -726,11 +735,16 @@ static json_object *server_handle_request(Runtime *rt, json_object *request) {
         const char *requested_id = NULL;
         if (json_get_string(request, "task_id", &requested_id) != 0 || !requested_id || !*requested_id)
             return make_reply(false, "task_id is required");
+        bool system_stream = !strcmp(op, "events") && !strcmp(requested_id, CONNECTOR_SYSTEM_TASK);
         char resolved_id[AO_MAX_ID], resolve_error[256] = {0};
+        if (system_stream) goto resolved;   /* Connector events are not a task */
         int resolve_rc = db_resolve_task_id(rt, requested_id, resolved_id, sizeof(resolved_id), resolve_error, sizeof(resolve_error));
         if (resolve_rc != 0) return make_reply(false, resolve_error[0] ? resolve_error : "task ID lookup failed");
         json_object_object_add(request, "task_id", json_object_new_string(resolved_id));
     }
+resolved:;
+    json_object *connector_reply = connectors_handle_op(rt, op, request);
+    if (connector_reply) return connector_reply;
     if (strcmp(op, "ping") == 0) {
         json_object *out = make_reply(true, NULL);
         json_add_string(out, "service", "agent-orchestrator-c");
@@ -1984,6 +1998,21 @@ static json_object *parse_json_line(const char *line) {
 /* Legacy {"op": ...} request: one reply, then the connection closes. */
 static json_object *handle_legacy_request(Runtime *rt, json_object *request) {
     if (!request) return make_reply(false, "invalid JSON request");
+    const char *connector = NULL, *op = NULL;
+    if (json_object_is_type(request, json_type_object) && json_get_string(request, "connector", &connector) == 0 && connector) {
+        /* A built-in client identifies as its Connector (dogfooding): the
+           owner's token still authenticates, the Connector's permissions apply. */
+        const char *token = NULL;
+        (void)json_get_string(request, "auth_token", &token);
+        if (rt->config.auth_token[0] && (!token || !constant_time_equal(token, rt->config.auth_token)))
+            return make_reply(false, "unauthorized");
+        char why[256] = "";
+        (void)json_get_string(request, "op", &op);
+        if (connectors_check_client(rt, connector, op ? op : "", why, sizeof(why)) != 0) return make_reply(false, why);
+        if (op && (!strcmp(op, "submit") || !strcmp(op, "dispatch")) && !json_object_object_get_ex(request, "source", NULL))
+            json_object_object_add(request, "source", json_object_new_string(connector));
+        json_object_object_del(request, "connector");
+    }
     return server_handle_request(rt, request);
 }
 
@@ -2002,7 +2031,10 @@ static const char *const RPC_METHODS[][2] = {
     {"models.list", "models"}, {"model.enable", "model_enable"}, {"model.disable", "model_disable"},
     {"model.start", "model_start"}, {"model.stop", "model_stop"},
     {"resources.list", "resources"}, {"mcp.status", "mcp_status"},
-    {"mcp.authorize", "mcp_authorize"}, {"mcp.elicitations", "mcp_elicitations"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
+    {"mcp.authorize", "mcp_authorize"}, {"mcp.elicitations", "mcp_elicitations"},
+    {"connector.list", "connector_list"}, {"connector.approve", "connector_approve"}, {"connector.revoke", "connector_revoke"},
+    {"connector.reload", "connector_reload"}, {"ui.panels.list", "ui_panels"}, {"ui.commands.list", "ui_commands"},
+    {"ui.status.list", "ui_status_items"}, {"ui.file.open", "ui_file_open"}, {"ui.command.execute", "ui_command_execute"}, {"mcp.elicitation.respond", "mcp_elicitation_respond"}, {"lsp.diagnostics", "lsp_diagnostics"},
 
 };
 
@@ -2021,7 +2053,13 @@ typedef struct {
     char subscription_task[AO_MAX_ID];
     json_object *subscription_types;
     int64_t cursor;
+    ConnectorSession *connector;   /* set once the peer speaks the Connector protocol */
 } RpcSession;
+
+static int rpc_send(RpcSession *session, json_object *message) {
+    if (session->connector) return connector_session_send(session->connector, message);
+    return session->fd >= 0 ? send_json(session->fd, message) : -1;
+}
 
 static json_object *rpc_response(json_object *id) {
     json_object *response = json_object_new_object();
@@ -2113,6 +2151,28 @@ static json_object *rpc_handle(RpcSession *session, json_object *message) {
     const char *method = json_object_get_string(method_obj);
 
     json_object *response = NULL;
+    bool bound = session->connector && connector_session_bound(session->connector);
+    if (connector_method_known(method)) {
+        /* The Connector protocol: hello, registrations (spec §10). */
+        if (!session->connector && session->fd >= 0) session->connector = connector_session_open(session->rt, session->fd, NULL);
+        bool handled = false;
+        response = session->connector
+            ? connector_session_handle(session->connector, id, method, params, session_authorized(session), &handled)
+            : rpc_error(id, RPC_INTERNAL_ERROR, "Connector session unavailable");
+        if (!response) response = rpc_error(id, RPC_METHOD_NOT_FOUND, "method not found");
+        if (!has_id) { json_object_put(response); return NULL; }
+        return response;
+    }
+    if (bound && strcmp(method, "session.authenticate") != 0 && strcmp(method, "system.methods") != 0 &&
+        strcmp(method, "task.submit") != 0 && strcmp(method, "asgend.dispatch") != 0) {
+        int code = 0;
+        char why[256] = "";
+        if (!connector_session_may(session->connector, method, NULL, &code, why, sizeof(why))) {
+            response = rpc_error(id, code, why);
+            if (!has_id) { json_object_put(response); return NULL; }
+            return response;
+        }
+    }
     if (strcmp(method, "session.authenticate") == 0) {
         const char *token = NULL;
         (void)json_get_string(params, "token", &token);
@@ -2122,6 +2182,7 @@ static json_object *rpc_handle(RpcSession *session, json_object *message) {
         response = session->authenticated ? rpc_response(id) : rpc_error(id, RPC_UNAUTHORIZED, "unauthorized");
         if (session->authenticated) json_object_object_add(response, "result", json_object_new_boolean(true));
     } else if (strcmp(method, "events.subscribe") == 0) {
+        if (bound) session->authenticated = true;   /* the Connector holds events.subscribe */
         response = rpc_subscribe(session, id, params);
     } else if (strcmp(method, "events.unsubscribe") == 0) {
         session->subscribed = false;
@@ -2152,9 +2213,21 @@ static json_object *rpc_handle(RpcSession *session, json_object *message) {
             } else {
                 json_object_object_del(request, "op");
                 json_add_string(request, "op", op);
-                if (session->authenticated && session->token[0] && !json_object_object_get_ex(request, "auth_token", NULL))
-                    json_add_string(request, "auth_token", session->token);
-                response = rpc_from_reply(id, server_handle_request(session->rt, request));
+                if (bound) {
+                    /* Permission checked per method; submissions get their source. */
+                    json_object_object_del(request, "auth_token");
+                    int code = 0;
+                    char why[256] = "";
+                    if ((!strcmp(method, "task.submit") || !strcmp(method, "asgend.dispatch")) &&
+                        !connector_session_may(session->connector, method, request, &code, why, sizeof(why)))
+                        response = rpc_error(id, code, why);
+                    else response = rpc_from_reply(id, server_execute(session->rt, request));
+                } else {
+                    if (session->authenticated && session->token[0] && !json_object_object_get_ex(request, "auth_token", NULL))
+                        json_add_string(request, "auth_token", session->token);
+                    json_object_object_del(request, "source");   /* set by the host, never by the caller */
+                    response = rpc_from_reply(id, server_handle_request(session->rt, request));
+                }
                 json_object_put(request);
             }
         }
@@ -2204,7 +2277,7 @@ static int rpc_pump_events(RpcSession *session) {
             json_add_string(notification, "jsonrpc", "2.0");
             json_add_string(notification, "method", "events.event");
             json_object_object_add(notification, "params", json_object_get(event));
-            rc = send_json(session->fd, notification);
+            rc = rpc_send(session, notification);
             json_object_put(notification);
         }
         json_object_put(events);
@@ -2222,39 +2295,77 @@ static void deadline_after_ms(struct timespec *deadline, long ms) {
 
 /* Persistent JSON-RPC session: requests until the peer closes or goes idle;
    while subscribed, durable events are streamed between requests. */
-static void rpc_session_run(Runtime *rt, int fd, LineReader *reader, json_object *first) {
-    RpcSession session = {.rt = rt, .fd = fd};
+/* A Connector's answer to a host request: an object with an id and a result
+   or error, but no method. */
+static bool is_rpc_response(json_object *message) {
+    return json_object_is_type(message, json_type_object) && !json_object_object_get_ex(message, "method", NULL) &&
+           json_object_object_get_ex(message, "id", NULL) &&
+           (json_object_object_get_ex(message, "result", NULL) || json_object_object_get_ex(message, "error", NULL));
+}
+
+static void rpc_session_loop(RpcSession *session, LineReader *reader, json_object *first) {
+    Runtime *rt = session->rt;
     json_object *message = first;
     const long idle_ms = (long)rt->config.request_timeout_seconds * 1000L * 10L;
     while (!rt->stopping) {
-        if (message) {
-            json_object *response = rpc_handle_message(&session, message);
-            json_object_put(message);
-            message = NULL;
+        if (message && session->connector && is_rpc_response(message)) {
+            connector_session_deliver(session->connector, message);
+        } else if (message) {
+            json_object *response = rpc_handle_message(session, message);
             if (response) {
-                int rc = send_json(fd, response);
+                int rc = rpc_send(session, response);
                 json_object_put(response);
                 if (rc != 0) break;
             }
         }
-        if (session.subscribed && rpc_pump_events(&session) != 0) break;
+        json_object_put(message);
+        message = NULL;
+        if (session->subscribed && rpc_pump_events(session) != 0) break;
+        /* Connector connections stay open: the host sends them requests. */
+        bool persistent = session->subscribed || session->connector;
         struct timespec deadline;
-        deadline_after_ms(&deadline, session.subscribed ? 200L : idle_ms);
+        deadline_after_ms(&deadline, persistent ? 200L : idle_ms);
         char *line = NULL;
-        int rc = line_reader_next(rt, fd, reader, &deadline, &line);
+        int rc = line_reader_next(rt, session->fd, reader, &deadline, &line);
         if (rc < 0) break;
-        if (rc == 0) { if (!session.subscribed) break; continue; }
+        if (rc == 0) { if (!persistent) break; continue; }
         message = parse_json_line(line);
         free(line);
         if (!message) {
             json_object *error = rpc_error(NULL, RPC_PARSE_ERROR, "parse error");
-            int sent = send_json(fd, error);
+            int sent = rpc_send(session, error);
             json_object_put(error);
             if (sent != 0) break;
         }
     }
     json_object_put(message);
+    json_object_put(session->subscription_types);
+    session->subscription_types = NULL;
+    if (session->connector) connector_session_close(session->connector);
+    session->connector = NULL;
+}
+
+static void rpc_session_run(Runtime *rt, int fd, LineReader *reader, json_object *first) {
+    RpcSession session = {.rt = rt, .fd = fd};
+    rpc_session_loop(&session, reader, first);
+}
+
+/* Process Connector: the runtime started it on one end of a socketpair. */
+void server_run_connector_connection(Runtime *rt, int fd, ConnectorSession *connector) {
+    RpcSession session = {.rt = rt, .fd = fd, .connector = connector};
+    LineReader reader = {0};
+    rpc_session_loop(&session, &reader, NULL);
+    free(reader.data);
+    close(fd);
+}
+
+/* Library Connector: one message through the same handler, no socket. */
+json_object *server_connector_message(Runtime *rt, ConnectorSession *connector, json_object *message) {
+    RpcSession session = {.rt = rt, .fd = -1, .connector = connector};
+    if (is_rpc_response(message)) return NULL;
+    json_object *response = rpc_handle_message(&session, message);
     json_object_put(session.subscription_types);
+    return response;
 }
 
 static bool is_jsonrpc_message(json_object *message) {
@@ -2355,6 +2466,22 @@ static void worker_run_claim(Runtime *rt, const ClaimedTask *claim) {
         fprintf(stderr, "worker could not persist result for %s: %s\n", claim->id, finish_err);
     if (retry) wake_workers(rt, false);
     if (!success && task_err[0]) fprintf(stderr, "task %s attempt %d failed: %s\n", claim->id, claim->attempt, task_err);
+    if (!retry) {
+        /* Sinks and on_complete/on_error hooks of Connectors. */
+        json_object *result = result_json ? json_tokener_parse(result_json) : NULL;
+        json_object *request = json_tokener_parse(claim->task_json);
+        const char *final = success ? "completed" : "failed", *source = NULL;
+        if (success && result) (void)json_get_string(result, "status", &final);
+        if (!result) {
+            result = json_object_new_object();
+            if (failure) json_object_object_add(result, "error", json_object_new_string(failure));
+        }
+        (void)json_get_string(request, "source", &source);
+        if (!final || strcmp(final, "waiting_input") != 0)
+            connectors_task_finished(rt, claim->id, final ? final : "completed", source, result);
+        json_object_put(result);
+        json_object_put(request);
+    }
     free(result_json);
 }
 

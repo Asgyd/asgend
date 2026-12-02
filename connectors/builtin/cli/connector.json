@@ -1,0 +1,11 @@
+{
+  "id": "builtin.cli",
+  "name": "ASGEND terminal client",
+  "description": "The asgend-cli terminal client. Built in and approved by default; disable it with connectors.disabled = [\"builtin.cli\"] and another Connector with the same permissions can take its place.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "external"},
+  "permissions": ["task.submit", "task.read", "task.control", "events.subscribe", "files.read", "files.write",
+                  "plans.read", "plans.write", "system.read", "models.control", "config.read", "config.write",
+                  "mcp.control", "ui.client"]
+}

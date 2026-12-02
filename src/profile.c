@@ -8,6 +8,7 @@
  * {{OUTPUT_SCHEMA}}, retries with the reason, and falls back to BM25. The agent
  * is then assembled from the selected files; nothing is created in advance.
  */
+#include "connector.h"
 #include "orchestration.h"
 
 #include <stdio.h>
@@ -191,6 +192,7 @@ static void append_section(char *dst, size_t cap, const char *header, const char
 }
 
 static void add_capabilities_for_server(Runtime *rt, Agent *agent, const char *server) {
+    if (connectors_grant_capabilities(rt, agent, server)) return;   /* "connector:<id>" entries */
     for (size_t s = 0; s < rt->mcp_server_count; ++s) {
         if (strcmp(rt->mcp_servers[s].config.name, server) != 0) continue;
         for (size_t t = 0; t < mcp_function_count(rt) && agent->capability_count < AO_MAX_CAPABILITIES; ++t) {
@@ -348,6 +350,46 @@ int profile_restore(Runtime *rt, json_object *profile, Agent *agent, char *err, 
     for (size_t i = 0; i < counts[2]; ++i) add_capabilities_for_server(rt, agent, catalogs[2].entries[chosen[2][i]].server);
     assemble_prompt(rt, agent, &catalogs[1], chosen[1], counts[1], &catalogs[3], chosen[3], counts[3]);
     for (int i = 0; i < 4; ++i) catalog_free(&catalogs[i]);
+    /* Functions a post_select hook removed stay removed on resume. */
+    json_object *removed = json_object_object_get(profile, "removed_functions");
+    size_t removed_count = json_object_is_type(removed, json_type_array) ? json_object_array_length(removed) : 0;
+    for (size_t r = 0; r < removed_count; ++r) {
+        const char *name = json_object_get_string(json_object_array_get_idx(removed, r));
+        for (size_t i = 0; name && i < agent->capability_count; ++i) {
+            if (strcmp(agent->capabilities[i], name) != 0) continue;
+            memmove(agent->capabilities[i], agent->capabilities[i + 1], (agent->capability_count - i - 1) * sizeof(agent->capabilities[0]));
+            --agent->capability_count;
+            break;
+        }
+    }
+    return 0;
+}
+
+int profile_adjust(Runtime *rt, json_object *profile, json_object *add, json_object *remove_functions, const char *model_id,
+                   Agent *agent, char *err, size_t err_size) {
+    json_object *selections = json_object_object_get(profile, "selections");
+    static const char *const kinds[] = {"skills", "system_prompts", "mcp", "knowledge"};
+    for (size_t k = 0; add && k < 4; ++k) {
+        json_object *extra = json_object_object_get(add, kinds[k]);
+        json_object *kind = json_object_object_get(selections, kinds[k]);
+        json_object *selected = json_object_object_get(kind, "selected");
+        if (!json_object_is_type(selected, json_type_array) || !json_object_is_type(extra, json_type_array)) continue;
+        for (size_t i = 0; i < json_object_array_length(extra); ++i) {
+            const char *path = json_object_get_string(json_object_array_get_idx(extra, i));
+            bool present = false;
+            for (size_t j = 0; j < json_object_array_length(selected) && !present; ++j)
+                present = !strcmp(json_object_get_string(json_object_array_get_idx(selected, j)), path);
+            if (!present && json_object_array_length(selected) < SELECT_MAX)
+                json_object_array_add(selected, json_object_new_string(path));
+        }
+    }
+    if (model_id && *model_id && model_find(rt, model_id, false)) json_object_object_add(profile, "model_id", json_object_new_string(model_id));
+    if (json_object_is_type(remove_functions, json_type_array) && json_object_array_length(remove_functions))
+        json_object_object_add(profile, "removed_functions", json_object_get(remove_functions));
+    if (profile_restore(rt, profile, agent, err, err_size) != 0) return -1;
+    json_object *capabilities = json_object_new_array();
+    for (size_t i = 0; i < agent->capability_count; ++i) json_object_array_add(capabilities, json_object_new_string(agent->capabilities[i]));
+    json_object_object_add(profile, "capabilities", capabilities);
     return 0;
 }
 
@@ -372,6 +414,11 @@ json_object *agent_function_schemas(Runtime *rt, const Agent *agent) {
         json_object_object_add(entry, "function", function);
         json_object_array_add(array, entry);
     }
+    for (size_t i = 0; i < agent->capability_count; ++i) {
+        if (strncmp(agent->capabilities[i], "cap__", 5) != 0) continue;
+        json_object *entry = connectors_capability_schema(rt, agent->capabilities[i]);   /* Connector capability */
+        if (entry) json_object_array_add(array, entry);
+    }
     return array;
 }
 
@@ -395,5 +442,6 @@ char *agent_function_call(Runtime *rt, const Agent *agent, const char *name, jso
         return error_json("function is not in the agent profile");
     }
     if (!json_object_is_type(arguments, json_type_object)) return error_json("function arguments must be a JSON object");
+    if (!strncmp(name, "cap__", 5)) return connectors_capability_invoke(rt, name, arguments, llm_get_active_task(), err, err_size);
     return mcp_call_tool(rt, name, arguments, err, err_size);
 }

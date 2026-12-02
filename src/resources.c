@@ -3,6 +3,7 @@
  * live directories on every task, so new or edited files apply without a
  * restart. Ranking uses SQLite FTS5 BM25 over an in-memory table.
  */
+#include "connector.h"
 #include "orchestration.h"
 
 #include <ctype.h>
@@ -17,7 +18,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CATALOG_MAX_ENTRIES 512
 #define CATALOG_FILE_BYTES (48U * 1024U)
 #define CATALOG_PREVIEW_BYTES 2048U
 #define CATALOG_RANK_BYTES 8192   /* text indexed per entry for BM25 */
@@ -222,6 +222,8 @@ int catalog_load(Runtime *rt, CatalogKind kind, Catalog *catalog, char *err, siz
             break;
         default: break;
     }
+    if (kind == CATALOG_SKILLS || kind == CATALOG_KNOWLEDGE || kind == CATALOG_MCP)
+        connectors_catalog_append(rt, kind, catalog, preview);   /* entries provided by Connectors */
     qsort(catalog->entries, catalog->count, sizeof(CatalogEntry), compare_entries);
     return 0;
 }

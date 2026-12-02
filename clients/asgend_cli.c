@@ -216,6 +216,13 @@ static json_object *rpc(const Client *client, json_object *request) {
     if (!request) return NULL;
     if (client->token && client->token[0])
         json_object_object_add(request, "auth_token", json_object_new_string(client->token));
+    /* The terminal client is the built-in Connector builtin.cli (spec §10.4):
+       the host applies that Connector's permissions and can disable it. */
+    const char *connector_id = getenv("ASGEND_CLI_CONNECTOR");
+    const char *request_op = json_object_get_string(json_object_object_get(request, "op"));
+    bool owner_action = request_op && !strncmp(request_op, "connector_", 10);   /* approvals are the owner's */
+    if (!owner_action && !json_object_object_get_ex(request, "connector", NULL))
+        json_object_object_add(request, "connector", json_object_new_string(connector_id && *connector_id ? connector_id : "builtin.cli"));
     const char *json = json_object_to_json_string_ext(request, JSON_C_TO_STRING_PLAIN);
     if (!json) { if (!cli_rpc_quiet) fprintf(stderr, "ASGEND: cannot serialize request\n"); return NULL; }
     size_t request_len = strlen(json);
@@ -3225,8 +3232,59 @@ static int cli_tui_loop(const Client *client) {
     return 0;
 }
 
+/* asgend-cli connector list|approve|revoke|reload <id>; new/check/test run asgend-connector. */
+static int connector_command(Client *client, int argc, char **argv, const char *program) {
+    const char *sub = argc > 0 ? argv[0] : "list";
+    if (!strcmp(sub, "new") || !strcmp(sub, "check") || !strcmp(sub, "test")) {
+        char tool[PATH_MAX];
+        const char *slash = strrchr(program, '/');
+        if (slash) (void)snprintf(tool, sizeof(tool), "%.*s/asgend-connector", (int)(slash - program), program);
+        else (void)snprintf(tool, sizeof(tool), "asgend-connector");
+        char **args = calloc((size_t)argc + 2, sizeof(char *));
+        if (!args) return 1;
+        args[0] = tool;
+        for (int i = 0; i < argc; ++i) args[i + 1] = argv[i];
+        if (slash && access(tool, X_OK) == 0) execv(tool, args);
+        execvp("asgend-connector", args);
+        fprintf(stderr, "asgend-connector is not installed: %s\n", strerror(errno));
+        free(args);
+        return 127;
+    }
+    const char *op = !strcmp(sub, "list") ? "connector_list" : !strcmp(sub, "approve") ? "connector_approve" :
+                     !strcmp(sub, "revoke") ? "connector_revoke" : !strcmp(sub, "reload") ? "connector_reload" : NULL;
+    if (!op || (strcmp(op, "connector_list") != 0 && argc < 2)) {
+        fprintf(stderr, "usage: %s connector list | approve <id> | revoke <id> | reload <id> | new | check | test\n", program);
+        return 2;
+    }
+    json_object *request = json_object_new_object();
+    json_object_object_add(request, "op", json_object_new_string(op));
+    if (argc >= 2) json_object_object_add(request, "id", json_object_new_string(argv[1]));
+    json_object *answer = rpc(client, request);
+    json_object_put(request);
+    if (!answer) return 1;
+    json_object *ok = json_object_object_get(answer, "ok");
+    bool success = ok && json_object_get_boolean(ok);
+    if (!success) fprintf(stderr, "error: %s\n", json_object_get_string(json_object_object_get(answer, "error")));
+    else if (!strcmp(op, "connector_list")) {
+        json_object *list = json_object_object_get(answer, "connectors");
+        for (size_t i = 0; i < json_object_array_length(list); ++i) {
+            json_object *c = json_object_array_get_idx(list, i);
+            printf("%-32s %-17s %s\n", json_object_get_string(json_object_object_get(c, "id")),
+                   json_object_get_string(json_object_object_get(c, "state")),
+                   json_object_object_get(c, "name") ? json_object_get_string(json_object_object_get(c, "name")) : "");
+        }
+    } else {
+        json_object *token = json_object_object_get(answer, "token");
+        if (token) printf("Approved. Connector token (shown once): %s\n", json_object_get_string(token));
+        else puts("Done.");
+    }
+    json_object_put(answer);
+    return success ? 0 : 1;
+}
+
 static void usage(const char *program) {
     printf("%s [--host HOST] [--port PORT] [--token TOKEN] [--no-tui]\n", program);
+    printf("%s [options] connector list | approve <id> | revoke <id> | reload <id> | new | check | test\n", program);
     puts("TTY starts the full-screen TUI; --no-tui keeps the line-oriented client.");
     puts("For secrets, prefer ASGEND_TOKEN or the hidden interactive prompt; --token may be visible in process listings.");
 }
@@ -3239,6 +3297,7 @@ int main(int argc, char **argv) {
     char port_buf[16]; (void)snprintf(port_buf, sizeof(port_buf), "%d", DEFAULT_PORT);
     const char *port = getenv("ASGEND_PORT"); if (!port || !*port) port = port_buf;
     bool force_no_tui = false;
+    int connector_index = 0;
     for (int i = 1; i < argc; ++i) {
         if ((strcmp(argv[i], "--host") == 0 || strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "--token") == 0) && i + 1 < argc) {
             const char *flag = argv[i++];
@@ -3247,7 +3306,12 @@ int main(int argc, char **argv) {
             else token = argv[i];
         } else if (strcmp(argv[i], "--no-tui") == 0) { force_no_tui = true; }
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { usage(argv[0]); return 0; }
+        else if (strcmp(argv[i], "connector") == 0) { connector_index = i; break; }
         else { usage(argv[0]); return 2; }
+    }
+    if (connector_index > 0) {
+        Client connector_client = {.host = host, .port = port, .token = token};
+        return connector_command(&connector_client, argc - connector_index - 1, argv + connector_index + 1, argv[0]);
     }
     char *owned_token = NULL;
     if (!token[0] && isatty(STDIN_FILENO)) {

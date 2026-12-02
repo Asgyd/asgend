@@ -1,0 +1,575 @@
+{
+  "$id": "asgend://connector-sdk/schemas/protocol.json",
+  "title": "ASGEND Connector protocol",
+  "sdk_version": "1.0.0",
+  "description": "JSON-RPC 2.0 over one newline-delimited connection between the ASGEND host and a Connector. This file is the single source of the protocol: the host validates every call against it, `asgend-connector check` uses it, and the reference documentation is generated from it.",
+  "permissions": {
+    "ui.panel": "Register tabs of the right-hand panel (ui.panel.register, ui.panel.update, ui.panel.unregister).",
+    "ui.command": "Register slash commands (ui.command.register).",
+    "ui.status": "Set status-bar items (ui.status.set).",
+    "file.open_handler": "Open files of given extensions or MIME types in a panel (file.open_handler.register).",
+    "hooks.pre_classify": "Hook before task classification: rewrite or block the task.",
+    "hooks.post_classify": "Hook after classification: override class, type or tier.",
+    "hooks.pre_select": "Hook before the agent's resources are chosen: add skills, knowledge, system prompts or MCP servers.",
+    "hooks.post_select": "Hook after the agent profile is chosen: add resources, remove functions, change the model.",
+    "hooks.pre_dispatch": "Hook before a subtask goes to its agent: rewrite or block the subtask.",
+    "hooks.post_agent": "Hook after an agent answers: rewrite the result.",
+    "hooks.on_error": "Hook when a task fails (observe only).",
+    "hooks.on_complete": "Hook when a task finishes (observe only).",
+    "orchestrator.block": "Let hooks answer \"block\" (stop the task with a reason).",
+    "node.provide": "Register a node with models (node.provide).",
+    "capability.provide": "Offer functions to agents (capability.provide).",
+    "knowledge.provide": "Add knowledge entries for agent selection (knowledge.provide).",
+    "skills.provide": "Add skills for agent selection (skills.provide).",
+    "source.register": "Declare a source of tasks; tasks it submits are tagged with it (source.register).",
+    "sink.register": "Receive results of finished tasks (sink.register).",
+    "task.submit": "Submit tasks: task.submit, asgend.dispatch, task.retry.",
+    "task.read": "Read tasks: task.status, task.list, task.events, artifacts.list.",
+    "task.control": "Answer and cancel tasks: task.answer, task.cancel.",
+    "events.subscribe": "Receive the event stream (events.subscribe).",
+    "files.read": "Read task workspaces: workspace.list, workspace.read, workspace.read_chunk, workspace.read_bytes.",
+    "files.write": "Write task workspaces: workspace.write.",
+    "plans.read": "Read to-dos and goals: plan.list, plan.wait.",
+    "plans.write": "Change to-dos and goals: plan.add, plan.update, plan.delete.",
+    "system.read": "Read host state: system.health, resources.list, models.list, mcp.status, lsp.diagnostics, queue.dead_letters.",
+    "models.control": "Enable, disable, start and stop models.",
+    "config.read": "Read the configuration: config.get.",
+    "config.write": "Change the configuration: config.save, config.update_settings.",
+    "mcp.control": "MCP authorization and forms: mcp.authorize, mcp.elicitations, mcp.elicitation.respond.",
+    "ui.client": "Act as a user interface: list panels, commands and status items, open files in handlers, run slash commands (ui.panels.list, ui.commands.list, ui.status.list, ui.file.open, ui.command.execute)."
+  },
+  "methods": {
+    "connector.hello": {
+      "direction": "connector_to_host",
+      "permission": null,
+      "description": "First call on every connection. Names the Connector and the SDK version; the answer lists the permissions the user granted. A process Connector needs no token: the host started it. An external Connector sends the token printed by `asgend-cli connector approve`.",
+      "params": {
+        "type": "object",
+        "required": ["id", "sdk_version"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"$ref": "#/$defs/connector_id"},
+          "sdk_version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+){0,2}$"},
+          "token": {"type": "string", "maxLength": 256, "description": "Connector token (external transport) or the host's auth token."},
+          "version": {"type": "string", "maxLength": 64}
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["session_id", "host", "granted"],
+        "properties": {
+          "session_id": {"type": "string"},
+          "host": {"type": "object", "properties": {"name": {"type": "string"}, "version": {"type": "string"}, "sdk_version": {"type": "string"}}},
+          "granted": {"type": "array", "items": {"$ref": "#/$defs/permission"}}
+        }
+      }
+    },
+    "connector.log": {
+      "direction": "connector_to_host",
+      "permission": null,
+      "description": "Write a line to the host log and the Connector's audit trail. Never log secrets.",
+      "params": {
+        "type": "object",
+        "required": ["level", "message"],
+        "additionalProperties": false,
+        "properties": {
+          "level": {"enum": ["debug", "info", "warning", "error"]},
+          "message": {"type": "string", "maxLength": 2000}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "ui.panel.register": {
+      "direction": "connector_to_host",
+      "permission": "ui.panel",
+      "description": "Add a tab to the right-hand panel of every client. Content is a URL the client embeds, sanitized HTML, or plain text. The tab disappears when the Connector disconnects.",
+      "params": {
+        "type": "object",
+        "required": ["panel_id", "title", "kind"],
+        "additionalProperties": false,
+        "properties": {
+          "panel_id": {"$ref": "#/$defs/local_id"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 60},
+          "kind": {"enum": ["url", "html", "text"], "x-hint": "Use \"text\" for plain output, \"html\" for markup, \"url\" for a page you serve."},
+          "url": {"type": "string", "pattern": "^(https?://|asgend://)", "maxLength": 2000},
+          "html": {"type": "string", "maxLength": 200000},
+          "text": {"type": "string", "maxLength": 200000},
+          "icon": {"type": "string", "maxLength": 32},
+          "order": {"type": "integer", "minimum": -1000, "maximum": 1000}
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["panel_id"],
+        "properties": {"panel_id": {"type": "string", "description": "Global id: <connector id>/<panel_id>."}}
+      }
+    },
+    "ui.panel.update": {
+      "direction": "connector_to_host",
+      "permission": "ui.panel",
+      "description": "Change a registered tab: title, content or badge. Clients receive the event connector.panel_updated.",
+      "params": {
+        "type": "object",
+        "required": ["panel_id"],
+        "additionalProperties": false,
+        "properties": {
+          "panel_id": {"$ref": "#/$defs/local_id"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 60},
+          "url": {"type": "string", "pattern": "^(https?://|asgend://)", "maxLength": 2000},
+          "html": {"type": "string", "maxLength": 200000},
+          "text": {"type": "string", "maxLength": 200000},
+          "badge": {"type": "string", "maxLength": 16}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "ui.panel.unregister": {
+      "direction": "connector_to_host",
+      "permission": "ui.panel",
+      "description": "Remove a tab.",
+      "params": {"type": "object", "required": ["panel_id"], "additionalProperties": false, "properties": {"panel_id": {"$ref": "#/$defs/local_id"}}},
+      "result": {"type": "object"}
+    },
+    "ui.command.register": {
+      "direction": "connector_to_host",
+      "permission": "ui.command",
+      "description": "Add a slash command to the clients. Running it sends ui.command.run to the Connector.",
+      "params": {
+        "type": "object",
+        "required": ["command", "description"],
+        "additionalProperties": false,
+        "properties": {
+          "command": {"type": "string", "pattern": "^/[a-z][a-z0-9_-]{0,31}$", "x-hint": "Commands start with a slash and use lowercase letters, digits, '-' and '_': \"/weather\"."},
+          "description": {"type": "string", "minLength": 1, "maxLength": 200},
+          "args_hint": {"type": "string", "maxLength": 80}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "ui.status.set": {
+      "direction": "connector_to_host",
+      "permission": "ui.status",
+      "description": "Set or clear (empty text) a status-bar item.",
+      "params": {
+        "type": "object",
+        "required": ["item_id", "text"],
+        "additionalProperties": false,
+        "properties": {
+          "item_id": {"$ref": "#/$defs/local_id"},
+          "text": {"type": "string", "maxLength": 80},
+          "tone": {"enum": ["neutral", "info", "success", "warning", "error"]}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "file.open_handler.register": {
+      "direction": "connector_to_host",
+      "permission": "file.open_handler",
+      "description": "Open files with these extensions or MIME types in one of your panels. When a client opens such a file the host sends file.open to the Connector and shows the panel.",
+      "params": {
+        "type": "object",
+        "required": ["handler_id", "panel_id"],
+        "additionalProperties": false,
+        "properties": {
+          "handler_id": {"$ref": "#/$defs/local_id"},
+          "panel_id": {"$ref": "#/$defs/local_id"},
+          "extensions": {"type": "array", "uniqueItems": true, "maxItems": 32, "items": {"type": "string", "pattern": "^\\.[A-Za-z0-9_+-]{1,16}$", "x-hint": "Extensions start with a dot: \".drawio\"."}},
+          "mime_types": {"type": "array", "uniqueItems": true, "maxItems": 32, "items": {"type": "string", "pattern": "^[a-z]+/[A-Za-z0-9.+_-]+$"}}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "hooks.register": {
+      "direction": "connector_to_host",
+      "permission": "hooks.<hook>",
+      "description": "Take part in the orchestrator's pipeline at one hook point. Hooks run in priority order (higher first, ties by Connector id); each sees the payload as changed by the previous ones. A hook that fails or exceeds its timeout is skipped and never stops the task.",
+      "params": {
+        "type": "object",
+        "required": ["hook"],
+        "additionalProperties": false,
+        "properties": {
+          "hook": {"$ref": "#/$defs/hook_name"},
+          "priority": {"type": "integer", "minimum": -1000, "maximum": 1000},
+          "timeout_ms": {"type": "integer", "minimum": 10, "maximum": 10000}
+        }
+      },
+      "result": {"type": "object", "properties": {"timeout_ms": {"type": "integer", "description": "Effective timeout after the host's cap."}}}
+    },
+    "node.provide": {
+      "direction": "connector_to_host",
+      "permission": "node.provide",
+      "description": "Register a node and its models. protocol \"openai\" points the host at an OpenAI-compatible endpoint; protocol \"connector\" makes the host send node.complete to this Connector for every request. The models leave with the Connector.",
+      "params": {
+        "type": "object",
+        "required": ["node_id", "protocol", "models"],
+        "additionalProperties": false,
+        "properties": {
+          "node_id": {"$ref": "#/$defs/local_id"},
+          "protocol": {"enum": ["connector", "openai"]},
+          "base_url": {"type": "string", "pattern": "^https?://", "maxLength": 500, "x-hint": "Required for protocol \"openai\": the URL ending in /v1."},
+          "api_key_env": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$", "maxLength": 100, "description": "Environment variable of the host holding the API key."},
+          "models": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["id", "tier"],
+              "additionalProperties": false,
+              "properties": {
+                "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$", "x-hint": "Model ids use letters, digits, '_' and '-'; they must not clash with the host's other models."},
+                "name": {"type": "string", "maxLength": 120},
+                "model_name": {"type": "string", "maxLength": 160, "description": "Name sent to the endpoint; default: id."},
+                "tier": {"enum": ["ultra-fast", "fast", "medium", "small", "large", "high"]},
+                "decision": {"type": "boolean", "description": "Register as a decision model instead of an agent model."},
+                "context_tokens": {"type": "integer", "minimum": 512, "maximum": 4194304}
+              }
+            }
+          }
+        }
+      },
+      "result": {"type": "object", "properties": {"models": {"type": "array", "items": {"type": "string"}, "description": "Host ids of the registered models."}}}
+    },
+    "capability.provide": {
+      "direction": "connector_to_host",
+      "permission": "capability.provide",
+      "description": "Offer a function to agents. When the decision model selects this Connector for an agent (from agent_description and the function list), the agent can call the function; the host sends capability.invoke.",
+      "params": {
+        "type": "object",
+        "required": ["name", "description", "input_schema"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$", "x-hint": "Function names are lowercase snake_case, up to 48 characters."},
+          "description": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "input_schema": {"type": "object", "required": ["type"], "properties": {"type": {"const": "object"}}, "x-hint": "input_schema is a JSON Schema object: {\"type\": \"object\", \"properties\": {...}}."}
+        }
+      },
+      "result": {"type": "object", "properties": {"function": {"type": "string", "description": "Name the agent sees: cap__<connector>__<name>."}}}
+    },
+    "knowledge.provide": {
+      "direction": "connector_to_host",
+      "permission": "knowledge.provide",
+      "description": "Add a knowledge entry the decision model may select for an agent; the content becomes part of that agent's prompt.",
+      "params": {"$ref": "#/$defs/catalog_entry"},
+      "result": {"type": "object", "properties": {"path": {"type": "string"}}}
+    },
+    "skills.provide": {
+      "direction": "connector_to_host",
+      "permission": "skills.provide",
+      "description": "Add a skill the decision model may select for an agent.",
+      "params": {"$ref": "#/$defs/catalog_entry"},
+      "result": {"type": "object", "properties": {"path": {"type": "string"}}}
+    },
+    "source.register": {
+      "direction": "connector_to_host",
+      "permission": "source.register",
+      "description": "Declare a source of tasks. Tasks submitted with params.source = source_id carry the source <connector>/<source_id>, which sinks can filter on.",
+      "params": {
+        "type": "object",
+        "required": ["source_id", "description"],
+        "additionalProperties": false,
+        "properties": {"source_id": {"$ref": "#/$defs/local_id"}, "description": {"type": "string", "maxLength": 200}}
+      },
+      "result": {"type": "object"}
+    },
+    "sink.register": {
+      "direction": "connector_to_host",
+      "permission": "sink.register",
+      "description": "Receive finished tasks (sink.deliver). Without a filter every task is delivered.",
+      "params": {
+        "type": "object",
+        "required": ["sink_id"],
+        "additionalProperties": false,
+        "properties": {
+          "sink_id": {"$ref": "#/$defs/local_id"},
+          "sources": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 130}, "description": "Only tasks from these sources (<connector>/<source_id>)."},
+          "statuses": {"type": "array", "maxItems": 4, "items": {"enum": ["completed", "completed_without_model", "failed", "cancelled"]}}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "hook.invoke": {
+      "direction": "host_to_connector",
+      "permission": "hooks.<hook>",
+      "description": "The host runs a registered hook. Answer within the timeout.",
+      "params": {
+        "type": "object",
+        "required": ["hook", "task_id", "payload"],
+        "properties": {
+          "hook": {"$ref": "#/$defs/hook_name"},
+          "task_id": {"type": "string"},
+          "payload": {"type": "object", "description": "See the hook's payload schema."}
+        }
+      },
+      "result": {
+        "type": "object",
+        "required": ["action"],
+        "additionalProperties": false,
+        "properties": {
+          "action": {"enum": ["continue", "modify", "block"], "x-hint": "Answer {\"action\": \"continue\"} when the hook has nothing to change."},
+          "patch": {"type": "object", "description": "With action \"modify\": fields to change, see the hook's patch schema."},
+          "reason": {"type": "string", "maxLength": 500, "description": "Required with \"block\"; shown to the user."}
+        }
+      }
+    },
+    "file.open": {
+      "direction": "host_to_connector",
+      "permission": "file.open_handler",
+      "description": "A client opened a file your handler covers. Update the panel (in the answer or with ui.panel.update).",
+      "params": {
+        "type": "object",
+        "required": ["handler_id", "panel_id", "path"],
+        "properties": {
+          "handler_id": {"type": "string"},
+          "panel_id": {"type": "string"},
+          "path": {"type": "string", "description": "Absolute path of the file."},
+          "task_id": {"type": "string"}
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {"type": "string", "maxLength": 60},
+          "html": {"type": "string", "maxLength": 200000},
+          "text": {"type": "string", "maxLength": 200000},
+          "url": {"type": "string", "pattern": "^(https?://|asgend://)"}
+        }
+      }
+    },
+    "ui.command.run": {
+      "direction": "host_to_connector",
+      "permission": "ui.command",
+      "description": "A user ran one of your slash commands.",
+      "params": {
+        "type": "object",
+        "required": ["command", "args"],
+        "properties": {"command": {"type": "string"}, "args": {"type": "string"}, "session_id": {"type": "string"}}
+      },
+      "result": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string", "maxLength": 20000}}}
+    },
+    "node.complete": {
+      "direction": "host_to_connector",
+      "permission": "node.provide",
+      "description": "Run a chat completion on one of your models (protocol \"connector\"). Messages and functions use the OpenAI chat format.",
+      "params": {
+        "type": "object",
+        "required": ["model", "messages"],
+        "properties": {
+          "model": {"type": "string"},
+          "messages": {"type": "array", "items": {"type": "object"}},
+          "functions": {"type": "array", "items": {"type": "object"}},
+          "temperature": {"type": "number"}
+        }
+      },
+      "result": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "content": {"type": "string"},
+          "tool_calls": {"type": "array", "items": {"type": "object"}, "description": "OpenAI-format function calls."},
+          "reasoning": {"type": "string"}
+        },
+        "x-hint": "Return at least {\"content\": \"...\"}."
+      }
+    },
+    "capability.invoke": {
+      "direction": "host_to_connector",
+      "permission": "capability.provide",
+      "description": "An agent called one of your functions. Arguments were checked against input_schema.",
+      "params": {
+        "type": "object",
+        "required": ["name", "arguments"],
+        "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}, "task_id": {"type": "string"}}
+      },
+      "result": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+          "ok": {"type": "boolean"},
+          "result": {"description": "Any JSON value returned to the agent."},
+          "error": {"type": "string", "maxLength": 2000}
+        }
+      }
+    },
+    "sink.deliver": {
+      "direction": "host_to_connector",
+      "permission": "sink.register",
+      "description": "A task matching your sink finished.",
+      "params": {
+        "type": "object",
+        "required": ["sink_id", "task_id", "status"],
+        "properties": {
+          "sink_id": {"type": "string"},
+          "task_id": {"type": "string"},
+          "status": {"type": "string"},
+          "source": {"type": "string"},
+          "result": {"description": "The task result object."}
+        }
+      },
+      "result": {"type": "object"}
+    },
+    "connector.ping": {
+      "direction": "host_to_connector",
+      "permission": null,
+      "description": "Health check; answer {} promptly.",
+      "params": {"type": "object"},
+      "result": {"type": "object"}
+    },
+    "connector.shutdown": {
+      "direction": "host_to_connector",
+      "permission": null,
+      "description": "The host stops the Connector: release resources, answer {}, then exit (process transport).",
+      "params": {"type": "object"},
+      "result": {"type": "object"}
+    }
+  },
+  "hooks": {
+    "pre_classify": {
+      "description": "Before the task is classified. Rewrite the task text or block it.",
+      "can_block": true,
+      "payload": {"type": "object", "properties": {"task": {"type": "string"}, "session_id": {"type": "string"}, "source": {"type": "string"}}},
+      "patch": {"type": "object", "additionalProperties": false, "properties": {"task": {"type": "string", "minLength": 1, "maxLength": 100000}}}
+    },
+    "post_classify": {
+      "description": "After classification. Override class, type or tier.",
+      "can_block": true,
+      "payload": {"type": "object", "properties": {"task": {"type": "string"}, "classification": {"type": "object"}}},
+      "patch": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "class": {"enum": ["low", "medium", "high"]},
+          "type": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+          "tier": {"enum": ["ultra-fast", "fast", "medium", "high"]}
+        }
+      }
+    },
+    "pre_select": {
+      "description": "Before the four selections. Add resources the agent must get regardless of the decision model.",
+      "can_block": true,
+      "payload": {"type": "object", "properties": {"task": {"type": "string"}, "classification": {"type": "object"}}},
+      "patch": {"type": "object", "additionalProperties": false, "properties": {"add": {"$ref": "#/$defs/resource_additions"}}}
+    },
+    "post_select": {
+      "description": "After the profile is assembled. Add resources, remove functions or change the model.",
+      "can_block": true,
+      "payload": {"type": "object", "properties": {"task": {"type": "string"}, "profile": {"type": "object"}}},
+      "patch": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "add": {"$ref": "#/$defs/resource_additions"},
+          "remove_functions": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
+          "model_id": {"type": "string", "maxLength": 128}
+        }
+      }
+    },
+    "pre_dispatch": {
+      "description": "Before a subtask is given to its agent. Rewrite the subtask or block it.",
+      "can_block": true,
+      "payload": {"type": "object", "properties": {"subtask_id": {"type": "string"}, "title": {"type": "string"}, "task": {"type": "string"}, "tier": {"type": "string"}, "contract": {"type": "object"}}},
+      "patch": {"type": "object", "additionalProperties": false, "properties": {"task": {"type": "string", "minLength": 1, "maxLength": 100000}}}
+    },
+    "post_agent": {
+      "description": "After an agent answered a subtask. Rewrite its result.",
+      "can_block": false,
+      "payload": {"type": "object", "properties": {"subtask_id": {"type": "string"}, "solved": {"type": "boolean"}, "result": {"type": "string"}, "compaction": {"type": "string"}}},
+      "patch": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"result": {"type": "string", "maxLength": 200000}, "solved": {"type": "boolean"}, "compaction": {"type": "string", "maxLength": 4000}}
+      }
+    },
+    "on_error": {
+      "description": "A task failed. Observe only: patches and blocks are ignored.",
+      "can_block": false,
+      "payload": {"type": "object", "properties": {"error": {"type": "string"}}},
+      "patch": {"type": "object", "maxProperties": 0}
+    },
+    "on_complete": {
+      "description": "A task finished (any final status). Observe only.",
+      "can_block": false,
+      "payload": {"type": "object", "properties": {"status": {"type": "string"}, "agent_results": {"type": "array"}}},
+      "patch": {"type": "object", "maxProperties": 0}
+    }
+  },
+  "events": {
+    "connector.state": {"description": "A Connector started, stopped, crashed, was restarted or is waiting for approval.", "payload": {"type": "object", "properties": {"connector": {"type": "string"}, "state": {"enum": ["pending_approval", "starting", "running", "stopped", "crashed", "failed", "disabled"]}, "reason": {"type": "string"}}}},
+    "connector.panel_added": {"description": "A tab was registered.", "payload": {"type": "object", "properties": {"panel": {"$ref": "#/$defs/panel"}}}},
+    "connector.panel_updated": {"description": "A tab changed (title, content or badge).", "payload": {"type": "object", "properties": {"panel": {"$ref": "#/$defs/panel"}}}},
+    "connector.panel_removed": {"description": "A tab was removed.", "payload": {"type": "object", "properties": {"panel_id": {"type": "string"}}}},
+    "connector.status_changed": {"description": "A status-bar item changed.", "payload": {"type": "object", "properties": {"item_id": {"type": "string"}, "text": {"type": "string"}, "tone": {"type": "string"}}}},
+    "connector_hook": {"description": "Task event: a hook ran.", "payload": {"type": "object", "properties": {"connector": {"type": "string"}, "hook": {"type": "string"}, "action": {"type": "string"}, "duration_ms": {"type": "integer"}, "reason": {"type": "string"}}}},
+    "connector_hook_failed": {"description": "Task event: a hook failed or timed out and was skipped.", "payload": {"type": "object", "properties": {"connector": {"type": "string"}, "hook": {"type": "string"}, "error": {"type": "string"}}}},
+    "task_blocked": {"description": "Task event: a hook blocked the task.", "payload": {"type": "object", "properties": {"connector": {"type": "string"}, "hook": {"type": "string"}, "reason": {"type": "string"}}}}
+  },
+  "errors": {
+    "-32700": {"name": "parse_error", "cause": "The line is not valid JSON.", "fix": "Send one JSON object per line, UTF-8, ending with \\n."},
+    "-32600": {"name": "invalid_request", "cause": "Not a JSON-RPC 2.0 request.", "fix": "Include \"jsonrpc\": \"2.0\", a string \"method\" and an id (string or integer) for calls."},
+    "-32601": {"name": "method_not_found", "cause": "The host has no such method.", "fix": "Check the method name in the protocol reference; Connector methods are listed in llms.txt."},
+    "-32602": {"name": "invalid_params", "cause": "Parameters do not match the method's schema.", "fix": "The error message names the field (a JSON pointer) and the rule; correct that field."},
+    "-32001": {"name": "unauthorized", "cause": "No valid token on a connection that needs one.", "fix": "External Connectors pass the token from `asgend-cli connector approve` in connector.hello."},
+    "-32003": {"name": "permission_denied", "cause": "The method needs a permission the Connector was not granted.", "fix": "Add the permission named in the message to the manifest, then have the user approve it again."},
+    "-32004": {"name": "not_found", "cause": "The referenced panel, handler, task or object does not exist.", "fix": "Register the object first; ids are local to your Connector."},
+    "-32009": {"name": "conflict", "cause": "The id is already registered.", "fix": "Use another id or unregister the old object first."},
+    "-32010": {"name": "not_approved", "cause": "The user has not approved this Connector or its current permissions.", "fix": "Run `asgend-cli connector approve <id>`; a changed manifest needs approval again."},
+    "-32011": {"name": "disabled", "cause": "The Connector is disabled in the configuration.", "fix": "Remove its id from connectors.disabled."},
+    "-32012": {"name": "sdk_version_unsupported", "cause": "The host does not speak this SDK major version.", "fix": "Use sdk_version \"1.x\"."},
+    "-32013": {"name": "hello_required", "cause": "A method was called before connector.hello.", "fix": "Call connector.hello first and wait for its answer."},
+    "-32014": {"name": "unknown_connector", "cause": "No manifest with this id is installed.", "fix": "Put the Connector directory with connector.json into a directory listed in connectors.dirs."},
+    "-32015": {"name": "limit_exceeded", "cause": "Too many registrations of this kind.", "fix": "Unregister objects you no longer need."},
+    "-32016": {"name": "integrity_mismatch", "cause": "The executable or library does not match integrity.sha256.", "fix": "Update integrity.sha256 after rebuilding, then approve again."},
+    "-32029": {"name": "busy", "cause": "The host's queue or connection limit is full.", "fix": "Retry later with back-off."}
+  },
+  "$defs": {
+    "connector_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$", "maxLength": 64},
+    "local_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,47}$", "x-hint": "Ids are lowercase letters, digits, '-' and '_', starting with a letter, up to 48 characters."},
+    "hook_name": {"enum": ["pre_classify", "post_classify", "pre_select", "post_select", "pre_dispatch", "post_agent", "on_error", "on_complete"]},
+    "permission": {
+      "enum": ["ui.panel", "ui.command", "ui.status", "file.open_handler",
+               "hooks.pre_classify", "hooks.post_classify", "hooks.pre_select", "hooks.post_select",
+               "hooks.pre_dispatch", "hooks.post_agent", "hooks.on_error", "hooks.on_complete", "orchestrator.block",
+               "node.provide", "capability.provide", "knowledge.provide", "skills.provide", "source.register", "sink.register",
+               "task.submit", "task.read", "task.control", "events.subscribe", "files.read", "files.write",
+               "plans.read", "plans.write", "system.read", "models.control", "config.read", "config.write", "mcp.control", "ui.client"],
+      "x-hint": "Permissions are listed in the protocol reference (permissions table)."
+    },
+    "catalog_entry": {
+      "type": "object",
+      "required": ["name", "title", "description", "content"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,47}$"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 150},
+        "description": {"type": "string", "minLength": 1, "maxLength": 390},
+        "content": {"type": "string", "minLength": 1, "maxLength": 60000}
+      }
+    },
+    "resource_additions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "skills": {"type": "array", "maxItems": 6, "items": {"type": "string"}, "description": "Paths in the skills catalog."},
+        "knowledge": {"type": "array", "maxItems": 5, "items": {"type": "string"}, "description": "Paths in the knowledge catalog."},
+        "system_prompts": {"type": "array", "maxItems": 2, "items": {"type": "string"}, "description": "Paths in the system prompts catalog."},
+        "mcp": {"type": "array", "maxItems": 6, "items": {"type": "string"}, "description": "Entries of the MCP catalog: <server>.md or connector/<id>.md."}
+      }
+    },
+    "panel": {
+      "type": "object",
+      "properties": {
+        "panel_id": {"type": "string"},
+        "connector": {"type": "string"},
+        "title": {"type": "string"},
+        "kind": {"type": "string"},
+        "url": {"type": "string"},
+        "html": {"type": "string"},
+        "text": {"type": "string"},
+        "badge": {"type": "string"},
+        "icon": {"type": "string"},
+        "order": {"type": "integer"}
+      }
+    }
+  }
+}

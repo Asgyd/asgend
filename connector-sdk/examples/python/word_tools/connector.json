@@ -1,0 +1,10 @@
+{
+  "id": "example.word-tools",
+  "name": "Word tools (Python)",
+  "description": "A function for agents (word_count), a task source (/count command) and a sink that shows finished tasks in a tab.",
+  "agent_description": "Counts the words of a text exactly. Use it when the task asks how many words a text has.",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["capability.provide", "source.register", "sink.register", "task.submit", "ui.command", "ui.panel"]
+}

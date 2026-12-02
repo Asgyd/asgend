@@ -463,6 +463,48 @@ int config_load(Config *cfg, const char *path, char *err, size_t err_size) {
         return -1;
     }
 
+    /* [connectors]: Connector runtime (spec §10). */
+    json_object *connectors = get_object(root_json, "connectors");
+    cfg->connectors_enabled = get_bool(connectors, "enabled", true);
+    cfg->connector_hook_timeout_ms = (int)get_long(connectors, "hook_timeout_ms", 2000);
+    cfg->connector_hook_timeout_max_ms = (int)get_long(connectors, "hook_timeout_max_ms", 10000);
+    if (cfg->connector_hook_timeout_ms < 10 || cfg->connector_hook_timeout_max_ms < cfg->connector_hook_timeout_ms ||
+        cfg->connector_hook_timeout_max_ms > 60000) {
+        json_object_put(root_json);
+        set_error(err, err_size, "connectors: hook_timeout_ms must be >= 10 and <= hook_timeout_max_ms <= 60000");
+        return -1;
+    }
+    cfg->connector_dir_count = 0;
+    cfg->connectors_disabled_count = 0;
+    json_object *connector_dirs = NULL, *disabled_connectors = NULL;
+    if (json_object_object_get_ex(connectors, "dirs", &connector_dirs)) {
+        if (!json_object_is_type(connector_dirs, json_type_array) || json_object_array_length(connector_dirs) > AO_MAX_CONNECTOR_DIRS) {
+            json_object_put(root_json); set_error(err, err_size, "connectors.dirs must be an array of at most 4 paths"); return -1;
+        }
+        for (size_t k = 0; k < json_object_array_length(connector_dirs); ++k) {
+            json_object *dir = json_object_array_get_idx(connector_dirs, k);
+            if (!json_object_is_type(dir, json_type_string) ||
+                resolve_path(cfg->connector_dirs[cfg->connector_dir_count], AO_MAX_PATH, cfg->root_dir, json_object_get_string(dir)) != 0) {
+                json_object_put(root_json); set_error(err, err_size, "connectors.dirs items must be paths"); return -1;
+            }
+            cfg->connector_dir_count++;
+        }
+    } else if (snprintf(cfg->connector_dirs[0], AO_MAX_PATH, "%s/connectors", cfg->asgend_home) < AO_MAX_PATH) {
+        cfg->connector_dir_count = 1;
+    }
+    if (json_object_object_get_ex(connectors, "disabled", &disabled_connectors)) {
+        if (!json_object_is_type(disabled_connectors, json_type_array) || json_object_array_length(disabled_connectors) > AO_MAX_CONNECTORS) {
+            json_object_put(root_json); set_error(err, err_size, "connectors.disabled must be an array of Connector ids"); return -1;
+        }
+        for (size_t k = 0; k < json_object_array_length(disabled_connectors); ++k) {
+            json_object *id = json_object_array_get_idx(disabled_connectors, k);
+            if (!json_object_is_type(id, json_type_string) || strlen(json_object_get_string(id)) >= 64) {
+                json_object_put(root_json); set_error(err, err_size, "connectors.disabled items must be Connector ids"); return -1;
+            }
+            (void)snprintf(cfg->connectors_disabled[cfg->connectors_disabled_count++], 64, "%s", json_object_get_string(id));
+        }
+    }
+
     json_object *mcp_servers = NULL;
     if (mcp && json_object_object_get_ex(mcp, "servers", &mcp_servers) &&
         mcp_servers && json_object_get_type(mcp_servers) == json_type_array) {

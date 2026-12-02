@@ -599,7 +599,8 @@ int db_finish(Runtime *rt, const char *task_id, int attempt, bool success,
         } else status = "completed";
         if (res) json_object_put(res);
         error_to_store = strcmp(status, "waiting_input") == 0 ? "Awaiting user input" : NULL;
-    } else if (attempt < max_attempts) {
+    } else if (attempt < max_attempts && !(error && !strncmp(error, "blocked by Connector ", 21))) {
+        /* A Connector hook's block is a decision, not a fault: no retry. */
         status = "queued";
         if (retry) *retry = true;
     }

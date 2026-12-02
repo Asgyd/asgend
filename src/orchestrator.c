@@ -1,3 +1,4 @@
+#include "connector.h"
 #include "runtime.h"
 #include "orchestration.h"
 
@@ -720,6 +721,18 @@ static void task_event_with_string(TaskRun *run, const char *type, const char *m
     json_object_put(payload);
 }
 
+/* A Connector hook point (spec §10.2). Returns the payload after the hooks'
+   patches, or NULL with err set when a hook blocked the task. */
+static json_object *run_hook(TaskRun *run, const char *hook, json_object *payload, char *err, size_t err_size) {
+    if (!connectors_have_hook(run->rt, hook)) return json_object_get(payload);
+    HookOutcome outcome;
+    json_object *out = connectors_run_hook(run->rt, hook, run->task_id, payload, &outcome);
+    if (!outcome.blocked) return out;
+    json_object_put(out);
+    if (err && err_size) (void)snprintf(err, err_size, "blocked by Connector %s at %s: %.400s", outcome.connector, hook, outcome.reason);
+    return NULL;
+}
+
 static bool task_is_high(const TaskRun *run) { return !strcmp(run->task_class.task_class, "high"); }
 static bool task_is_low(const TaskRun *run) { return !strcmp(run->task_class.task_class, "low"); }
 
@@ -776,6 +789,54 @@ static int task_run_prepare(TaskRun *run, const char *request_json, char *err, s
     return merge_clarification_answers(run, err, err_size);
 }
 
+/* The four selections, with the Connector hooks around them: pre_select adds
+   resources, post_select adds or removes them or changes the model. */
+static json_object *build_profile(TaskRun *run, const char *text, const TaskClass *task_class, char *err, size_t err_size) {
+    json_object *add = NULL, *remove = NULL;
+    char model_id[AO_MAX_ID] = "";
+    if (connectors_have_hook(run->rt, "pre_select")) {
+        json_object *payload = json_object_new_object();
+        json_object_object_add(payload, "task", json_object_new_string(text));
+        json_object_object_add(payload, "classification", json_object_get(run->classification));
+        json_object *patched = run_hook(run, "pre_select", payload, err, err_size);
+        json_object_put(payload);
+        if (!patched) return NULL;
+        add = json_object_get(json_object_object_get(patched, "add"));
+        json_object_put(patched);
+    }
+    json_object *profile = profile_build(run->rt, run->task_id, text, task_class, run->agent, err, err_size);
+    if (!profile) { json_object_put(add); return NULL; }
+    if (connectors_have_hook(run->rt, "post_select")) {
+        json_object *payload = json_object_new_object();
+        json_object_object_add(payload, "task", json_object_new_string(text));
+        json_object_object_add(payload, "profile", json_object_get(profile));
+        if (add) json_object_object_add(payload, "add", json_object_get(add));
+        json_object *patched = run_hook(run, "post_select", payload, err, err_size);
+        json_object_put(payload);
+        if (!patched) { json_object_put(profile); json_object_put(add); return NULL; }
+        json_object_put(add);
+        add = json_object_get(json_object_object_get(patched, "add"));
+        remove = json_object_get(json_object_object_get(patched, "remove_functions"));
+        const char *model = object_string(patched, "model_id");
+        if (model) (void)snprintf(model_id, sizeof(model_id), "%s", model);
+        json_object_put(patched);
+    }
+    if (add || remove || model_id[0]) {
+        if (profile_adjust(run->rt, profile, add, remove, model_id, run->agent, err, err_size) != 0) {
+            json_object_put(profile); json_object_put(add); json_object_put(remove);
+            return NULL;
+        }
+        json_object *adjustments = json_object_new_object();
+        if (add) json_object_object_add(adjustments, "add", json_object_get(add));
+        if (remove) json_object_object_add(adjustments, "remove_functions", json_object_get(remove));
+        if (model_id[0]) json_object_object_add(adjustments, "model_id", json_object_new_string(model_id));
+        json_object_object_add(profile, "connector_adjustments", adjustments);
+    }
+    json_object_put(add);
+    json_object_put(remove);
+    return profile;
+}
+
 /* Classify the task and assemble the task-level flexible agent (spec §4.2,
    §4.3, §6). A resumed task reuses the saved classification and profile. */
 static int task_run_profile(TaskRun *run, char *err, size_t err_size) {
@@ -797,14 +858,48 @@ static int task_run_profile(TaskRun *run, char *err, size_t err_size) {
     json_object_put(saved_profile);
     json_object_put(saved_class);
 
+    json_object *payload = json_object_new_object();
+    json_object_object_add(payload, "task", json_object_new_string(run->task));
+    if (run->session_id) json_object_object_add(payload, "session_id", json_object_new_string(run->session_id));
+    const char *source = object_string(run->request, "source");
+    if (source) json_object_object_add(payload, "source", json_object_new_string(source));
+    json_object *patched = run_hook(run, "pre_classify", payload, err, err_size);
+    json_object_put(payload);
+    if (!patched) return -1;
+    const char *rewritten = object_string(patched, "task");
+    if (rewritten && *rewritten && strcmp(rewritten, run->task) != 0) {
+        json_object_object_add(run->request, "task", json_object_new_string(rewritten));
+        run->task = object_string(run->request, "task");
+        task_event_with_string(run, "task_rewritten", "A Connector hook rewrote the task before classification.", "task", run->task);
+    }
+    json_object_put(patched);
+
     run->classification = classify_task(run->rt, run->task, &run->task_class);
+    payload = json_object_new_object();
+    json_object_object_add(payload, "task", json_object_new_string(run->task));
+    json_object_object_add(payload, "classification", json_object_get(run->classification));
+    patched = run_hook(run, "post_classify", payload, err, err_size);
+    json_object_put(payload);
+    if (!patched) return -1;
+    const char *override_keys[] = {"class", "type", "tier"};
+    char *override_fields[] = {run->task_class.task_class, run->task_class.task_type, run->task_class.tier};
+    const size_t override_sizes[] = {sizeof(run->task_class.task_class), sizeof(run->task_class.task_type), sizeof(run->task_class.tier)};
+    for (size_t i = 0; i < 3; ++i) {
+        const char *value = object_string(patched, override_keys[i]);
+        bool valid = value && (i == 0 ? task_class_valid(value) : i == 2 ? task_tier_valid(value) : *value != '\0');
+        if (!valid || !strcmp(value, override_fields[i])) continue;
+        (void)snprintf(override_fields[i], override_sizes[i], "%s", value);
+        json_object_object_add(run->classification, override_keys[i], json_object_new_string(value));
+        json_object_object_add(run->classification, "overridden_by", json_object_new_string("connector"));
+    }
+    json_object_put(patched);
     char message[256];
     (void)snprintf(message, sizeof(message), "Task classified: class %s, type %s, %s tier.",
                    run->task_class.task_class, run->task_class.task_type, run->task_class.tier);
     task_event(run, "task_classified", "orchestrator", message, run->classification);
 
     if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
-    run->profile = profile_build(run->rt, run->task_id, run->task, &run->task_class, run->agent, err, err_size);
+    run->profile = build_profile(run, run->task, &run->task_class, err, err_size);
     if (!run->profile) return -1;
     if (db_task_cancelled(run->rt, run->task_id)) { append_error(err, err_size, "task cancellation requested"); return -1; }
     task_event(run, "profile_selected", "orchestrator",
@@ -960,7 +1055,7 @@ static int task_run_formalize(TaskRun *run, char *err, size_t err_size) {
         char *text = malloc(cap);
         if (!text) { append_error(err, err_size, "out of memory"); return -1; }
         (void)snprintf(text, cap, "%s\n%s\n\nPart of the overall task:\n%.2000s", title ? title : "", task ? task : "", run->task);
-        json_object *profile = profile_build(rt, run->task_id, text, &sub, run->agent, err, err_size);
+        json_object *profile = build_profile(run, text, &sub, err, err_size);
         free(text);
         if (!profile) return -1;
         describe_agent(item, run->agent, profile);
@@ -1177,6 +1272,21 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
     (void)snprintf(message, sizeof(message), "Preparing subtask %zu/%zu: %s", index + 1, step_count, title ? title : "untitled");
     task_event(run, "subtask_started", "orchestrator", message, subtask);
 
+    json_object *payload = json_object_new_object();
+    const char *keys[] = {"subtask_id", "title", "task", "tier"};
+    for (size_t i = 0; i < 4; ++i)
+        json_object_object_add(payload, keys[i], json_object_new_string(object_string_or(subtask, keys[i])));
+    json_object_object_add(payload, "contract", json_object_get(json_object_object_get(subtask, "contract")));
+    json_object *patched = run_hook(run, "pre_dispatch", payload, err, err_size);
+    json_object_put(payload);
+    if (!patched) return STEP_FAILED;
+    const char *rewritten = object_string(patched, "task");
+    if (rewritten && *rewritten && (!task || strcmp(rewritten, task) != 0)) {
+        json_object_object_add(subtask, "task", json_object_new_string(rewritten));
+        task = object_string(subtask, "task");
+    }
+    json_object_put(patched);
+
     if (profile_restore(rt, json_object_object_get(subtask, "profile"), run->agent, err, err_size) != 0) return STEP_FAILED;
     const Agent *agent = run->agent;
     char *contract = contract_render(json_object_object_get(subtask, "contract"));
@@ -1225,6 +1335,23 @@ static StepOutcome task_run_step(TaskRun *run, size_t index, size_t step_count, 
         (void)snprintf(message, sizeof(message), "Execution step '%s' completed.", title ? title : "untitled");
         task_event(run, "agent_completed", "model", message, NULL);
         json_object *agent_result = agent_result_json(subtask, agent, model_used, output);
+        if (agent_result && connectors_have_hook(rt, "post_agent")) {
+            json_object *hook_payload = json_object_new_object();
+            const char *fields[] = {"subtask_id", "result", "compaction"};
+            for (size_t i = 0; i < 3; ++i)
+                json_object_object_add(hook_payload, fields[i], json_object_new_string(object_string_or(agent_result, fields[i])));
+            json_object_object_add(hook_payload, "solved", json_object_get(json_object_object_get(agent_result, "solved")));
+            json_object *after = run_hook(run, "post_agent", hook_payload, NULL, 0);
+            json_object_put(hook_payload);
+            for (size_t i = 1; after && i < 3; ++i) {
+                const char *value = object_string(after, fields[i]);
+                if (value && strcmp(value, object_string_or(agent_result, fields[i])) != 0)
+                    json_object_object_add(agent_result, fields[i], json_object_new_string(value));
+            }
+            json_object *solved = after ? json_object_object_get(after, "solved") : NULL;
+            if (json_object_is_type(solved, json_type_boolean)) json_object_object_add(agent_result, "solved", json_object_get(solved));
+            json_object_put(after);
+        }
         if (agent_result) json_object_array_add(run->agent_results, agent_result);
     }
     free(output);

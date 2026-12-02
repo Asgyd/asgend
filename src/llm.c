@@ -1,3 +1,4 @@
+#include "connector.h"
 #include "runtime.h"
 #include <curl/curl.h>
 #include <ctype.h>
@@ -1220,6 +1221,10 @@ static json_object *llm_chat_model_impl(Runtime *rt, const char *model_id, bool 
     double temperature = profile ? profile->temperature : rt->config.llm_temperature;
     if (profile && strcmp(profile->api_type, "mock") == 0)
         return llm_mock_chat(rt, profile, messages, tools, err, err_size);
+    if (profile && strcmp(profile->api_type, "connector") == 0) {
+        if (!profile->enabled) { set_error(err, err_size, "the Connector that provided this model has disconnected"); return NULL; }
+        return connectors_node_complete(rt, profile, messages, tools, err, err_size);
+    }
     if (curl_runtime_init() != 0) { set_error(err, err_size, "libcurl global initialization failed"); return NULL; }
     if (profile && strcmp(profile->api_type, "systemone") == 0)
         return llm_systemone_chat(rt, profile, messages, err, err_size);

@@ -1,3 +1,4 @@
+#include "connector.h"
 #include "runtime.h"
 #include "orchestration.h"
 #include "asgend_memory.h"
@@ -222,6 +223,15 @@ static void append_agent_knowledge(Runtime *rt, const Agent *agent, char *system
     /* Only skills selected by the decision model (or the configured fallback) are included. */
     for (size_t i = 0; i < agent->skill_count; ++i) {
         if (strlen(system) > cap - 256) break;
+        char *provided = connectors_skill_content(rt, agent->skills[i]);   /* skill of a Connector */
+        if (provided) {
+            char header[AO_MAX_PATH + 32];
+            (void)snprintf(header, sizeof(header), "\n\n## Selected skill: %s\n", agent->skills[i]);
+            size_t used = strlen(system);
+            (void)snprintf(system + used, cap - used, "%s%s", header, provided);
+            free(provided);
+            continue;
+        }
         char path[AO_MAX_PATH];
         size_t skill_len = strlen(agent->skills[i]);
         bool is_markdown_path = skill_len >= 3 && strcmp(agent->skills[i] + skill_len - 3, ".md") == 0;

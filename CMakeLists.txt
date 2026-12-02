@@ -59,14 +59,58 @@ add_custom_command(
     DEPENDS ${ASGEND_INSTRUCTION_FILES} ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
     COMMENT "Embedding orchestrator instructions" VERBATIM)
 add_custom_target(asgend-instruction-templates DEPENDS ${CMAKE_BINARY_DIR}/generated/instruction_templates.h)
+# Connector SDK: protocol schemas and built-in Connector manifests, embedded
+# so the runtime validates against the same files the SDK publishes.
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/generated/connector_schemas.h
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${CMAKE_BINARY_DIR}/generated/connector_schemas.h
+            "-DNAMES=SCHEMA_MANIFEST|SCHEMA_PROTOCOL"
+            "-DFILES=${CMAKE_SOURCE_DIR}/connector-sdk/schemas/manifest.schema.json|${CMAKE_SOURCE_DIR}/connector-sdk/schemas/protocol.json"
+            -P ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    DEPENDS ${CMAKE_SOURCE_DIR}/connector-sdk/schemas/manifest.schema.json ${CMAKE_SOURCE_DIR}/connector-sdk/schemas/protocol.json
+            ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    COMMENT "Embedding Connector schemas" VERBATIM)
+file(GLOB ASGEND_BUILTIN_CONNECTORS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/connectors/builtin/*/connector.json)
+list(SORT ASGEND_BUILTIN_CONNECTORS)
+set(ASGEND_BUILTIN_NAMES)
+set(ASGEND_BUILTIN_PATHS)
+set(builtin_index 0)
+foreach(builtin_file ${ASGEND_BUILTIN_CONNECTORS})
+  file(RELATIVE_PATH builtin_rel ${CMAKE_SOURCE_DIR} ${builtin_file})
+  list(APPEND ASGEND_BUILTIN_NAMES BUILTIN_CONNECTOR_${builtin_index})
+  list(APPEND ASGEND_BUILTIN_PATHS ${builtin_rel})
+  math(EXPR builtin_index "${builtin_index} + 1")
+endforeach()
+string(REPLACE ";" "|" ASGEND_BUILTIN_NAMES_ARG "${ASGEND_BUILTIN_NAMES}")
+string(REPLACE ";" "|" ASGEND_BUILTIN_FILES_ARG "${ASGEND_BUILTIN_CONNECTORS}")
+string(REPLACE ";" "|" ASGEND_BUILTIN_PATHS_ARG "${ASGEND_BUILTIN_PATHS}")
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/generated/builtin_connectors.h
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${CMAKE_BINARY_DIR}/generated/builtin_connectors.h
+            "-DNAMES=${ASGEND_BUILTIN_NAMES_ARG}" "-DFILES=${ASGEND_BUILTIN_FILES_ARG}"
+            "-DPATHS=${ASGEND_BUILTIN_PATHS_ARG}" -DTABLE=EMBEDDED_CONNECTORS
+            -P ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    DEPENDS ${ASGEND_BUILTIN_CONNECTORS} ${CMAKE_SOURCE_DIR}/cmake/EmbedFiles.cmake
+    COMMENT "Embedding built-in Connector manifests" VERBATIM)
+add_custom_target(asgend-connector-embeds DEPENDS ${CMAKE_BINARY_DIR}/generated/connector_schemas.h
+                  ${CMAKE_BINARY_DIR}/generated/builtin_connectors.h)
 add_executable(agent-orchestrator
     src/main.c src/config.c src/db.c src/server.c
-    src/orchestrator.c src/agent.c src/llm.c src/llm_mock.c src/toml.c src/memplan.c src/net.c src/models.c src/config_editor.c src/mcp.c src/mcp_input.c src/mcp_oauth.c src/resources.c src/instructions.c src/classify.c src/profile.c src/formalize.c src/lsp.c src/artifacts.c)
-target_include_directories(agent-orchestrator PRIVATE include ${CMAKE_BINARY_DIR}/generated)
-add_dependencies(agent-orchestrator asgend-config-templates asgend-instruction-templates)
-target_link_libraries(agent-orchestrator PRIVATE PkgConfig::JSONC PkgConfig::CURL PkgConfig::SQLITE OpenSSL::Crypto Threads::Threads)
+    src/orchestrator.c src/agent.c src/llm.c src/llm_mock.c src/toml.c src/memplan.c src/net.c src/models.c src/config_editor.c src/mcp.c src/mcp_input.c src/mcp_oauth.c src/resources.c src/instructions.c src/classify.c src/profile.c src/formalize.c src/lsp.c src/artifacts.c src/connector.c)
+target_include_directories(agent-orchestrator PRIVATE include connector-sdk/include ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(agent-orchestrator asgend-config-templates asgend-instruction-templates asgend-connector-embeds)
+target_link_libraries(agent-orchestrator PRIVATE PkgConfig::JSONC PkgConfig::CURL PkgConfig::SQLITE OpenSSL::Crypto Threads::Threads asgend_schema ${CMAKE_DL_LIBS})
 target_compile_definitions(agent-orchestrator PRIVATE _GNU_SOURCE AGEND_VERSION="${PROJECT_VERSION}")
 target_compile_options(agent-orchestrator PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
+add_library(asgend_schema STATIC src/jsonschema.c)
+target_include_directories(asgend_schema PUBLIC include)
+target_link_libraries(asgend_schema PUBLIC PkgConfig::JSONC m)
+target_compile_options(asgend_schema PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
+add_executable(test-jsonschema tests/test_jsonschema.c)
+target_link_libraries(test-jsonschema PRIVATE asgend_schema)
+target_compile_options(test-jsonschema PRIVATE -Wall -Wextra -Wpedantic -Wshadow -UNDEBUG)
+add_test(NAME jsonschema_unit COMMAND $<TARGET_FILE:test-jsonschema> ${CMAKE_SOURCE_DIR}/connector-sdk/schemas)
+set_tests_properties(jsonschema_unit PROPERTIES TIMEOUT 20)
 add_library(asgend_tui STATIC src/asgend_tui.c)
 target_include_directories(asgend_tui PUBLIC include)
 target_compile_options(asgend_tui PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
@@ -253,7 +297,7 @@ target_compile_options(test-toml PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wfor
 add_test(NAME toml_config_unit COMMAND $<TARGET_FILE:test-toml>)
 add_test(NAME jsonrpc_protocol_mock_acceptance COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_jsonrpc_protocol.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
 set_tests_properties(jsonrpc_protocol_mock_acceptance PROPERTIES TIMEOUT 90)
-add_executable(test-orchestration tests/test_orchestration.c src/instructions.c src/classify.c src/resources.c src/formalize.c)
+add_executable(test-orchestration tests/test_orchestration.c tests/connector_stubs.c src/instructions.c src/classify.c src/resources.c src/formalize.c)
 target_include_directories(test-orchestration PRIVATE include ${CMAKE_BINARY_DIR}/generated)
 add_dependencies(test-orchestration asgend-instruction-templates)
 target_link_libraries(test-orchestration PRIVATE PkgConfig::JSONC PkgConfig::SQLITE Threads::Threads)

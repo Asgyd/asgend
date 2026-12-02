@@ -1,0 +1,9 @@
+{
+  "id": "example.echo-node",
+  "name": "Echo node (Python)",
+  "description": "A node with one model that answers by echoing the last user message: shows node.provide with protocol \"connector\".",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "process", "command": "python3", "args": ["main.py"]},
+  "permissions": ["node.provide"]
+}

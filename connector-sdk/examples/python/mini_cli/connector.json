@@ -1,0 +1,9 @@
+{
+  "id": "example.mini-cli",
+  "name": "Mini CLI (Python)",
+  "description": "A minimal terminal client as an external Connector: it can replace the built-in CLI (builtin.cli).",
+  "version": "1.0.0",
+  "sdk_version": "1.0",
+  "transport": {"type": "external"},
+  "permissions": ["task.submit", "task.read", "task.control", "events.subscribe", "system.read", "ui.client"]
+}
