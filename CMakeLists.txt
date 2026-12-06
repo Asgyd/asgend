@@ -160,7 +160,7 @@ add_executable(asgend-memory clients/asgend-memory.c)
 target_include_directories(asgend-memory PRIVATE include)
 target_link_libraries(asgend-memory PRIVATE asgend_memory)
 target_compile_options(asgend-memory PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-prototypes)
-add_executable(asgend-cli clients/asgend_cli.c src/toml.c)
+add_executable(asgend-cli clients/asgend_cli.c clients/cli_text.c src/toml.c)
 target_include_directories(asgend-cli PRIVATE include)
 target_compile_definitions(asgend-cli PRIVATE _GNU_SOURCE)
 target_link_libraries(asgend-cli PRIVATE PkgConfig::JSONC Threads::Threads asgend_tui)
@@ -248,6 +248,24 @@ set_tests_properties(sandbox_acceptance PROPERTIES TIMEOUT 300)
 add_test(NAME performance_sandbox_checkpoint_smoke COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_benchmark_sandbox.py $<TARGET_FILE:asgend-sandbox> ${CMAKE_SOURCE_DIR})
 set_tests_properties(performance_sandbox_checkpoint_smoke PROPERTIES TIMEOUT 300)
 add_test(NAME integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
+# Spec §16.2 regressions: one script per defect; exit 77 = skipped (no browser).
+foreach(regression IN ITEMS
+        "01_webui_e2e:r1_webui_e2e:120"
+        "02_thinking_timeouts:r2_thinking_timeouts:120"
+        "03_multi_questions:r3_multi_questions:180"
+        "04_final_answer_render:r4_final_answer_render:120"
+        "05_uma_profiles:r5_uma_profiles:120"
+        "06_tui_stream_navigation:r6_tui_stream_navigation:180")
+  string(REPLACE ":" ";" parts "${regression}")
+  list(GET parts 0 regression_name)
+  list(GET parts 1 regression_script)
+  list(GET parts 2 regression_timeout)
+  add_test(NAME regression_${regression_name}
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/regressions/${regression_script}.py
+                   $<TARGET_FILE:agent-orchestrator> ${CMAKE_SOURCE_DIR})
+  set_tests_properties(regression_${regression_name} PROPERTIES
+                       LABELS "regression" SKIP_RETURN_CODE 77 TIMEOUT ${regression_timeout})
+endforeach()
 add_test(NAME node_agent_c_core_e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/server/tests/test_node_agent_c_core_e2e.py $<TARGET_FILE:agent-orchestrator>)
 add_test(NAME release_gate_smoke COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_release_gate.py)
 add_test(NAME performance_inventory COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_performance_inventory.py)
@@ -437,6 +455,13 @@ target_include_directories(test-memplan PRIVATE include)
 target_compile_options(test-memplan PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -UNDEBUG)
 add_test(NAME memplan_unit COMMAND $<TARGET_FILE:test-memplan>)
 set_tests_properties(memplan_unit PROPERTIES TIMEOUT 10)
+add_executable(test-cli-text tests/test_cli_text.c clients/cli_text.c)
+target_include_directories(test-cli-text PRIVATE clients)
+target_compile_definitions(test-cli-text PRIVATE _GNU_SOURCE)
+target_link_libraries(test-cli-text PRIVATE libtui)
+target_compile_options(test-cli-text PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -UNDEBUG)
+add_test(NAME cli_text_unit COMMAND $<TARGET_FILE:test-cli-text>)
+set_tests_properties(cli_text_unit PROPERTIES TIMEOUT 20 LABELS "regression")
 
 # Sanitizer builds: suppress leaks owned by system libraries (fontconfig, Mesa)
 # for every test; leaks in ASGEND code still fail.

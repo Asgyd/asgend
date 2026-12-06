@@ -545,9 +545,39 @@ static bool read_unsigned_file(const char *path, uint64_t *value, bool allow_max
     return ok;
 }
 
+/* Host files are read under $ASGEND_HOST_ROOT (empty = "/"): a container can
+ * mount the host's /proc and /sys elsewhere, and regression tests describe
+ * machines (UMA APU, discrete GPU, Tegra, cgroup limits) as directory trees. */
+static void host_path(char *out, size_t size, const char *path) {
+    const char *root = getenv("ASGEND_HOST_ROOT");
+    if (!root || !*root || strcmp(root, "/") == 0) root = "";
+    size_t length = strlen(root);
+    while (length > 0 && root[length - 1] == '/') --length;
+    (void)snprintf(out, size, "%.*s%s", (int)length, root, path);
+}
+
+static bool host_root_overridden(void) {
+    const char *root = getenv("ASGEND_HOST_ROOT");
+    return root && *root && strcmp(root, "/") != 0;
+}
+
+static bool read_host_unsigned(const char *path, uint64_t *value, bool allow_max) {
+    char full[PATH_MAX];
+    host_path(full, sizeof(full), path);
+    return read_unsigned_file(full, value, allow_max);
+}
+
+static bool host_exists(const char *path) {
+    char full[PATH_MAX];
+    host_path(full, sizeof(full), path);
+    return access(full, F_OK) == 0;
+}
+
 static HostMemoryStats system_memory_stats(void) {
     HostMemoryStats stats = {.total_mb = -1, .available_mb = -1, .cgroup_limit_mb = -1, .cgroup_limited = false};
-    FILE *f = fopen("/proc/meminfo", "r");
+    char meminfo[PATH_MAX];
+    host_path(meminfo, sizeof(meminfo), "/proc/meminfo");
+    FILE *f = fopen(meminfo, "r");
     if (f) {
         char line[256];
         long total_kb = -1, available_kb = -1, free_kb = -1, buffers_kb = 0, cached_kb = 0;
@@ -566,13 +596,13 @@ static HostMemoryStats system_memory_stats(void) {
 
     /* Host MemAvailable is misleading inside a memory-limited container. Respect cgroup v2 first. */
     uint64_t limit = UINT64_MAX, current = 0;
-    bool have_limit = read_unsigned_file("/sys/fs/cgroup/memory.max", &limit, true) && limit != UINT64_MAX;
-    bool have_current = read_unsigned_file("/sys/fs/cgroup/memory.current", &current, false);
+    bool have_limit = read_host_unsigned("/sys/fs/cgroup/memory.max", &limit, true) && limit != UINT64_MAX;
+    bool have_current = read_host_unsigned("/sys/fs/cgroup/memory.current", &current, false);
     if (!have_limit || !have_current) {
         uint64_t legacy_limit = UINT64_MAX, legacy_usage = 0;
-        have_limit = read_unsigned_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &legacy_limit, false) &&
+        have_limit = read_host_unsigned("/sys/fs/cgroup/memory/memory.limit_in_bytes", &legacy_limit, false) &&
                      legacy_limit < UINT64_C(1) << 60;
-        have_current = read_unsigned_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &legacy_usage, false);
+        have_current = read_host_unsigned("/sys/fs/cgroup/memory/memory.usage_in_bytes", &legacy_usage, false);
         if (have_limit && have_current) { limit = legacy_limit; current = legacy_usage; }
     }
     if (have_limit && have_current && limit > 0) {
@@ -594,17 +624,65 @@ typedef struct {
     const char *source;
 } GPUStats;
 
+/* AMD KFD topology: an APU is a node that has both CPU cores and GPU SIMDs. */
+static bool kfd_reports_apu(void) {
+    char nodes_path[PATH_MAX];
+    host_path(nodes_path, sizeof(nodes_path), "/sys/class/kfd/kfd/topology/nodes");
+    DIR *nodes = opendir(nodes_path);
+    if (!nodes) return false;
+    bool apu = false;
+    struct dirent *entry;
+    while (!apu && (entry = readdir(nodes)) != NULL) {
+        if (!isdigit((unsigned char)entry->d_name[0])) continue;
+        char properties[PATH_MAX + 288];
+        (void)snprintf(properties, sizeof(properties), "%s/%s/properties", nodes_path, entry->d_name);
+        FILE *f = fopen(properties, "r");
+        if (!f) continue;
+        char line[160];
+        long cpu_cores = 0, simds = 0;
+        while (fgets(line, sizeof(line), f)) {
+            (void)sscanf(line, "cpu_cores_count %ld", &cpu_cores);
+            (void)sscanf(line, "simd_count %ld", &simds);
+        }
+        fclose(f);
+        apu = cpu_cores > 0 && simds > 0;
+    }
+    closedir(nodes);
+    return apu;
+}
+
+/* An amdgpu card is integrated (its "VRAM" is a firmware carve-out of system
+ * RAM) when the driver exposes power states but no PCIe link states (APUs have
+ * no external link), or when KFD reports a combined CPU+GPU node and this is
+ * the only GPU. Without either signal a card with PCIe link states is discrete
+ * and one without is integrated only if its memory is carve-out sized.
+ * Regression §16.2.5: a 4 GiB or larger BIOS carve-out used to be classified
+ * as a second, discrete pool. */
+static bool amdgpu_card_is_integrated(const char *card, long vram_total_mb, size_t card_count, bool kfd_apu) {
+    char path[PATH_MAX];
+    (void)snprintf(path, sizeof(path), "/sys/class/drm/%s/device/pp_dpm_sclk", card);
+    bool power_states = host_exists(path);
+    (void)snprintf(path, sizeof(path), "/sys/class/drm/%s/device/pp_dpm_pcie", card);
+    bool pcie_states = host_exists(path);
+    if (power_states && !pcie_states) return true;
+    if (kfd_apu && card_count == 1) return true;
+    if (pcie_states) return false;
+    return vram_total_mb <= 2048;
+}
+
 static GPUStats system_gpu_stats(void) {
     GPUStats stats = {.free_mb = -1, .total_mb = -1, .used_mb = -1, .shared_system_ram = false, .source = "unavailable"};
     /* NVIDIA Jetson/Tegra: the integrated GPU allocates from system RAM even
        though nvidia-smi may report memory; never count it as a second pool. */
-    if (access("/etc/nv_tegra_release", F_OK) == 0) {
+    if (host_exists("/etc/nv_tegra_release")) {
         stats.shared_system_ram = true;
         stats.source = "tegra-uma";
         return stats;
     }
-    /* NVIDIA reports separately addressable device memory; query free and total in one call. */
-    FILE *pipe = popen("nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null", "r");
+    /* NVIDIA reports separately addressable device memory; query free and total in one call.
+       A described host (ASGEND_HOST_ROOT) is never mixed with this machine's GPUs. */
+    FILE *pipe = host_root_overridden() ? NULL
+        : popen("nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits 2>/dev/null", "r");
     if (pipe) {
         char line[160];
         if (fgets(line, sizeof(line), pipe)) {
@@ -629,34 +707,59 @@ static GPUStats system_gpu_stats(void) {
         (void)pclose(pipe);
     }
 
-    /* DRM counters are useful for AMD GPUs. Small UMA apertures are not a separate
-       pool: they borrow system RAM, so account for all weights/KV against MemAvailable. */
-    DIR *drm = opendir("/sys/class/drm");
+    /* DRM counters (amdgpu). A discrete card wins over an integrated one: models
+       are offloaded to the card with its own memory. Integrated carve-outs are
+       part of the single system pool. */
+    char drm_path[PATH_MAX];
+    host_path(drm_path, sizeof(drm_path), "/sys/class/drm");
+    DIR *drm = opendir(drm_path);
     bool has_dri = false;
     if (drm) {
+        typedef struct { char name[64]; uint64_t total, used; } Card;
+        Card cards[16];
+        size_t card_count = 0;
         struct dirent *entry;
-        while ((entry = readdir(drm)) != NULL) {
-            if (strncmp(entry->d_name, "card", 4) != 0 || !isdigit((unsigned char)entry->d_name[4])) continue;
+        while ((entry = readdir(drm)) != NULL && card_count < sizeof(cards) / sizeof(cards[0])) {
+            if (strncmp(entry->d_name, "card", 4) != 0 || !isdigit((unsigned char)entry->d_name[4]) ||
+                strchr(entry->d_name, '-') || strlen(entry->d_name) >= sizeof(cards[0].name)) continue;
             has_dri = true;
-            char path_total[512], path_used[512];
+            char path_total[PATH_MAX], path_used[PATH_MAX];
             (void)snprintf(path_total, sizeof(path_total), "/sys/class/drm/%s/device/mem_info_vram_total", entry->d_name);
             (void)snprintf(path_used, sizeof(path_used), "/sys/class/drm/%s/device/mem_info_vram_used", entry->d_name);
-            uint64_t total = 0, used = 0;
-            if (read_unsigned_file(path_total, &total, false) && read_unsigned_file(path_used, &used, false) && total > used) {
-                long total_mb = (long)(total / (1024U * 1024U));
-                stats.total_mb = total_mb;
-                stats.used_mb = (long)(used / (1024U * 1024U));
-                stats.free_mb = (long)((total - used) / (1024U * 1024U));
-                stats.shared_system_ram = total_mb <= 2048;
-                stats.source = stats.shared_system_ram ? "drm-uma" : "drm-sysfs";
-                closedir(drm);
-                return stats;
+            Card card = {0};
+            if (read_host_unsigned(path_total, &card.total, false) && read_host_unsigned(path_used, &card.used, false) &&
+                card.total > card.used) {
+                size_t name_length = strnlen(entry->d_name, sizeof(card.name) - 1); /* checked above */
+                memcpy(card.name, entry->d_name, name_length);
+                card.name[name_length] = '\0';
+                cards[card_count++] = card;
             }
         }
         closedir(drm);
+        bool kfd_apu = card_count > 0 && kfd_reports_apu();
+        const Card *discrete = NULL, *integrated = NULL;
+        for (size_t i = 0; i < card_count; ++i) {
+            long total_mb = (long)(cards[i].total / (1024U * 1024U));
+            if (amdgpu_card_is_integrated(cards[i].name, total_mb, card_count, kfd_apu)) {
+                if (!integrated) integrated = &cards[i];
+            } else if (!discrete || cards[i].total > discrete->total) {
+                discrete = &cards[i];
+            }
+        }
+        const Card *chosen = discrete ? discrete : integrated;
+        if (chosen) {
+            stats.total_mb = (long)(chosen->total / (1024U * 1024U));
+            stats.used_mb = (long)(chosen->used / (1024U * 1024U));
+            stats.free_mb = (long)((chosen->total - chosen->used) / (1024U * 1024U));
+            stats.shared_system_ram = chosen == integrated;
+            stats.source = stats.shared_system_ram ? "drm-uma" : "drm-sysfs";
+            return stats;
+        }
     }
     struct stat st;
-    if (has_dri || (stat("/dev/dri", &st) == 0 && S_ISDIR(st.st_mode))) {
+    char dri[PATH_MAX];
+    host_path(dri, sizeof(dri), "/dev/dri");
+    if (has_dri || (stat(dri, &st) == 0 && S_ISDIR(st.st_mode))) {
         stats.shared_system_ram = true;
         stats.source = "drm-shared-system-ram";
     }

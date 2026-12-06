@@ -39,7 +39,7 @@ Renderer and mode come from `[ui] renderer`, `mode`, `gui_preferred`, `font`, `f
 
 ## Verification
 
-The build registers `tui_library_smoke`, `tui_terminal_layout` (VT-emulated PTY screens), `tui_visual_contract`, `tui_view_bench`, `libtui_unit`, `libtui_bench_soft` and `cli_terminal_layout`. The integration suite includes PTY coverage for multiple terminal sizes, partial-row redraw, directory navigation, mouse drag selection, file preview scrolling, resize restoration, and multi-client plan notifications.
+The build registers `tui_library_smoke`, `tui_terminal_layout` (VT-emulated PTY screens), `tui_visual_contract`, `tui_view_bench`, `libtui_unit`, `libtui_bench_soft`, `cli_terminal_layout` and `cli_text_unit`; the §16.2 regressions (`ctest -L regression`, `tests/regressions/README.md`) add a TUI load test (key → screen latency during a stream) and line-mode rendering snapshots. The integration suite includes PTY coverage for multiple terminal sizes, partial-row redraw, directory navigation, mouse drag selection, file preview scrolling, resize restoration, and multi-client plan notifications.
 
 ## Implementation checklist
 
@@ -62,4 +62,8 @@ The core consumes OpenAI-compatible SSE `delta` fragments and persists each visi
 ### CLI stream lifecycles
 
 Line-mode CLI keeps Thinking and tool-call state independently per `(model_name, stream_id)` and `call_key`, rather than using one global process indicator. Interleaved fragments remain labelled by their originating model. Each state is collapsed on its own `llm_status` completion/error event; task termination is a final cleanup fallback. The TUI uses a separate incremental tile for each model/stream/call.
+
+### Line-mode text output
+
+Model text in line mode (streamed deltas and the final answer block) goes through `clients/cli_text.c` (D-049): word wrap at the terminal width with the block indent repeated on every row, display widths from libtui's table (independent of the C locale), UTF-8 characters and escape sequences split between deltas reassembled, tabs expanded, and every control or escape sequence from the model dropped. The status spinner is drawn only when no stream row is open and is cut to the terminal width, so `\r` + erase-line can never wipe answer text. Covered by `cli_text_unit` (snapshots and properties over widths 1–64) and `regression_04_final_answer_render` (real CLI on a PTY in the C locale at 40 and 100 columns).
 

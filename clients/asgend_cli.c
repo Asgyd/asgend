@@ -32,6 +32,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cli_text.h"
+#include "libtui.h"
+
 #define RESPONSE_LIMIT (16U * 1024U * 1024U)
 #define CLI_WORKSPACE_FILE_MAX (1024U * 1024U)
 #define CLI_EDITOR_COMMAND_MAX 1024U
@@ -667,6 +670,8 @@ static void print_readable_value(json_object *value, const char *label, unsigned
     }
 }
 
+static int cli_terminal_columns(void);
+
 static void print_chat_header(const char *role, const char *timestamp) {
     const char *stamp = timestamp ? strchr(timestamp, 'T') : NULL;
     stamp = stamp ? stamp + 1 : "";
@@ -679,16 +684,12 @@ static void print_chat_header(const char *role, const char *timestamp) {
 static void print_chat_bubble(const char *role, const char *timestamp, const char *content) {
     if (!content || !*content) return;
     print_chat_header(role, timestamp);
-    const char *line = content;
-    while (*line) {
-        const char *end = strchr(line, '\n');
-        size_t length = end ? (size_t)(end - line) : strlen(line);
-        fputs("  ", stdout);
-        if (length) fwrite(line, 1, length, stdout);
-        putchar('\n');
-        if (!end) break;
-        line = end + 1;
-    }
+    /* Wrapped with the indent kept on every row; widths do not depend on the
+     * locale and escape sequences from the model never reach the terminal. */
+    CliText text;
+    cli_text_init(&text, stdout, cli_terminal_columns(), 2);
+    cli_text_puts(&text, content);
+    cli_text_end_line(&text);
     putchar('\n');
 }
 
@@ -736,8 +737,27 @@ static bool cli_progress_visible;
 static CliThinkingOutputState cli_thinking_outputs[CLI_STREAM_STATE_CAPACITY];
 static CliThinkingOutputState *cli_current_thinking_output;
 static CliToolOutputState cli_tool_outputs[CLI_STREAM_STATE_CAPACITY];
-static int cli_stream_columns = 80;
-static int cli_stream_column = 0;
+/* Model text in line mode goes through one writer (wrap, widths, escapes):
+ * clients/cli_text.c. */
+static CliText cli_stream_text;
+static bool cli_stream_text_ready;
+
+static CliText *cli_stream_writer(void) {
+    if (!cli_stream_text_ready) {
+        cli_text_init(&cli_stream_text, stdout, cli_terminal_columns(), 0);
+        cli_stream_text_ready = true;
+    }
+    return &cli_stream_text;
+}
+
+/* Something else printed a newline: the writer's row starts again. */
+static void cli_stream_line_reset(void) {
+    CliText *w = cli_stream_writer();
+    cli_text_flush(w);
+    w->column = 0;
+    w->soft_wrapped = false;
+    w->breaking = false;
+}
 
 static CliThinkingOutputState *cli_thinking_state(const char *stream_id, const char *model_name, bool create) {
     const char *sid = stream_id ? stream_id : "";
@@ -769,9 +789,9 @@ static CliThinkingOutputState *cli_thinking_state(const char *stream_id, const c
 
 static void cli_thinking_break_current_line(void) {
     if (cli_current_thinking_output && cli_current_thinking_output->line_open) {
-        putchar('\n');
+        cli_text_end_line(cli_stream_writer());
         cli_current_thinking_output->line_open = false;
-        cli_stream_column = 0;
+        cli_stream_line_reset();
     }
     cli_current_thinking_output = NULL;
 }
@@ -782,7 +802,7 @@ static void cli_thinking_finish(const char *stream_id, const char *model_name, b
     if (cli_current_thinking_output == state) cli_thinking_break_current_line();
     if (state->seen) {
         printf("%s • Thinking %s\n", state->model_name, failed ? "×" : "→");
-        cli_stream_column = 0;
+        cli_stream_line_reset();
     }
     state->completed = true;
 }
@@ -831,10 +851,11 @@ static CliToolOutputState *cli_tool_state(const char *call_key, const char *stre
 
 static void cli_tool_finish_state(CliToolOutputState *state, bool failed) {
     if (!state || state->completed) return;
+    cli_text_flush(cli_stream_writer());
     printf("\n%s • Tool call %s · %s\n", state->model_name,
            failed ? "×" : "→", state->tool_name);
     state->completed = true;
-    cli_stream_column = 0;
+    cli_stream_line_reset();
 }
 
 static void cli_tool_finish_stream(const char *stream_id, const char *model_name, bool failed) {
@@ -864,10 +885,11 @@ static void cli_progress_clear(void) {
 
 static void cli_stream_close(void) {
     if (cli_stream_open) {
+        cli_text_end_line(cli_stream_writer());
         cli_print_stream_rule();
         cli_stream_open = false;
         cli_stream_id[0] = '\0';
-        cli_stream_column = 0;
+        cli_stream_line_reset();
     }
 }
 
@@ -888,36 +910,29 @@ static void cli_print_stream_rule(void) {
     putchar('\n');
 }
 
+/* Bytes of `text` that fit in `columns` display columns (whole characters). */
+static size_t cli_prefix_fitting(const char *text, int columns) {
+    size_t at = 0, length = strlen(text);
+    int width = 0;
+    while (at < length) {
+        uint32_t cp = 0;
+        size_t n = tui_utf8_decode(text + at, length - at, &cp);
+        if (n == 0) break;
+        int w = tui_wcwidth(cp);
+        if (width + w > columns) break;
+        width += w;
+        at += n;
+    }
+    return at;
+}
+
 static void cli_write_stream_delta(const char *delta) {
     if (!delta) return;
     /* A terminal can be resized while a model is streaming. Refresh the width
      * before every delta rather than keeping the startup dimensions forever. */
-    cli_stream_columns = cli_terminal_columns();
-    if (cli_stream_columns < 1) cli_stream_columns = 1;
-    const char *p = delta;
-    mbstate_t state;
-    memset(&state, 0, sizeof(state));
-    while (*p) {
-        if (*p == '\n') {
-            putchar('\n'); cli_stream_column = 0; ++p;
-            memset(&state, 0, sizeof(state));
-            continue;
-        }
-        wchar_t wc = 0;
-        size_t n = mbrtowc(&wc, p, MB_CUR_MAX, &state);
-        if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
-            /* Preserve an incomplete UTF-8 byte sequence rather than losing output. */
-            memset(&state, 0, sizeof(state)); wc = (unsigned char)*p; n = 1;
-        }
-        int width = wcwidth(wc); if (width < 0) width = 1;
-        if (cli_stream_column > 0 && cli_stream_column + width > cli_stream_columns) {
-            putchar('\n'); cli_stream_column = 0;
-            if (wc == L' ') { p += n; continue; }
-        }
-        fwrite(p, 1, n, stdout);
-        cli_stream_column += width;
-        p += n;
-    }
+    CliText *w = cli_stream_writer();
+    cli_text_set_columns(w, cli_terminal_columns());
+    cli_text_puts(w, delta);
 }
 
 static char *read_line(const char *prompt) {
@@ -1071,7 +1086,7 @@ static bool show_question_and_answer(const Client *client, const char *task_id,
     json_object *reply = rpc(client, request);
     json_object_put(request); free(combined); for(size_t i=0;i<count;i++)free(answers[i]);
     if (!reply) return false;
-    printf("Ответ%s отправлен; задача продолжится.\n\n", count > 1 ? "ы" : "");
+    puts(count > 1 ? "Ответы отправлены; задача продолжится.\n" : "Ответ отправлен; задача продолжится.\n");
     json_object_put(reply); return true;
 }
 
@@ -2100,6 +2115,9 @@ static bool print_event(json_object *event) {
     /* cli_stream_open tracks visible assistant text only; tool-call deltas are
      * a separate stream and must not remain attached to the answer line. */
     bool continuing_stream = strcmp(type, "assistant_delta") == 0;
+    /* The writer holds back the word being streamed; any other event prints
+     * after it, so the word goes out first. */
+    if (!continuing_stream && strcmp(type, "llm_thinking_delta") != 0) cli_text_flush(cli_stream_writer());
     if (cli_stream_open && !continuing_stream) cli_stream_close();
     /* End the current physical line when another event is interleaved, but
      * keep that stream active until its own llm_status completion event. */
@@ -2167,7 +2185,7 @@ static bool print_event(json_object *event) {
             state->seen = true;
             state->line_open = true;
             cli_current_thinking_output = state;
-            cli_stream_column = 0;
+            cli_stream_line_reset();
         }
         if (delta[0]) {
             cli_write_stream_delta(delta);
@@ -2195,11 +2213,14 @@ static bool print_event(json_object *event) {
         }
         if (argument_delta[0]) {
             /* Label each fragment so interleaved calls from parallel models remain distinct. */
-            printf("  [%s · %s] ", model, name[0] ? name : "функция");
-            cli_stream_column = 0;
+            char prefix[256];
+            (void)snprintf(prefix, sizeof(prefix), "  [%s · %s] ", model, name[0] ? name : "функция");
+            fputs(prefix, stdout);
+            cli_stream_line_reset();
+            cli_stream_writer()->column = tui_text_width(prefix);
             cli_write_stream_delta(argument_delta);
-            putchar('\n');
-            cli_stream_column = 0;
+            cli_text_end_line(cli_stream_writer());
+            cli_stream_line_reset();
             fflush(stdout);
         }
         return false;
@@ -2221,8 +2242,14 @@ static bool print_event(json_object *event) {
             }
             cli_stream_close();
             (void)snprintf(cli_stream_id, sizeof(cli_stream_id), "%s", stream_id);
-            printf("\n\033[1;36m%s • Streaming ↓%s%s\033[0m\n", model_name, *timestamp ? " · " : "", *timestamp ? timestamp : "");
-            cli_stream_column = 0;
+            /* One row: HH:MM:SS of the event, cut to the terminal width. */
+            const char *clock = strchr(timestamp, 'T');
+            char header[256];
+            (void)snprintf(header, sizeof(header), "%s • Streaming ↓%s%.8s", model_name,
+                           clock ? " · " : "", clock ? clock + 1 : "");
+            size_t cut = cli_prefix_fitting(header, cli_terminal_columns());
+            printf("\n\033[1;36m%.*s\033[0m\n", (int)cut, header);
+            cli_stream_line_reset();
             cli_stream_open = true;
         }
         cli_write_stream_delta(delta);
@@ -2461,13 +2488,16 @@ static bool cli_tui_question_accept(const Client *client, const char *task_id, C
     if (request) json_object_object_add(request, "answer", json_object_new_string(combined));
     json_object *reply = request ? rpc(client, request) : NULL;
     if (request) json_object_put(request);
-    free(combined);
     if (!reply) {
+        free(combined);
         cli_tui_question_show(state);
         return false;
     }
     json_object_put(reply);
-    (void)asgend_tui_upsert_tile(&cli_tui, "user:question-answer", ASGEND_TUI_TILE_CHAT, "Вы · ответ", answer, false, false, true);
+    /* Show every answer of a batch, not only the last one. */
+    (void)asgend_tui_upsert_tile(&cli_tui, "user:question-answer", ASGEND_TUI_TILE_CHAT,
+                                 state->question_count > 1 ? "Вы · ответы" : "Вы · ответ", combined, false, false, true);
+    free(combined);
     cli_tui_question_reset(state);
     return true;
 }
@@ -2855,11 +2885,20 @@ static int follow_task(const Client *client, const char *task_id) {
         if (cli_tui_live) {
             asgend_tui_set_task(&cli_tui, task_id, status_label(state));
         } else if (isatty(STDOUT_FILENO)) {
-            printf("\r\033[2K%s Статус: %-22s · событий: %d",
-                   spinner[spinner_frame++ % (sizeof(spinner) / sizeof(spinner[0]))],
-                   status_label(state), last_event_id);
-            fflush(stdout);
-            cli_progress_visible = true;
+            /* The spinner shares the row with nothing: drawing it over a
+             * half-written stream row erased that text (§16.2.4). */
+            if (!cli_stream_open && !cli_current_thinking_output && !cli_text_line_open(cli_stream_writer())) {
+                char line[256];
+                (void)snprintf(line, sizeof(line), "%s Статус: %s · событий: %d",
+                               spinner[spinner_frame++ % (sizeof(spinner) / sizeof(spinner[0]))],
+                               status_label(state), last_event_id);
+                /* One row only: a status that autowraps leaves its first half
+                 * behind, because \r and erase-line reach just the last row. */
+                size_t cut = cli_prefix_fitting(line, cli_terminal_columns() - 1);
+                printf("\r\033[2K%.*s", (int)cut, line);
+                fflush(stdout);
+                cli_progress_visible = true;
+            }
         } else if (strcmp(last_reported_state, state) != 0) {
             printf("Статус: %s\n", status_label(state));
             (void)snprintf(last_reported_state, sizeof(last_reported_state), "%s", state);
@@ -3463,7 +3502,6 @@ static void usage(const char *program) {
 
 int main(int argc, char **argv) {
     (void)setlocale(LC_CTYPE, "");
-    cli_stream_columns = cli_terminal_columns();
     const char *host = getenv("ASGEND_HOST"); if (!host || !*host) host = DEFAULT_HOST;
     const char *token = getenv("ASGEND_TOKEN"); if (!token) token = "";
     char port_buf[16]; (void)snprintf(port_buf, sizeof(port_buf), "%d", DEFAULT_PORT);
